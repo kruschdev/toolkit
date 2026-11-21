@@ -1157,6 +1157,7 @@ export type {
     BrickFaultCheck,
     BrickCheckOutcome,
     BrickRepairHint,
+    BrickVerificationGates,
     BrickVerificationData,
     BrickLineage,
     BrickAttestation,
@@ -1170,7 +1171,11 @@ export type {
     BrickExchangeStore,
     BrickStackSlug,
     BrickTimeSeriesContract,
-    BrickOntologyMetadata
+    BrickOntologyMetadata,
+    BrickOntologyStackDefinition,
+    BrickOntologyPortDefinition,
+    BrickOntologyChannelDefinition,
+    BrickOntologyMoeProfileDefinition
 } from './brick-exchange.js';
 
 // Sandboxed easi.run Chrome MCP Client & Small-Model Browser Policy Floor (@krusch/toolkit/easi)

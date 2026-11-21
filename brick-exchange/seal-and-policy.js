@@ -18,7 +18,7 @@ import { okEnvelope, errorEnvelope } from '../http.js';
 import { canonicalizeAuditPayload } from '../audit-log.js';
 import { createRbacPolicy, evaluateAccess } from '../rbac.js';
 import { toJsonSchema } from '../schema.js';
-import { normalizeBrickOntologyMetadata } from './ontology.js';
+import { normalizeBrickOntologyMetadata } from './ontology-taxonomy.js';
 
 const SEAL_DOMAIN_PREFIX = 'krusch-brick-seal-v1:';
 const SEAL_ATTESTATION_DOMAIN = 'krusch-brick-seal-v1';
@@ -257,6 +257,26 @@ export function computeCanonicalHash(value) {
 }
 
 /**
+ * Compute a deterministic canonical SHA-256 digest over top-level brick metadata fields
+ * (`brickClass`, `capabilities`, `estimatedHoursSaved`, `name`, `replacesBoilerplate`, `summary`)
+ * so post-seal top-level metadata tampering fails signature/hash verification (`SEC-04`).
+ *
+ * @param {Record<string, unknown>} [meta={}]
+ * @returns {string} 64-character lowercase SHA-256 hex digest
+ */
+export function computeBrickMetadataHash(meta = {}) {
+    const src = meta && typeof meta === 'object' ? meta : {};
+    return computeCanonicalHash({
+        brickClass: String(src.brickClass || 'general'),
+        capabilities: Array.isArray(src.capabilities) ? [...src.capabilities].map(String) : [],
+        estimatedHoursSaved: Math.max(0, Number(src.estimatedHoursSaved) || 0),
+        name: String(src.name || ''),
+        replacesBoilerplate: String(src.replacesBoilerplate || ''),
+        summary: String(src.summary || ''),
+    });
+}
+
+/**
  * Derive a deterministic key identifier (`key_<16hex>`) from an SPKI PEM public key.
  *
  * @param {string} publicKeyPem - Ed25519 SPKI PEM public key
@@ -370,7 +390,13 @@ export function sealVerifiedBrick({
         );
     }
 
-    if (typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) {
+    const effectiveSealedAt =
+        typeof createdAt === 'string' && createdAt.trim()
+            ? createdAt.trim()
+            : createdAt === undefined || createdAt === null || createdAt === ''
+              ? new Date().toISOString()
+              : '';
+    if (!effectiveSealedAt || !Number.isFinite(Date.parse(effectiveSealedAt))) {
         return errorEnvelope(
             'BRICK_NOT_QUALIFIED',
             'createdAt must be a valid ISO-8601 timestamp string',
@@ -609,6 +635,26 @@ export function sealVerifiedBrick({
     );
     const checksHash = computeCanonicalHash(checksSummary);
 
+    const parsedHours = Number(estimatedHoursSaved);
+    const safeHoursSaved = Number.isFinite(parsedHours) ? Math.max(0, parsedHours) : 0;
+    const cleanCapabilities = Array.isArray(capabilities)
+        ? Object.freeze([...new Set(capabilities.map(String))])
+        : Object.freeze([]);
+    const cleanName =
+        typeof frozenBlueprint.name === 'string' && frozenBlueprint.name.trim().length > 0
+            ? frozenBlueprint.name
+            : frozenBlueprint.id;
+    const cleanSummary = typeof frozenBlueprint.summary === 'string' ? frozenBlueprint.summary : '';
+    const cleanReplaces = String(replacesBoilerplate || '');
+    const metadataHash = computeBrickMetadataHash({
+        brickClass: normalizedClass,
+        capabilities: cleanCapabilities,
+        estimatedHoursSaved: safeHoursSaved,
+        name: cleanName,
+        replacesBoilerplate: cleanReplaces,
+        summary: cleanSummary,
+    });
+
     const lineage = Object.freeze({
         standard: LINEAGE_STANDARD,
         brickId: frozenBlueprint.id,
@@ -617,11 +663,12 @@ export function sealVerifiedBrick({
         contractHash,
         sourceHash,
         checksHash,
+        metadataHash,
         faultChallengeCount,
         provenance: normalizedProvenance,
         authorId,
         orgId,
-        sealedAt: createdAt,
+        sealedAt: effectiveSealedAt,
     });
 
     const lineageCanon = canonicalizeAuditPayload(lineage, { tool });
@@ -637,25 +684,16 @@ export function sealVerifiedBrick({
     const payloadBuf = Buffer.from(`${SEAL_DOMAIN_PREFIX}${lineageCanon.data.canonicalJson}`, 'utf8');
     const signature = crypto.sign(null, payloadBuf, privKey).toString('hex');
 
-    const parsedHours = Number(estimatedHoursSaved);
-    const safeHoursSaved = Number.isFinite(parsedHours) ? Math.max(0, parsedHours) : 0;
-    const normalizedCapabilities = Array.isArray(capabilities)
-        ? Object.freeze([...new Set(capabilities.map(String))])
-        : Object.freeze([]);
-
     const bundle = Object.freeze({
         format: SEALED_BUNDLE_FORMAT,
         brickId: frozenBlueprint.id,
-        name:
-            typeof frozenBlueprint.name === 'string' && frozenBlueprint.name.trim().length > 0
-                ? frozenBlueprint.name
-                : frozenBlueprint.id,
-        summary: typeof frozenBlueprint.summary === 'string' ? frozenBlueprint.summary : '',
+        name: cleanName,
+        summary: cleanSummary,
         brickClass: normalizedClass,
         authorId,
         orgId,
-        capabilities: normalizedCapabilities,
-        replacesBoilerplate: String(replacesBoilerplate || ''),
+        capabilities: cleanCapabilities,
+        replacesBoilerplate: cleanReplaces,
         estimatedHoursSaved: safeHoursSaved,
         blueprint: frozenBlueprint,
         ...(isPlainObject(frozenBlueprint.ontology) ? { ontology: frozenBlueprint.ontology } : {}),
@@ -669,7 +707,7 @@ export function sealVerifiedBrick({
             publicKeyPem: derivedPubPem,
             signature,
         }),
-        createdAt,
+        createdAt: effectiveSealedAt,
     });
 
     return okEnvelope(
@@ -839,6 +877,57 @@ export function verifyBrickBundle(bundle, { trustedPublicKeyPem = null } = {}) {
                 'TAMPERED_ONTOLOGY',
                 'Top-level bundle.ontology does not match Ed25519-sealed blueprint.ontology',
                 { field: 'ontology' },
+                tool
+            );
+        }
+    } else if (isPlainObject(bundle.blueprint?.ontology)) {
+        return errorEnvelope(
+            'TAMPERED_ONTOLOGY',
+            'Top-level bundle.ontology was stripped from an ontology-attested sealed brick',
+            { field: 'ontology' },
+            tool
+        );
+    }
+
+    if (typeof lineage.sealedAt === 'string' && lineage.sealedAt.length > 0) {
+        if (
+            (typeof bundle.createdAt === 'string' && bundle.createdAt !== lineage.sealedAt) ||
+            (bundle.createdAt !== undefined && typeof bundle.createdAt !== 'string') ||
+            (bundle.createdAt === undefined && typeof lineage.metadataHash === 'string')
+        ) {
+            return errorEnvelope(
+                'BRICK_HASH_MISMATCH',
+                'Bundle createdAt does not match signed lineage.sealedAt',
+                { field: 'createdAt' },
+                tool
+            );
+        }
+    }
+
+    if (lineage.metadataHash !== undefined) {
+        if (typeof lineage.metadataHash !== 'string' || !HEX64_RE.test(lineage.metadataHash)) {
+            return errorEnvelope(
+                'INVALID_BRICK_BUNDLE',
+                'Bundle lineage.metadataHash must be a 64-character lowercase hex digest',
+                { field: 'lineage.metadataHash' },
+                tool
+            );
+        }
+        const hasValidMetadataShape =
+            Array.isArray(bundle.capabilities) &&
+            bundle.capabilities.every((c) => typeof c === 'string') &&
+            typeof bundle.name === 'string' &&
+            typeof bundle.summary === 'string' &&
+            typeof bundle.replacesBoilerplate === 'string' &&
+            typeof bundle.estimatedHoursSaved === 'number' &&
+            Number.isFinite(bundle.estimatedHoursSaved) &&
+            bundle.estimatedHoursSaved >= 0;
+        const actualMetadataHash = computeBrickMetadataHash(bundle);
+        if (!hasValidMetadataShape || !constantTimeHexEqual(actualMetadataHash, lineage.metadataHash)) {
+            return errorEnvelope(
+                'BRICK_HASH_MISMATCH',
+                'Brick top-level metadata (capabilities, brickClass, name, summary) was modified after sealing',
+                { field: 'metadataHash' },
                 tool
             );
         }

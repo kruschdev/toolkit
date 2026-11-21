@@ -339,6 +339,7 @@ export interface DeltaContextTracker {
         callSignature: string,
         entry?: string | { preview?: string; result?: unknown }
     ) => ReadMemoStoredEntry | null;
+    clearReadMemo: () => void;
     getMetrics: () => DeltaContextMetrics;
 }
 
@@ -588,6 +589,7 @@ export type InterceptDecision =
     | 'BLOCK_POLICY_FLOOR'
     | 'SECRET_LEAK_BLOCKED'
     | 'BLOCK_DUPLICATE_WRITE'
+    | 'HOLD_UNKNOWN_COMMIT'
     | 'SOFT_HOLD_PLACEHOLDER_OR_DATE'
     | 'BLOCK_SPIN_LOOP'
     | 'MEMOIZED_PRIOR_READ'
@@ -616,6 +618,7 @@ export interface InterceptToolCallData {
     code: string;
     ruleId: string | null;
     reason: string;
+    correctivePrompt?: string | null;
     callSignature: string;
     toolName: string;
     isMutating: boolean;
@@ -634,6 +637,11 @@ export interface RecordToolOutcomeOptions {
     pendingDiffsDelta?: number;
     verificationPassed?: boolean;
     timedOut?: boolean;
+    unknownCommit?: boolean;
+    reconciledOutcome?: 'ALREADY_APPLIED' | 'NOT_APPLIED' | 'INCONCLUSIVE';
+    reconciledCallSignature?: string;
+    readConsistency?: 'strong' | 'linearizable' | 'primary' | 'eventual';
+    authoritativeRead?: boolean;
     partialStdout?: string;
     stdout?: string;
     stderr?: string;
@@ -646,6 +654,8 @@ export interface RecordToolOutcomeOptions {
 export interface RecordToolOutcomeData {
     callSignature: string;
     ok: boolean;
+    status?: 'COMMITTED' | 'FAILED' | 'UNKNOWN_COMMIT';
+    unknownCommit?: boolean;
     isMutating: boolean;
     timedOut?: boolean;
     hasFinalAnswer?: false;
@@ -721,6 +731,8 @@ export interface GroundedHarnessStats {
     outputDefectsCaught: number;
     timeoutsWithPartialStdout: number;
     duplicateWritesBlocked: number;
+    unknownCommits: number;
+    unknownCommitHolds: number;
     policyFloorBlocks: number;
     secretLeaksBlocked: number;
     softHoldsTriggered: number;

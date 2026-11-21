@@ -36,10 +36,18 @@ import {
     traverseBrickOntology,
     synthesizeBrickBinding,
 } from './ontology.js';
+import {
+    tryBrickLocally,
+    computeBindingHash,
+    sanitizeBindingForHashing,
+} from './repo-vendor.js';
+
+export { tryBrickLocally };
 
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9-_]{1,63}$/;
 const VALID_RECEIVE_MODES = new Set(['off', 'team', 'federated']);
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_SAFE_DATE_MS = 8.64e15;
 
 const INLINE_SECRET_ASSIGNMENT_RE =
     /\b(?:api[_-]?key|secret|password|passwd|private[_-]?key|access[_-]?token)\s*[:=]\s*['"]?[A-Za-z0-9._~+/=-]{8,}/i;
@@ -216,6 +224,69 @@ function isPlainObject(value) {
     return proto === Object.prototype || proto === null;
 }
 
+function resolveSafeEvalNowMs(rawNowMs, fallbackFn) {
+    return typeof rawNowMs === 'number' &&
+        Number.isFinite(rawNowMs) &&
+        rawNowMs > 0 &&
+        rawNowMs <= MAX_SAFE_DATE_MS
+        ? Math.trunc(rawNowMs)
+        : fallbackFn();
+}
+
+function hasLoneSurrogate(str) {
+    if (typeof str !== 'string' || str.length === 0) return false;
+    return typeof str.isWellFormed === 'function'
+        ? !str.isWellFormed()
+        : /[\uD800-\uDFFF]/.test(str);
+}
+
+function hasInvalidUnicodeDeep(value, depth = 0, seen = new WeakSet()) {
+    if (value === null || value === undefined) return false;
+    if (typeof value === 'string') {
+        return hasLoneSurrogate(value);
+    }
+    if (typeof value !== 'object') {
+        return false;
+    }
+    if (seen.has(value) || depth > 32) {
+        return false;
+    }
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+        return false;
+    }
+    seen.add(value);
+    try {
+        if (Array.isArray(value)) {
+            for (const item of value) {
+                if (hasInvalidUnicodeDeep(item, depth + 1, seen)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (const key of Object.keys(value)) {
+            if (hasLoneSurrogate(key)) {
+                return true;
+            }
+            if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+                continue;
+            }
+            let propVal;
+            try {
+                propVal = value[key];
+            } catch {
+                continue;
+            }
+            if (hasInvalidUnicodeDeep(propVal, depth + 1, seen)) {
+                return true;
+            }
+        }
+        return false;
+    } finally {
+        seen.delete(value);
+    }
+}
+
 function normalizeStringArray(raw) {
     if (!Array.isArray(raw)) {
         return [];
@@ -335,43 +406,6 @@ function extractBoilerplateTokens(values) {
     return tokens;
 }
 
-function sanitizeBindingForHashing(value, depth = 0, seen = new WeakSet()) {
-    if (value === null || value === undefined) return null;
-    const t = typeof value;
-    if (t === 'boolean' || t === 'string') return value;
-    if (t === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : String(value);
-    if (t === 'function') return `[Function:${value.name || 'anonymous'}]`;
-    if (t !== 'object') return String(value);
-    if (depth > 16) return '[MaxDepth]';
-    if (seen.has(value)) return '[Circular]';
-    seen.add(value);
-    try {
-        if (Array.isArray(value)) {
-            return value.map((item) => sanitizeBindingForHashing(item, depth + 1, seen));
-        }
-        const sorted = {};
-        for (const key of Object.keys(value).sort()) {
-            if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
-            if (value[key] === undefined) continue;
-            sorted[key] = sanitizeBindingForHashing(value[key], depth + 1, seen);
-        }
-        return sorted;
-    } finally {
-        seen.delete(value);
-    }
-}
-
-function computeBindingHash(binding) {
-    if (binding === null || binding === undefined) {
-        return canonicalBrickHash({});
-    }
-    if (typeof binding !== 'object') {
-        return canonicalBrickHash(String(binding));
-    }
-    const sanitized = sanitizeBindingForHashing(binding);
-    return canonicalBrickHash(sanitized);
-}
-
 function isPathStrictlyInside(realChild, realParent) {
     return (
         realChild === realParent ||
@@ -436,7 +470,9 @@ export function createBrickExchangeStore({
 
     const safeNowMs = () => {
         const val = Number(nowFn());
-        return Number.isFinite(val) ? val : Date.now();
+        return Number.isFinite(val) && val > 0 && val <= MAX_SAFE_DATE_MS
+            ? Math.trunc(val)
+            : Date.now();
     };
 
     const sqliteHandle = openSqliteDb(dbPath);
@@ -690,6 +726,14 @@ export function createBrickExchangeStore({
         if (!isPlainObject(rawInput)) {
             return errorEnvelope('INVALID_ORG_INPUT', 'Organization payload must be an object', null, tool);
         }
+        if (hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
 
         const {
             id,
@@ -724,8 +768,6 @@ export function createBrickExchangeStore({
         const cleanPeers = normalizeStringArray(peers);
         const cleanAllowedClasses = normalizeStringArray(allowedClasses);
 
-        const existingRow = sqliteHandle.queryOne('SELECT * FROM orgs WHERE id = ?', [id]);
-
         const hasExplicitPublishers =
             Object.hasOwn(rawInput, 'publishers') && Array.isArray(rawInput.publishers);
         const hasExplicitExporters =
@@ -733,79 +775,84 @@ export function createBrickExchangeStore({
         const hasExplicitReceivers =
             Object.hasOwn(rawInput, 'receivers') && Array.isArray(rawInput.receivers);
 
-        const publishersExplicit = hasExplicitPublishers
-            ? 1
-            : rawInput.publishers === null
-              ? 0
-              : existingRow
-                ? Number(existingRow.publishers_explicit)
-                : 0;
-        const exportersExplicit = hasExplicitExporters
-            ? 1
-            : rawInput.exporters === null
-              ? 0
-              : existingRow
-                ? Number(existingRow.exporters_explicit)
-                : 0;
-        const receiversExplicit = hasExplicitReceivers
-            ? 1
-            : rawInput.receivers === null
-              ? 0
-              : existingRow
-                ? Number(existingRow.receivers_explicit)
-                : 0;
-
-        const cleanPublishers = hasExplicitPublishers
-            ? normalizeStringArray(publishers)
-            : existingRow && publishersExplicit === 1
-              ? parseJsonArraySafe(existingRow.publishers_json)
-              : [];
-        const cleanExporters = hasExplicitExporters
-            ? normalizeStringArray(exporters)
-            : existingRow && exportersExplicit === 1
-              ? parseJsonArraySafe(existingRow.exporters_json)
-              : [];
-        const cleanReceivers = hasExplicitReceivers
-            ? normalizeStringArray(receivers)
-            : existingRow && receiversExplicit === 1
-              ? parseJsonArraySafe(existingRow.receivers_json)
-              : [];
-
         const updatedAt = new Date(safeNowMs()).toISOString();
+        let existingRow = null;
 
-        sqliteHandle.run(
-            `INSERT INTO orgs (
-                id, name, participating, peers_json, publishers_json, exporters_json,
-                receivers_json, allowed_classes_json, publishers_explicit,
-                exporters_explicit, receivers_explicit, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                participating = excluded.participating,
-                peers_json = excluded.peers_json,
-                publishers_json = excluded.publishers_json,
-                exporters_json = excluded.exporters_json,
-                receivers_json = excluded.receivers_json,
-                allowed_classes_json = excluded.allowed_classes_json,
-                publishers_explicit = excluded.publishers_explicit,
-                exporters_explicit = excluded.exporters_explicit,
-                receivers_explicit = excluded.receivers_explicit,
-                updated_at = excluded.updated_at`,
-            [
-                id,
-                resolvedName,
-                participating !== false ? 1 : 0,
-                JSON.stringify(cleanPeers),
-                JSON.stringify(cleanPublishers),
-                JSON.stringify(cleanExporters),
-                JSON.stringify(cleanReceivers),
-                JSON.stringify(cleanAllowedClasses),
-                publishersExplicit,
-                exportersExplicit,
-                receiversExplicit,
-                updatedAt,
-            ]
-        );
+        sqliteHandle.transaction(() => {
+            existingRow = sqliteHandle.queryOne('SELECT * FROM orgs WHERE id = ?', [id]);
+
+            const publishersExplicit = hasExplicitPublishers
+                ? 1
+                : rawInput.publishers === null
+                  ? 0
+                  : existingRow
+                    ? Number(existingRow.publishers_explicit)
+                    : 0;
+            const exportersExplicit = hasExplicitExporters
+                ? 1
+                : rawInput.exporters === null
+                  ? 0
+                  : existingRow
+                    ? Number(existingRow.exporters_explicit)
+                    : 0;
+            const receiversExplicit = hasExplicitReceivers
+                ? 1
+                : rawInput.receivers === null
+                  ? 0
+                  : existingRow
+                    ? Number(existingRow.receivers_explicit)
+                    : 0;
+
+            const cleanPublishers = hasExplicitPublishers
+                ? normalizeStringArray(publishers)
+                : existingRow && publishersExplicit === 1
+                  ? parseJsonArraySafe(existingRow.publishers_json)
+                  : [];
+            const cleanExporters = hasExplicitExporters
+                ? normalizeStringArray(exporters)
+                : existingRow && exportersExplicit === 1
+                  ? parseJsonArraySafe(existingRow.exporters_json)
+                  : [];
+            const cleanReceivers = hasExplicitReceivers
+                ? normalizeStringArray(receivers)
+                : existingRow && receiversExplicit === 1
+                  ? parseJsonArraySafe(existingRow.receivers_json)
+                  : [];
+
+            sqliteHandle.run(
+                `INSERT INTO orgs (
+                    id, name, participating, peers_json, publishers_json, exporters_json,
+                    receivers_json, allowed_classes_json, publishers_explicit,
+                    exporters_explicit, receivers_explicit, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    participating = excluded.participating,
+                    peers_json = excluded.peers_json,
+                    publishers_json = excluded.publishers_json,
+                    exporters_json = excluded.exporters_json,
+                    receivers_json = excluded.receivers_json,
+                    allowed_classes_json = excluded.allowed_classes_json,
+                    publishers_explicit = excluded.publishers_explicit,
+                    exporters_explicit = excluded.exporters_explicit,
+                    receivers_explicit = excluded.receivers_explicit,
+                    updated_at = excluded.updated_at`,
+                [
+                    id,
+                    resolvedName,
+                    participating !== false ? 1 : 0,
+                    JSON.stringify(cleanPeers),
+                    JSON.stringify(cleanPublishers),
+                    JSON.stringify(cleanExporters),
+                    JSON.stringify(cleanReceivers),
+                    JSON.stringify(cleanAllowedClasses),
+                    publishersExplicit,
+                    exportersExplicit,
+                    receiversExplicit,
+                    updatedAt,
+                ]
+            );
+        });
 
         const auditRes = auditLog.append({
             tenantId: id,
@@ -820,6 +867,33 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.transaction(() => {
+                if (!existingRow) {
+                    sqliteHandle.run('DELETE FROM orgs WHERE id = ?', [id]);
+                } else {
+                    sqliteHandle.run(
+                        `INSERT OR REPLACE INTO orgs (
+                            id, name, participating, peers_json, publishers_json, exporters_json,
+                            receivers_json, allowed_classes_json, publishers_explicit,
+                            exporters_explicit, receivers_explicit, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [
+                            existingRow.id,
+                            existingRow.name,
+                            existingRow.participating,
+                            existingRow.peers_json,
+                            existingRow.publishers_json,
+                            existingRow.exporters_json,
+                            existingRow.receivers_json,
+                            existingRow.allowed_classes_json,
+                            existingRow.publishers_explicit,
+                            existingRow.exporters_explicit,
+                            existingRow.receivers_explicit,
+                            existingRow.updated_at,
+                        ]
+                    );
+                }
+            });
             return auditRes;
         }
 
@@ -853,6 +927,14 @@ export function createBrickExchangeStore({
         if (!isPlainObject(rawInput)) {
             return errorEnvelope('INVALID_MEMBER_INPUT', 'Member payload must be an object', null, tool);
         }
+        if (hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
 
         const {
             id,
@@ -875,15 +957,6 @@ export function createBrickExchangeStore({
             );
         }
 
-        if (typeof orgId !== 'string' || !getOrg(orgId)) {
-            return errorEnvelope(
-                'ORG_NOT_FOUND',
-                `Organization "${String(orgId || '')}" does not exist`,
-                { orgId },
-                tool
-            );
-        }
-
         if (typeof receiveMode !== 'string' || !VALID_RECEIVE_MODES.has(receiveMode)) {
             return errorEnvelope(
                 'INVALID_RECEIVE_MODE',
@@ -898,34 +971,55 @@ export function createBrickExchangeStore({
         const cleanMuted = normalizeStringArray(mutedSenders);
         const updatedAt = new Date(safeNowMs()).toISOString();
 
-        sqliteHandle.run(
-            `INSERT INTO members (
-                id, name, org_id, publisher, exporter, eligible,
-                capabilities_json, receive_mode, muted_senders_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                org_id = excluded.org_id,
-                publisher = excluded.publisher,
-                exporter = excluded.exporter,
-                eligible = excluded.eligible,
-                capabilities_json = excluded.capabilities_json,
-                receive_mode = excluded.receive_mode,
-                muted_senders_json = excluded.muted_senders_json,
-                updated_at = excluded.updated_at`,
-            [
-                id,
-                resolvedName,
-                orgId,
-                Boolean(publisher) ? 1 : 0,
-                Boolean(exporter) ? 1 : 0,
-                eligible !== false ? 1 : 0,
-                JSON.stringify(cleanCapabilities),
-                receiveMode,
-                JSON.stringify(cleanMuted),
-                updatedAt,
-            ]
-        );
+        let txError = null;
+        let existingRow = null;
+
+        sqliteHandle.transaction(() => {
+            if (typeof orgId !== 'string' || !getOrg(orgId)) {
+                txError = errorEnvelope(
+                    'ORG_NOT_FOUND',
+                    `Organization "${String(orgId || '')}" does not exist`,
+                    { orgId },
+                    tool
+                );
+                return;
+            }
+
+            existingRow = sqliteHandle.queryOne('SELECT * FROM members WHERE id = ?', [id]);
+
+            sqliteHandle.run(
+                `INSERT INTO members (
+                    id, name, org_id, publisher, exporter, eligible,
+                    capabilities_json, receive_mode, muted_senders_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    org_id = excluded.org_id,
+                    publisher = excluded.publisher,
+                    exporter = excluded.exporter,
+                    eligible = excluded.eligible,
+                    capabilities_json = excluded.capabilities_json,
+                    receive_mode = excluded.receive_mode,
+                    muted_senders_json = excluded.muted_senders_json,
+                    updated_at = excluded.updated_at`,
+                [
+                    id,
+                    resolvedName,
+                    orgId,
+                    Boolean(publisher) ? 1 : 0,
+                    Boolean(exporter) ? 1 : 0,
+                    eligible !== false ? 1 : 0,
+                    JSON.stringify(cleanCapabilities),
+                    receiveMode,
+                    JSON.stringify(cleanMuted),
+                    updatedAt,
+                ]
+            );
+        });
+
+        if (txError) {
+            return txError;
+        }
 
         const auditRes = auditLog.append({
             tenantId: orgId,
@@ -943,6 +1037,30 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.transaction(() => {
+                if (!existingRow) {
+                    sqliteHandle.run('DELETE FROM members WHERE id = ?', [id]);
+                } else {
+                    sqliteHandle.run(
+                        `INSERT OR REPLACE INTO members (
+                            id, name, org_id, publisher, exporter, eligible,
+                            capabilities_json, receive_mode, muted_senders_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [
+                            existingRow.id,
+                            existingRow.name,
+                            existingRow.org_id,
+                            existingRow.publisher,
+                            existingRow.exporter,
+                            existingRow.eligible,
+                            existingRow.capabilities_json,
+                            existingRow.receive_mode,
+                            existingRow.muted_senders_json,
+                            existingRow.updated_at,
+                        ]
+                    );
+                }
+            });
             return auditRes;
         }
 
@@ -973,6 +1091,14 @@ export function createBrickExchangeStore({
         const tool = 'brick-exchange.brief';
         if (!isPlainObject(rawInput)) {
             return errorEnvelope('INVALID_BRIEF_INPUT', 'Workflow brief payload must be an object', null, tool);
+        }
+        if (hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
         }
 
         const {
@@ -1019,25 +1145,32 @@ export function createBrickExchangeStore({
         const revision = canonicalBrickHash(`${orgId}\n${brief}\n${cleanCaps.join(',')}`);
         const updatedAt = new Date(safeNowMs()).toISOString();
 
-        sqliteHandle.run(
-            `INSERT INTO workflow_briefs (
-                org_id, brief, capabilities_json, boilerplate_signals_json, revision, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(org_id) DO UPDATE SET
-                brief = excluded.brief,
-                capabilities_json = excluded.capabilities_json,
-                boilerplate_signals_json = excluded.boilerplate_signals_json,
-                revision = excluded.revision,
-                updated_at = excluded.updated_at`,
-            [
-                orgId,
-                brief,
-                JSON.stringify(cleanCaps),
-                JSON.stringify(cleanSignals),
-                revision,
-                updatedAt,
-            ]
-        );
+        let existingRow = null;
+        sqliteHandle.transaction(() => {
+            existingRow = sqliteHandle.queryOne(
+                'SELECT * FROM workflow_briefs WHERE org_id = ?',
+                [orgId]
+            );
+            sqliteHandle.run(
+                `INSERT INTO workflow_briefs (
+                    org_id, brief, capabilities_json, boilerplate_signals_json, revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(org_id) DO UPDATE SET
+                    brief = excluded.brief,
+                    capabilities_json = excluded.capabilities_json,
+                    boilerplate_signals_json = excluded.boilerplate_signals_json,
+                    revision = excluded.revision,
+                    updated_at = excluded.updated_at`,
+                [
+                    orgId,
+                    brief,
+                    JSON.stringify(cleanCaps),
+                    JSON.stringify(cleanSignals),
+                    revision,
+                    updatedAt,
+                ]
+            );
+        });
 
         let hydraSync = { state: 'disabled' };
         if (
@@ -1098,6 +1231,25 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.transaction(() => {
+                if (!existingRow) {
+                    sqliteHandle.run('DELETE FROM workflow_briefs WHERE org_id = ?', [orgId]);
+                } else {
+                    sqliteHandle.run(
+                        `INSERT OR REPLACE INTO workflow_briefs (
+                            org_id, brief, capabilities_json, boilerplate_signals_json, revision, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)`,
+                        [
+                            existingRow.org_id,
+                            existingRow.brief,
+                            existingRow.capabilities_json,
+                            existingRow.boilerplate_signals_json,
+                            existingRow.revision,
+                            existingRow.updated_at,
+                        ]
+                    );
+                }
+            });
             return auditRes;
         }
 
@@ -1112,20 +1264,40 @@ export function createBrickExchangeStore({
         });
     }
 
-    function lookupStoredBundle(brickId, sourceHash = null) {
+    function lookupStoredBundle(brickId, sourceHash = null, orgId = null) {
         if (typeof brickId !== 'string' || brickId.trim().length === 0) {
             return null;
         }
-        const row =
+        const cleanBrickId = brickId.trim();
+        const cleanSourceHash =
             typeof sourceHash === 'string' && sourceHash.trim().length > 0
-                ? sqliteHandle.queryOne(
-                      'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? AND source_hash = ?',
-                      [brickId.trim(), sourceHash.trim()]
-                  )
-                : sqliteHandle.queryOne(
-                      'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? ORDER BY published_at DESC, rowid DESC LIMIT 1',
-                      [brickId.trim()]
-                  );
+                ? sourceHash.trim()
+                : null;
+        const cleanOrgId =
+            typeof orgId === 'string' && orgId.trim().length > 0 ? orgId.trim() : null;
+
+        let row;
+        if (cleanSourceHash && cleanOrgId) {
+            row = sqliteHandle.queryOne(
+                'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? AND source_hash = ? AND org_id = ?',
+                [cleanBrickId, cleanSourceHash, cleanOrgId]
+            );
+        } else if (cleanSourceHash) {
+            row = sqliteHandle.queryOne(
+                'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? AND source_hash = ?',
+                [cleanBrickId, cleanSourceHash]
+            );
+        } else if (cleanOrgId) {
+            row = sqliteHandle.queryOne(
+                'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? AND org_id = ? ORDER BY published_at DESC, rowid DESC LIMIT 1',
+                [cleanBrickId, cleanOrgId]
+            );
+        } else {
+            row = sqliteHandle.queryOne(
+                'SELECT bundle_json FROM sealed_bricks WHERE brick_id = ? ORDER BY published_at DESC, rowid DESC LIMIT 1',
+                [cleanBrickId]
+            );
+        }
         if (!row || typeof row.bundle_json !== 'string') return null;
         try {
             return JSON.parse(row.bundle_json);
@@ -1134,11 +1306,21 @@ export function createBrickExchangeStore({
         }
     }
 
-    function publishSealedBrick(
-        bundle,
-        { actorId = null, trustedPublicKeyPem = null } = {}
-    ) {
+    function publishSealedBrick(bundle, options = {}) {
         const tool = 'brick-exchange.publish';
+        const { actorId = null, trustedPublicKeyPem = null } = isPlainObject(options)
+            ? options
+            : {};
+
+        if (hasInvalidUnicodeDeep(bundle) || hasInvalidUnicodeDeep(options)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
+
         const sealCheck = verifyBrickBundle(bundle, { trustedPublicKeyPem });
         if (!sealCheck || !sealCheck.ok) {
             return (
@@ -1161,21 +1343,6 @@ export function createBrickExchangeStore({
             typeof actorId === 'string' && actorId.trim().length > 0
                 ? actorId.trim()
                 : bundle.authorId;
-        const actor = getMember(effectiveActorId);
-        const org = getOrg(bundle.orgId);
-
-        const pubPolicy = canPublishBrick({
-            actor,
-            org,
-            bundle,
-            scope: 'team',
-        });
-        if (!pubPolicy || !pubPolicy.ok) {
-            return (
-                pubPolicy ||
-                errorEnvelope('PUBLISH_DENIED', 'Actor is not authorized to publish brick', null, tool)
-            );
-        }
 
         const sourceHash = bundle.lineage.sourceHash;
         const keyId = bundle.attestation.keyId;
@@ -1186,7 +1353,78 @@ export function createBrickExchangeStore({
                 ? bundle.createdAt
                 : publishedAt;
 
+        let txError = null;
+        let actor = null;
+        let wasExistingRow = false;
+        let previousRow = null;
+        let previousFtsRow = null;
+
         sqliteHandle.transaction(() => {
+            actor = getMember(effectiveActorId);
+            const org = getOrg(bundle.orgId);
+
+            const pubPolicy = canPublishBrick({
+                actor,
+                org,
+                bundle,
+                scope: 'team',
+            });
+            if (!pubPolicy || !pubPolicy.ok) {
+                txError =
+                    pubPolicy ||
+                    errorEnvelope(
+                        'PUBLISH_DENIED',
+                        'Actor is not authorized to publish brick',
+                        null,
+                        tool
+                    );
+                return;
+            }
+
+            const existingExact = sqliteHandle.queryOne(
+                'SELECT * FROM sealed_bricks WHERE brick_id = ? AND source_hash = ?',
+                [bundle.brickId, sourceHash]
+            );
+            const existingByBrick =
+                sqliteHandle.queryOne(
+                    'SELECT org_id FROM sealed_bricks WHERE brick_id = ? AND org_id != ? LIMIT 1',
+                    [bundle.brickId, String(bundle.orgId)]
+                ) ||
+                sqliteHandle.queryOne(
+                    'SELECT org_id FROM sealed_bricks WHERE brick_id = ? LIMIT 1',
+                    [bundle.brickId]
+                );
+
+            const conflictingRow =
+                existingExact && String(existingExact.org_id) !== String(bundle.orgId)
+                    ? existingExact
+                    : existingByBrick && String(existingByBrick.org_id) !== String(bundle.orgId)
+                      ? existingByBrick
+                      : null;
+
+            if (conflictingRow) {
+                txError = errorEnvelope(
+                    'BRICK_ORG_CONFLICT',
+                    'Brick ID is already registered to another organization',
+                    {
+                        brickId: bundle.brickId,
+                        existingOrgId: String(conflictingRow.org_id),
+                        attemptedOrgId: String(bundle.orgId),
+                    },
+                    tool
+                );
+                return;
+            }
+
+            wasExistingRow = Boolean(existingExact);
+            previousRow = existingExact || null;
+            if (ftsSupported && wasExistingRow) {
+                previousFtsRow = sqliteHandle.queryOne(
+                    'SELECT name, summary, capabilities, replaces_boilerplate FROM sealed_bricks_fts WHERE brick_id = ? AND source_hash = ?',
+                    [bundle.brickId, sourceHash]
+                );
+            }
+
             sqliteHandle.run(
                 `INSERT OR REPLACE INTO sealed_bricks (
                     brick_id, source_hash, name, summary, brick_class,
@@ -1232,6 +1470,10 @@ export function createBrickExchangeStore({
             }
         });
 
+        if (txError) {
+            return txError;
+        }
+
         const auditRes = auditLog.append({
             tenantId: bundle.orgId,
             actor: actor.id,
@@ -1246,6 +1488,65 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.transaction(() => {
+                if (!wasExistingRow || !previousRow) {
+                    sqliteHandle.run(
+                        'DELETE FROM sealed_bricks WHERE brick_id = ? AND source_hash = ?',
+                        [bundle.brickId, sourceHash]
+                    );
+                    if (ftsSupported) {
+                        sqliteHandle.run(
+                            'DELETE FROM sealed_bricks_fts WHERE brick_id = ? AND source_hash = ?',
+                            [bundle.brickId, sourceHash]
+                        );
+                    }
+                } else {
+                    sqliteHandle.run(
+                        `INSERT OR REPLACE INTO sealed_bricks (
+                            brick_id, source_hash, name, summary, brick_class,
+                            author_id, org_id, capabilities_json, replaces_boilerplate,
+                            estimated_hours_saved, key_id, bundle_json, created_at, published_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [
+                            previousRow.brick_id,
+                            previousRow.source_hash,
+                            previousRow.name,
+                            previousRow.summary,
+                            previousRow.brick_class,
+                            previousRow.author_id,
+                            previousRow.org_id,
+                            previousRow.capabilities_json,
+                            previousRow.replaces_boilerplate,
+                            previousRow.estimated_hours_saved,
+                            previousRow.key_id,
+                            previousRow.bundle_json,
+                            previousRow.created_at,
+                            previousRow.published_at,
+                        ]
+                    );
+                    if (ftsSupported) {
+                        sqliteHandle.run(
+                            'DELETE FROM sealed_bricks_fts WHERE brick_id = ? AND source_hash = ?',
+                            [bundle.brickId, sourceHash]
+                        );
+                        if (previousFtsRow) {
+                            sqliteHandle.run(
+                                `INSERT INTO sealed_bricks_fts (
+                                    brick_id, source_hash, name, summary, capabilities, replaces_boilerplate
+                                ) VALUES (?, ?, ?, ?, ?, ?)`,
+                                [
+                                    bundle.brickId,
+                                    sourceHash,
+                                    previousFtsRow.name,
+                                    previousFtsRow.summary,
+                                    previousFtsRow.capabilities,
+                                    previousFtsRow.replaces_boilerplate,
+                                ]
+                            );
+                        }
+                    }
+                }
+            });
             return auditRes;
         }
 
@@ -1265,6 +1566,14 @@ export function createBrickExchangeStore({
         if (!isPlainObject(rawInput)) {
             return errorEnvelope('INVALID_GRANT_INPUT', 'Grant payload must be an object', null, tool);
         }
+        if (hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
 
         const {
             issuerId,
@@ -1275,90 +1584,116 @@ export function createBrickExchangeStore({
             expiresAt,
         } = rawInput;
 
-        const bundle = lookupStoredBundle(brickId, sourceHash);
-        if (!bundle) {
-            return errorEnvelope(
-                'BRICK_NOT_FOUND',
-                `Sealed brick "${String(brickId || '')}" was not found`,
-                null,
-                tool
+        let txError = null;
+        let issuer = null;
+        let bundle = null;
+        let grant = null;
+
+        sqliteHandle.transaction(() => {
+            issuer = typeof issuerId === 'string' ? getMember(issuerId) : null;
+            bundle =
+                (issuer?.orgId
+                    ? lookupStoredBundle(brickId, sourceHash, issuer.orgId)
+                    : null) || lookupStoredBundle(brickId, sourceHash, null);
+
+            if (!bundle) {
+                txError = errorEnvelope(
+                    'BRICK_NOT_FOUND',
+                    `Sealed brick "${String(brickId || '')}" was not found`,
+                    null,
+                    tool
+                );
+                return;
+            }
+
+            const org = getOrg(bundle.orgId);
+            const pubPolicy = canPublishBrick({
+                actor: issuer,
+                org,
+                bundle,
+                scope,
+            });
+            if (!pubPolicy || !pubPolicy.ok) {
+                txError =
+                    pubPolicy ||
+                    errorEnvelope(
+                        'PUBLISH_DENIED',
+                        'Issuer is not authorized to grant brick',
+                        null,
+                        tool
+                    );
+                return;
+            }
+
+            const uniqueRecipients = normalizeStringArray(recipients);
+            if (!Array.isArray(recipients) || uniqueRecipients.length === 0) {
+                txError = errorEnvelope(
+                    'INVALID_GRANT_RECIPIENTS',
+                    'Grant recipients must be a non-empty array of member IDs',
+                    null,
+                    tool
+                );
+                return;
+            }
+
+            const nowMs = safeNowMs();
+            const expiresMs =
+                typeof expiresAt === 'string' || typeof expiresAt === 'number'
+                    ? Date.parse(String(expiresAt))
+                    : Number.NaN;
+            if (
+                !Number.isFinite(expiresMs) ||
+                expiresMs <= nowMs ||
+                expiresMs > MAX_SAFE_DATE_MS
+            ) {
+                txError = errorEnvelope(
+                    'INVALID_GRANT_EXPIRY',
+                    'Grant expiresAt must be a valid future ISO timestamp',
+                    { expiresAt },
+                    tool
+                );
+                return;
+            }
+
+            const resolvedSourceHash = bundle.lineage.sourceHash;
+            const grantId = `grant_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+            const createdAt = new Date(nowMs).toISOString();
+            const normalizedExpiresAt = new Date(expiresMs).toISOString();
+
+            grant = {
+                id: grantId,
+                brickId: bundle.brickId,
+                sourceHash: resolvedSourceHash,
+                issuerId: issuer.id,
+                scope,
+                recipients: uniqueRecipients,
+                expiresAt: normalizedExpiresAt,
+                revoked: false,
+                reshare: false,
+                createdAt,
+            };
+
+            sqliteHandle.run(
+                `INSERT INTO grants (
+                    id, brick_id, source_hash, issuer_id, scope,
+                    recipients_json, expires_at, revoked, reshare, created_at, revoked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL)`,
+                [
+                    grant.id,
+                    grant.brickId,
+                    grant.sourceHash,
+                    grant.issuerId,
+                    grant.scope,
+                    JSON.stringify(grant.recipients),
+                    grant.expiresAt,
+                    grant.createdAt,
+                ]
             );
-        }
-
-        const issuer = typeof issuerId === 'string' ? getMember(issuerId) : null;
-        const org = getOrg(bundle.orgId);
-
-        const pubPolicy = canPublishBrick({
-            actor: issuer,
-            org,
-            bundle,
-            scope,
         });
-        if (!pubPolicy || !pubPolicy.ok) {
-            return (
-                pubPolicy ||
-                errorEnvelope('PUBLISH_DENIED', 'Issuer is not authorized to grant brick', null, tool)
-            );
+
+        if (txError) {
+            return txError;
         }
-
-        const uniqueRecipients = normalizeStringArray(recipients);
-        if (!Array.isArray(recipients) || uniqueRecipients.length === 0) {
-            return errorEnvelope(
-                'INVALID_GRANT_RECIPIENTS',
-                'Grant recipients must be a non-empty array of member IDs',
-                null,
-                tool
-            );
-        }
-
-        const nowMs = safeNowMs();
-        const expiresMs =
-            typeof expiresAt === 'string' || typeof expiresAt === 'number'
-                ? Date.parse(String(expiresAt))
-                : Number.NaN;
-        if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-            return errorEnvelope(
-                'INVALID_GRANT_EXPIRY',
-                'Grant expiresAt must be a valid future ISO timestamp',
-                { expiresAt },
-                tool
-            );
-        }
-
-        const resolvedSourceHash = bundle.lineage.sourceHash;
-        const grantId = `grant_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-        const createdAt = new Date(nowMs).toISOString();
-        const normalizedExpiresAt = new Date(expiresMs).toISOString();
-
-        const grant = {
-            id: grantId,
-            brickId: bundle.brickId,
-            sourceHash: resolvedSourceHash,
-            issuerId: issuer.id,
-            scope,
-            recipients: uniqueRecipients,
-            expiresAt: normalizedExpiresAt,
-            revoked: false,
-            reshare: false,
-            createdAt,
-        };
-
-        sqliteHandle.run(
-            `INSERT INTO grants (
-                id, brick_id, source_hash, issuer_id, scope,
-                recipients_json, expires_at, revoked, reshare, created_at, revoked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL)`,
-            [
-                grant.id,
-                grant.brickId,
-                grant.sourceHash,
-                grant.issuerId,
-                grant.scope,
-                JSON.stringify(grant.recipients),
-                grant.expiresAt,
-                grant.createdAt,
-            ]
-        );
 
         const auditRes = auditLog.append({
             tenantId: bundle.orgId,
@@ -1376,6 +1711,7 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.run('DELETE FROM grants WHERE id = ?', [grant.id]);
             return auditRes;
         }
 
@@ -1386,8 +1722,18 @@ export function createBrickExchangeStore({
         );
     }
 
-    function revokeGrant({ actorId, grantId } = {}) {
+    function revokeGrant(rawInput = {}) {
         const tool = 'brick-exchange.revoke';
+        if (rawInput !== null && typeof rawInput === 'object' && hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
+
+        const { actorId, grantId } = isPlainObject(rawInput) ? rawInput : rawInput || {};
         if (typeof grantId !== 'string' || grantId.trim().length === 0) {
             return errorEnvelope('INVALID_GRANT_ID', 'grantId is required', null, tool);
         }
@@ -1395,50 +1741,85 @@ export function createBrickExchangeStore({
             return errorEnvelope('REVOKE_DENIED', 'actorId is required to revoke grant', null, tool);
         }
 
-        const grantRow = sqliteHandle.queryOne('SELECT * FROM grants WHERE id = ?', [
-            grantId.trim(),
-        ]);
-        if (!grantRow) {
-            return errorEnvelope(
-                'GRANT_NOT_FOUND',
-                `Grant "${grantId}" does not exist`,
-                null,
-                tool
+        let txError = null;
+        let alreadyRevoked = false;
+        let existingGrant = null;
+        let updatedGrant = null;
+        let actor = null;
+        let ownerOrgId = null;
+
+        sqliteHandle.transaction(() => {
+            const grantRow = sqliteHandle.queryOne('SELECT * FROM grants WHERE id = ?', [
+                grantId.trim(),
+            ]);
+            if (!grantRow) {
+                txError = errorEnvelope(
+                    'GRANT_NOT_FOUND',
+                    `Grant "${grantId}" does not exist`,
+                    null,
+                    tool
+                );
+                return;
+            }
+
+            existingGrant = hydrateGrantRow(grantRow);
+            actor = getMember(actorId);
+            const issuer = getMember(existingGrant.issuerId);
+            const storedBundle =
+                (issuer?.orgId
+                    ? lookupStoredBundle(
+                          existingGrant.brickId,
+                          existingGrant.sourceHash,
+                          issuer.orgId
+                      )
+                    : null) ||
+                lookupStoredBundle(existingGrant.brickId, existingGrant.sourceHash, null);
+            ownerOrgId = storedBundle?.orgId || issuer?.orgId || null;
+            const ownerOrg = ownerOrgId ? getOrg(ownerOrgId) : null;
+
+            const isSameOrgPublisher =
+                Boolean(actor) &&
+                Boolean(ownerOrg) &&
+                actor.orgId === ownerOrg.id &&
+                actor.publisher === true &&
+                (!Array.isArray(ownerOrg.publishers) || ownerOrg.publishers.includes(actor.id));
+
+            if (!actor || (actor.id !== existingGrant.issuerId && !isSameOrgPublisher)) {
+                txError = errorEnvelope(
+                    'REVOKE_DENIED',
+                    'Only the grant issuer or an authorized publisher in the source organization may revoke this grant',
+                    null,
+                    tool
+                );
+                return;
+            }
+
+            if (existingGrant.revoked === true) {
+                alreadyRevoked = true;
+                updatedGrant = existingGrant;
+                return;
+            }
+
+            const revokedAt = new Date(safeNowMs()).toISOString();
+            sqliteHandle.run(
+                'UPDATE grants SET revoked = 1, revoked_at = ? WHERE id = ?',
+                [revokedAt, existingGrant.id]
             );
+
+            updatedGrant = hydrateGrantRow(
+                sqliteHandle.queryOne('SELECT * FROM grants WHERE id = ?', [existingGrant.id])
+            );
+        });
+
+        if (txError) {
+            return txError;
         }
 
-        const existingGrant = hydrateGrantRow(grantRow);
-        const actor = getMember(actorId);
-        const issuer = getMember(existingGrant.issuerId);
-        const storedBundle = lookupStoredBundle(existingGrant.brickId, existingGrant.sourceHash);
-        const ownerOrgId = storedBundle?.orgId || issuer?.orgId || null;
-        const ownerOrg = ownerOrgId ? getOrg(ownerOrgId) : null;
-
-        const isSameOrgPublisher =
-            Boolean(actor) &&
-            Boolean(ownerOrg) &&
-            actor.orgId === ownerOrg.id &&
-            actor.publisher === true &&
-            (!Array.isArray(ownerOrg.publishers) || ownerOrg.publishers.includes(actor.id));
-
-        if (!actor || (actor.id !== existingGrant.issuerId && !isSameOrgPublisher)) {
-            return errorEnvelope(
-                'REVOKE_DENIED',
-                'Only the grant issuer or an authorized publisher in the source organization may revoke this grant',
-                null,
-                tool
-            );
+        if (alreadyRevoked) {
+            return okEnvelope(tool, `Revoked grant "${existingGrant.id}"`, {
+                grant: updatedGrant,
+            });
         }
-
-        const revokedAt = new Date(safeNowMs()).toISOString();
-        sqliteHandle.run(
-            'UPDATE grants SET revoked = 1, revoked_at = ? WHERE id = ?',
-            [revokedAt, existingGrant.id]
-        );
-
-        const updatedGrant = hydrateGrantRow(
-            sqliteHandle.queryOne('SELECT * FROM grants WHERE id = ?', [existingGrant.id])
-        );
 
         const auditRes = auditLog.append({
             tenantId: ownerOrgId || actor.orgId,
@@ -1453,6 +1834,10 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.run(
+                'UPDATE grants SET revoked = 0, revoked_at = NULL WHERE id = ?',
+                [existingGrant.id]
+            );
             return auditRes;
         }
 
@@ -1550,9 +1935,10 @@ export function createBrickExchangeStore({
         viewerId,
         brickId,
         sourceHash = null,
-        nowMs = safeNowMs(),
+        nowMs,
     } = {}) {
         const tool = 'brick-exchange.brick';
+        const evalNowMs = resolveSafeEvalNowMs(nowMs, safeNowMs);
         if (
             typeof viewerId !== 'string' ||
             viewerId.trim().length === 0 ||
@@ -1590,7 +1976,7 @@ export function createBrickExchangeStore({
             } catch {
                 continue;
             }
-            const vis = evaluateVisibilityForBundle(viewer, viewerOrg, bundle, nowMs);
+            const vis = evaluateVisibilityForBundle(viewer, viewerOrg, bundle, evalNowMs);
             if (vis.allowed) {
                 const adoptionCount = countAdoptionsForBrick(
                     bundle.brickId,
@@ -1615,9 +2001,10 @@ export function createBrickExchangeStore({
     function listVisibleBricks({
         viewerId,
         query = '',
-        nowMs = safeNowMs(),
+        nowMs,
     } = {}) {
         const tool = 'brick-exchange.bricks';
+        const evalNowMs = resolveSafeEvalNowMs(nowMs, safeNowMs);
         if (typeof viewerId !== 'string' || viewerId.trim().length === 0) {
             return errorEnvelope('VIEWER_REQUIRED', 'viewerId is required', null, tool);
         }
@@ -1628,19 +2015,29 @@ export function createBrickExchangeStore({
             return okEnvelope(tool, 'Listed 0 visible bricks', { bricks: [] });
         }
 
-        const allRows = sqliteHandle.query(
-            'SELECT brick_id, source_hash, bundle_json FROM sealed_bricks ORDER BY published_at DESC, brick_id ASC'
+        const candidateRows = sqliteHandle.query(
+            `SELECT brick_id, source_hash, bundle_json
+             FROM sealed_bricks
+             WHERE org_id = ?
+                OR EXISTS (
+                    SELECT 1 FROM grants g
+                    WHERE g.brick_id = sealed_bricks.brick_id
+                      AND g.source_hash = sealed_bricks.source_hash
+                      AND g.revoked = 0
+                )
+             ORDER BY published_at DESC, brick_id ASC`,
+            [viewer.orgId]
         );
 
         const authorizedItems = [];
-        for (const row of allRows) {
+        for (const row of candidateRows) {
             let bundle;
             try {
                 bundle = JSON.parse(String(row.bundle_json));
             } catch {
                 continue;
             }
-            const vis = evaluateVisibilityForBundle(viewer, viewerOrg, bundle, nowMs);
+            const vis = evaluateVisibilityForBundle(viewer, viewerOrg, bundle, evalNowMs);
             if (!vis.allowed) {
                 continue;
             }
@@ -1700,12 +2097,24 @@ export function createBrickExchangeStore({
             filteredItems = authorizedItems.filter((item) => matchedKeys.has(item.key));
         }
 
+        const adoptionCounts = new Map();
+        if (filteredItems.length > 0) {
+            const adoptionRows = sqliteHandle.query(
+                'SELECT brick_id, source_hash, COUNT(*) AS cnt FROM adoptions GROUP BY brick_id, source_hash'
+            );
+            for (const aRow of adoptionRows) {
+                adoptionCounts.set(
+                    `${String(aRow.brick_id)}:${String(aRow.source_hash)}`,
+                    Number(aRow.cnt ?? 0)
+                );
+            }
+        }
+
         const bricks = filteredItems.map((item) => ({
             ...item.bundle,
-            adoptionCount: countAdoptionsForBrick(
-                item.bundle.brickId,
-                item.bundle.lineage.sourceHash
-            ),
+            adoptionCount:
+                adoptionCounts.get(`${item.bundle.brickId}:${item.bundle.lineage.sourceHash}`) ??
+                0,
             access: item.access,
         }));
 
@@ -1718,9 +2127,10 @@ export function createBrickExchangeStore({
         sourceHash = null,
         repoSignalsByOrg = {},
         repoRoot = null,
-        nowMs = safeNowMs(),
+        nowMs,
     } = {}) {
         const tool = 'brick-exchange.suggest';
+        const evalNowMs = resolveSafeEvalNowMs(nowMs, safeNowMs);
         if (typeof actorId !== 'string' || actorId.trim().length === 0) {
             return errorEnvelope('ACTOR_REQUIRED', 'actorId is required', null, tool);
         }
@@ -1733,7 +2143,9 @@ export function createBrickExchangeStore({
             return errorEnvelope('ACTOR_NOT_FOUND', `Actor "${actorId}" was not found`, null, tool);
         }
 
-        const bundle = lookupStoredBundle(brickId, sourceHash);
+        const bundle =
+            (actor?.orgId ? lookupStoredBundle(brickId, sourceHash, actor.orgId) : null) ||
+            lookupStoredBundle(brickId, sourceHash, null);
         if (!bundle) {
             return errorEnvelope('BRICK_NOT_FOUND', `Sealed brick "${brickId}" was not found`, null, tool);
         }
@@ -1840,7 +2252,7 @@ export function createBrickExchangeStore({
                     sourceOrg,
                     bundle,
                     grant: null,
-                    nowMs,
+                    nowMs: evalNowMs,
                 });
             } else {
                 const previewGrant = {
@@ -1850,7 +2262,9 @@ export function createBrickExchangeStore({
                     issuerId: actor.id,
                     scope: 'federated',
                     recipients: [member.id],
-                    expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+                    expiresAt: new Date(
+                        Math.min(MAX_SAFE_DATE_MS, evalNowMs + 86_400_000)
+                    ).toISOString(),
                     revoked: false,
                     reshare: false,
                 };
@@ -1861,7 +2275,7 @@ export function createBrickExchangeStore({
                     issuer: actor,
                     bundle,
                     grant: previewGrant,
-                    nowMs,
+                    nowMs: evalNowMs,
                 });
             }
 
@@ -2042,17 +2456,28 @@ export function createBrickExchangeStore({
         );
     }
 
-    async function recordAdoption({
-        userId,
-        brickId,
-        sourceHash = null,
-        grantId = null,
-        bindingHash = '',
-        localChecksPassed = true,
-        hydraRequestId = null,
-        nowMs = safeNowMs(),
-    } = {}) {
+    async function recordAdoption(rawInput = {}) {
         const tool = 'brick-exchange.adopt';
+        if (rawInput !== null && typeof rawInput === 'object' && hasInvalidUnicodeDeep(rawInput)) {
+            return errorEnvelope(
+                'INVALID_UNICODE_INPUT',
+                'Input contains lone UTF-16 surrogates',
+                null,
+                tool
+            );
+        }
+
+        const {
+            userId,
+            brickId,
+            sourceHash = null,
+            grantId = null,
+            bindingHash = '',
+            localChecksPassed = true,
+            hydraRequestId = null,
+            nowMs,
+        } = isPlainObject(rawInput) ? rawInput : rawInput || {};
+
         if (localChecksPassed !== true) {
             return errorEnvelope(
                 'LOCAL_VERIFICATION_REQUIRED',
@@ -2062,59 +2487,72 @@ export function createBrickExchangeStore({
             );
         }
 
-        const visibleRes = getVisibleBrick({
-            viewerId: userId,
-            brickId,
-            sourceHash,
-            nowMs,
-        });
-        if (!visibleRes.ok) {
-            return visibleRes;
-        }
-
-        const viewer = getMember(userId);
-        const resolvedBundle = visibleRes.data.brick;
-        const resolvedSourceHash = resolvedBundle.lineage.sourceHash;
-        const effectiveGrantId =
-            (typeof grantId === 'string' && grantId.trim().length > 0 ? grantId.trim() : null) ||
-            visibleRes.data.access?.grantId ||
-            null;
+        const evalNowMs = resolveSafeEvalNowMs(nowMs, safeNowMs);
         const cleanHydraReqId =
             typeof hydraRequestId === 'string' && hydraRequestId.trim().length > 0
                 ? hydraRequestId.trim()
                 : null;
-        const adoptedAt = new Date(nowMs).toISOString();
 
-        const adoption = {
-            id: `adopt_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
-            userId: viewer.id,
-            orgId: viewer.orgId,
-            brickId: resolvedBundle.brickId,
-            sourceHash: resolvedSourceHash,
-            grantId: effectiveGrantId,
-            bindingHash: String(bindingHash || ''),
-            localChecksPassed: true,
-            hydraRequestId: cleanHydraReqId,
-            adoptedAt,
-        };
+        let txError = null;
+        let viewer = null;
+        let adoption = null;
 
-        sqliteHandle.run(
-            `INSERT INTO adoptions (
-                id, user_id, org_id, brick_id, source_hash,
-                grant_id, binding_hash, local_checks_passed, hydra_request_id, adopted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-            [
-                adoption.id,
-                adoption.userId,
-                adoption.orgId,
-                adoption.brickId,
-                adoption.sourceHash,
-                adoption.grantId,
-                adoption.bindingHash,
-                adoption.hydraRequestId,
-                adoption.adoptedAt,
-            ]
-        );
+        sqliteHandle.transaction(() => {
+            const visibleRes = getVisibleBrick({
+                viewerId: userId,
+                brickId,
+                sourceHash,
+                nowMs: evalNowMs,
+            });
+            if (!visibleRes.ok) {
+                txError = visibleRes;
+                return;
+            }
+
+            viewer = getMember(userId);
+            const resolvedBundle = visibleRes.data.brick;
+            const resolvedSourceHash = resolvedBundle.lineage.sourceHash;
+            const effectiveGrantId =
+                (typeof grantId === 'string' && grantId.trim().length > 0 ? grantId.trim() : null) ||
+                visibleRes.data.access?.grantId ||
+                null;
+            const adoptedAt = new Date(evalNowMs).toISOString();
+
+            adoption = {
+                id: `adopt_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+                userId: viewer.id,
+                orgId: viewer.orgId,
+                brickId: resolvedBundle.brickId,
+                sourceHash: resolvedSourceHash,
+                grantId: effectiveGrantId,
+                bindingHash: String(bindingHash || ''),
+                localChecksPassed: true,
+                hydraRequestId: cleanHydraReqId,
+                adoptedAt,
+            };
+
+            sqliteHandle.run(
+                `INSERT INTO adoptions (
+                    id, user_id, org_id, brick_id, source_hash,
+                    grant_id, binding_hash, local_checks_passed, hydra_request_id, adopted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+                [
+                    adoption.id,
+                    adoption.userId,
+                    adoption.orgId,
+                    adoption.brickId,
+                    adoption.sourceHash,
+                    adoption.grantId,
+                    adoption.bindingHash,
+                    adoption.hydraRequestId,
+                    adoption.adoptedAt,
+                ]
+            );
+        });
+
+        if (txError) {
+            return txError;
+        }
 
         const auditRes = auditLog.append({
             tenantId: viewer.orgId,
@@ -2131,6 +2569,7 @@ export function createBrickExchangeStore({
             },
         });
         if (!auditRes.ok) {
+            sqliteHandle.run('DELETE FROM adoptions WHERE id = ?', [adoption.id]);
             return auditRes;
         }
 
@@ -2245,15 +2684,16 @@ export function createBrickExchangeStore({
         maxHops = 2,
         namespace = 'brick-ontology',
         hydraOpenCypherClient = null,
-        nowMs = safeNowMs(),
+        nowMs,
     } = {}) {
         const tool = 'brick-exchange.ontology.compose';
+        const evalNowMs = resolveSafeEvalNowMs(nowMs, safeNowMs);
         if (typeof viewerId !== 'string' || viewerId.trim().length === 0) {
             return errorEnvelope('VIEWER_REQUIRED', 'viewerId is required for permission-gated ontology traversal', null, tool);
         }
 
         // Permission-Before-Traversal: ONLY bricks authorized for viewerId enter the ontology graph
-        const visibleRes = listVisibleBricks({ viewerId: viewerId.trim(), nowMs });
+        const visibleRes = listVisibleBricks({ viewerId: viewerId.trim(), nowMs: evalNowMs });
         if (!visibleRes.ok) {
             return visibleRes;
         }
@@ -2327,97 +2767,6 @@ export function createBrickExchangeStore({
 }
 
 /**
- * Execute a cryptographically sealed brick bundle locally against a recipient's
- * sample input and Hexagonal `binding` adapter with zero network upload (`INV-LEGO-35`).
- *
- * @param {object} [options={}]
- */
-export async function tryBrickLocally({
-    bundle,
-    binding = {},
-    sampleInput,
-    customRunner = null,
-    timeoutMs,
-    maxMemoryMb,
-} = {}) {
-    const tool = 'brick-exchange.try';
-    const sealCheck = verifyBrickBundle(bundle);
-    if (!sealCheck || !sealCheck.ok) {
-        return errorEnvelope(
-            sealCheck?.error?.code || 'INVALID_BRICK_BUNDLE',
-            sealCheck?.error?.message || 'Sealed brick bundle verification failed',
-            sealCheck?.error?.details ?? null,
-            tool
-        );
-    }
-
-    const inputSchema = bundle.blueprint?.inputSchema;
-    if (inputSchema !== undefined && inputSchema !== null) {
-        const inRes = validateSchema(inputSchema, sampleInput, {
-            stripUnknown: false,
-            tool,
-        });
-        if (!inRes.ok) {
-            return errorEnvelope(
-                'SAMPLE_INPUT_INVALID',
-                `Recipient sampleInput failed brick inputSchema validation: ${inRes.error.message}`,
-                inRes.error.details ?? null,
-                tool
-            );
-        }
-    }
-
-    const execRes = await executeInBrickSandbox({
-        source: bundle.source,
-        exportName: bundle.blueprint?.exportName || 'default',
-        input: sampleInput,
-        binding,
-        customRunner,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        ...(maxMemoryMb !== undefined ? { maxMemoryMb } : {}),
-    });
-
-    if (!execRes || !execRes.ok) {
-        return errorEnvelope(
-            execRes?.error?.code || 'SANDBOX_EXECUTION_ERROR',
-            execRes?.error?.message || 'Sealed brick execution failed on local sample',
-            execRes?.error?.details ?? null,
-            tool
-        );
-    }
-
-    const outputSchema = bundle.blueprint?.outputSchema;
-    if (outputSchema !== undefined && outputSchema !== null) {
-        const outRes = validateSchema(outputSchema, execRes.data.output, {
-            stripUnknown: false,
-            tool,
-        });
-        if (!outRes.ok) {
-            return errorEnvelope(
-                'SAMPLE_OUTPUT_INVALID',
-                `Brick sandbox output failed outputSchema validation: ${outRes.error.message}`,
-                outRes.error.details ?? null,
-                tool
-            );
-        }
-    }
-
-    const bindingHash = computeBindingHash(binding);
-
-    return okEnvelope(
-        tool,
-        `Verified sealed brick "${bundle.brickId}" locally against recipient sample`,
-        {
-            brickId: bundle.brickId,
-            sourceHash: bundle.lineage.sourceHash,
-            bindingHash,
-            output: execRes.data.output,
-            durationMs: execRes.data.durationMs,
-        }
-    );
-}
-
-/**
  * Vendor a verified sealed brick bundle into `<targetRepoDir>/bricks/<brickId>/`,
  * scaffold a non-destructive local `binding.js` if absent, and pin provenance in
  * `<targetRepoDir>/.brick-lock.json` (`INV-LEGO-35`).
@@ -2488,10 +2837,14 @@ export async function adoptBrickIntoRepo({
         synthesizedBindingData = synthRes.data;
     }
 
+    const effectiveBinding = synthesizedBindingData
+        ? { ...(synthesizedBindingData.binding || {}), ...(binding || {}) }
+        : binding || {};
+
     if (sampleInput !== undefined) {
         const tryRes = await tryBrickLocally({
             bundle,
-            binding,
+            binding: effectiveBinding,
             sampleInput,
             customRunner,
         });
@@ -2622,12 +2975,15 @@ export async function adoptBrickIntoRepo({
     };
     fs.writeFileSync(lockfilePath, `${JSON.stringify(deterministicLock, null, 2)}\n`, 'utf8');
 
+    const bindingHash = computeBindingHash(effectiveBinding);
+
     return okEnvelope(
         tool,
         `Vendored sealed brick "${bundle.brickId}" into ${path.join('bricks', bundle.brickId)}`,
         {
             brickId: bundle.brickId,
             sourceHash: bundle.lineage.sourceHash,
+            bindingHash,
             entryPath,
             bindingPath,
             bundlePath: bundleSealPath,

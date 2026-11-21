@@ -1394,6 +1394,10 @@ export function createDeltaContextTracker({
         return { ...stored };
     }
 
+    function clearReadMemo() {
+        readMemo.clear();
+    }
+
     function getMetrics() {
         return {
             seenChunkCount: seenChunkIds.size,
@@ -1414,6 +1418,7 @@ export function createDeltaContextTracker({
         recordFileDigest,
         checkReadMemo,
         recordReadMemo,
+        clearReadMemo,
         getMetrics
     };
 }
@@ -2587,6 +2592,7 @@ export function createGroundedHarnessLoop(options = {}) {
     let ragBuildCount = 0;
 
     const committedWriteCounts = new Map();
+    const unknownCommitWrites = new Map();
     const failedCallPreviews = new Map();
     const executedSignatures = new Set();
     const pendingCalls = new Map();
@@ -2606,6 +2612,8 @@ export function createGroundedHarnessLoop(options = {}) {
         outputDefectsCaught: 0,
         timeoutsWithPartialStdout: 0,
         duplicateWritesBlocked: 0,
+        unknownCommits: 0,
+        unknownCommitHolds: 0,
         policyFloorBlocks: 0,
         secretLeaksBlocked: 0,
         softHoldsTriggered: 0,
@@ -2894,6 +2902,36 @@ export function createGroundedHarnessLoop(options = {}) {
             );
         }
 
+        // 3.5. Ambiguous UNKNOWN_COMMIT write reconciliation gate
+        if (isMutating && unknownCommitWrites.has(callSignature)) {
+            const ucEntry = unknownCommitWrites.get(callSignature);
+            if (!ucEntry.reconciledByRead) {
+                stats.unknownCommitHolds += 1;
+                const reason = `Prior mutating call "${effectiveTool}" ended in UNKNOWN_COMMIT (timeout or lost response). Execute a read-only reconciliation check first to verify whether the remote mutation already landed before retrying.`;
+                return okEnvelope(
+                    'grounded.intercept',
+                    reason,
+                    {
+                        allowed: false,
+                        decision: 'HOLD_UNKNOWN_COMMIT',
+                        code: 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION',
+                        ruleId: null,
+                        reason,
+                        correctivePrompt: reason,
+                        cachedPreview: ucEntry.preview ?? null,
+                        cachedResult: ucEntry.result ?? null,
+                        callSignature,
+                        toolName: effectiveTool,
+                        isMutating: true,
+                        maxReadStreak: scaleProfile.maxReadStreak,
+                        issues: [{ code: 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION', message: reason }]
+                    }
+                );
+            }
+            // Single reconciled retry unlocked after a read-only check
+            unknownCommitWrites.delete(callSignature);
+        }
+
         // 4. SMALL_MODEL-only placeholder & invalid-date soft-hold
         if (scaleProfile.softHoldPlaceholdersAndDates && opts?.allowPlaceholders !== true) {
             const softIssues = inspectPlaceholdersAndDates(effectiveArgs);
@@ -3080,6 +3118,11 @@ export function createGroundedHarnessLoop(options = {}) {
             pendingDiffsDelta = 0,
             verificationPassed,
             timedOut = false,
+            unknownCommit = false,
+            reconciledOutcome,
+            reconciledCallSignature,
+            readConsistency,
+            authoritativeRead,
             partialStdout,
             stdout,
             stderr = '',
@@ -3096,10 +3139,15 @@ export function createGroundedHarnessLoop(options = {}) {
             : Boolean(pendingMeta?.isMutating);
 
         const isTimedOut = Boolean(timedOut);
-        const effectiveOk = isTimedOut ? false : Boolean(ok);
+        const explicitUnknownCommit = Boolean(unknownCommit);
+        const effectiveOk = isTimedOut || explicitUnknownCommit ? false : Boolean(ok);
+        const isUnknownCommit = !effectiveOk && effectiveMutating && (isTimedOut || explicitUnknownCommit);
+        const outcomeStatus = effectiveOk ? 'COMMITTED' : (isUnknownCommit ? 'UNKNOWN_COMMIT' : 'FAILED');
 
-        if (sig) {
+        if (sig && !isUnknownCommit) {
             executedSignatures.add(sig);
+        } else if (sig && isUnknownCommit) {
+            executedSignatures.delete(sig);
         }
 
         let formattedTimeout = null;
@@ -3122,10 +3170,22 @@ export function createGroundedHarnessLoop(options = {}) {
         if (effectiveOk) {
             if (sig) {
                 failedCallPreviews.delete(sig);
+                unknownCommitWrites.delete(sig);
             }
             if (effectiveMutating) {
                 stats.committedMutations += 1;
+                deltaTracker.clearReadMemo();
                 if (sig) {
+                    for (const existingKey of committedWriteCounts.keys()) {
+                        if (existingKey !== sig) {
+                            committedWriteCounts.delete(existingKey);
+                        }
+                    }
+                    for (const existingUcKey of unknownCommitWrites.keys()) {
+                        if (existingUcKey !== sig) {
+                            unknownCommitWrites.delete(existingUcKey);
+                        }
+                    }
                     committedWriteCounts.set(sig, (committedWriteCounts.get(sig) || 0) + 1);
                 }
                 if (pendingMeta?.targetPath) {
@@ -3134,6 +3194,43 @@ export function createGroundedHarnessLoop(options = {}) {
                 }
             } else {
                 stats.committedReads += 1;
+                const normRecon = String(reconciledOutcome ?? '').trim().toUpperCase();
+                const normConsistency = String(readConsistency ?? '').trim().toUpperCase();
+                const isNonAuthoritativeRead =
+                    normConsistency === 'EVENTUAL' || authoritativeRead === false;
+                const effectiveRecon =
+                    normRecon === 'ALREADY_APPLIED'
+                        ? 'ALREADY_APPLIED'
+                        : isNonAuthoritativeRead
+                            ? 'INCONCLUSIVE'
+                            : normRecon;
+                const targetReconSig = String(reconciledCallSignature ?? '').trim();
+                const isMetaRead = /^(tool_search|tool_describe|whoami|pwd|status|doctor)$/i.test(
+                    String(pendingMeta?.toolName || '')
+                );
+                if (effectiveRecon === 'ALREADY_APPLIED') {
+                    const promoteSig =
+                        targetReconSig ||
+                        Array.from(unknownCommitWrites.keys()).pop() ||
+                        '';
+                    if (promoteSig && unknownCommitWrites.has(promoteSig)) {
+                        unknownCommitWrites.delete(promoteSig);
+                        stats.committedMutations += 1;
+                        executedSignatures.add(promoteSig);
+                        committedWriteCounts.set(
+                            promoteSig,
+                            (committedWriteCounts.get(promoteSig) || 0) + 1
+                        );
+                    }
+                } else if (effectiveRecon !== 'INCONCLUSIVE' && !isMetaRead) {
+                    if (targetReconSig && unknownCommitWrites.has(targetReconSig)) {
+                        unknownCommitWrites.get(targetReconSig).reconciledByRead = true;
+                    } else {
+                        for (const ucEntry of unknownCommitWrites.values()) {
+                            ucEntry.reconciledByRead = true;
+                        }
+                    }
+                }
                 if (sig) {
                     deltaTracker.recordReadMemo(sig, { preview: String(preview ?? ''), result });
                 }
@@ -3146,6 +3243,21 @@ export function createGroundedHarnessLoop(options = {}) {
                     latestVerificationPassed = false;
                 }
             }
+        } else if (isUnknownCommit && sig) {
+            stats.unknownCommits += 1;
+            failedCallPreviews.delete(sig);
+            deltaTracker.clearReadMemo();
+            if (pendingMeta?.targetPath) {
+                mutatedPaths.add(pendingMeta.targetPath);
+                deltaTracker.recordFileDigest(pendingMeta.targetPath, null);
+            }
+            const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
+            unknownCommitWrites.set(sig, {
+                preview: failPreview,
+                result: formattedTimeout ?? result,
+                timedOut: isTimedOut,
+                reconciledByRead: false
+            });
         } else if (sig) {
             const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
             failedCallPreviews.set(sig, {
@@ -3165,10 +3277,12 @@ export function createGroundedHarnessLoop(options = {}) {
         if (isTimedOut && formattedTimeout) {
             return okEnvelope(
                 'grounded.outcome',
-                `Recorded timed-out tool outcome with partial stdout for "${sig}".`,
+                `Recorded ${isUnknownCommit ? 'unknown-commit' : 'timed-out'} tool outcome with partial stdout for "${sig}".`,
                 {
                     callSignature: sig,
                     ok: false,
+                    status: outcomeStatus,
+                    unknownCommit: isUnknownCommit,
                     isMutating: effectiveMutating,
                     timedOut: true,
                     hasFinalAnswer: false,
@@ -3188,10 +3302,12 @@ export function createGroundedHarnessLoop(options = {}) {
             'grounded.outcome',
             effectiveOk
                 ? `Recorded ${effectiveMutating ? 'mutating' : 'read'} outcome for "${sig}".`
-                : `Recorded failed tool outcome for "${sig}".`,
+                : `Recorded ${isUnknownCommit ? 'unknown-commit' : 'failed'} tool outcome for "${sig}".`,
             {
                 callSignature: sig,
                 ok: effectiveOk,
+                status: outcomeStatus,
+                unknownCommit: isUnknownCommit,
                 isMutating: effectiveMutating,
                 timedOut: false,
                 committedReads: stats.committedReads,
@@ -3434,6 +3550,8 @@ export function createGroundedHarnessLoop(options = {}) {
             outputDefectsCaught: stats.outputDefectsCaught,
             timeoutsWithPartialStdout: stats.timeoutsWithPartialStdout,
             duplicateWritesBlocked: stats.duplicateWritesBlocked,
+            unknownCommits: stats.unknownCommits,
+            unknownCommitHolds: stats.unknownCommitHolds,
             policyFloorBlocks: stats.policyFloorBlocks,
             secretLeaksBlocked: stats.secretLeaksBlocked,
             softHoldsTriggered: stats.softHoldsTriggered,

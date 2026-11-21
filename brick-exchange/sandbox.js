@@ -10,50 +10,32 @@
  * - 3-gate pre-seal contract + positive + adversarial fault-injection verifier (`runBrickVerificationGates`)
  */
 
-import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import * as nodeModule from 'node:module';
-import vm from 'node:vm';
 import { okEnvelope, errorEnvelope } from '../http.js';
 import { validateSchema, toJsonSchema } from '../schema.js';
 import { canonicalizeAuditPayload } from '../audit-log.js';
 import { scrubSensitiveText, DEFAULT_SCRUB_MARKERS } from '../security.js';
+import {
+    FORBIDDEN_KEYS as FORBIDDEN_PROTO_KEYS,
+    NODE_HOST_BARE_MODULES as BANNED_HOST_MODULES,
+    isPlainObject,
+    canonicalBrickHash,
+    stripJsCommentsPreservingLiterals,
+    maskStringAndTemplateBodies,
+    decodeJsStringSpecifier,
+} from './source-lexer.js';
+
+export { canonicalBrickHash };
 
 export const DEFAULT_SANDBOX_TIMEOUT_MS = 800;
 export const DEFAULT_SANDBOX_MAX_MEMORY_MB = 32;
 export const MAX_BRICK_SOURCE_BYTES = 65536;
+export const MAX_BRICK_CHECKS = 64;
 
 const MAX_STDIN_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_CHILD_STREAM_BYTES = 2 * 1024 * 1024;
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-const BANNED_HOST_MODULES = new Set([
-    'fs',
-    'fs/promises',
-    'net',
-    'tls',
-    'http',
-    'https',
-    'http2',
-    'dgram',
-    'dns',
-    'dns/promises',
-    'child_process',
-    'worker_threads',
-    'cluster',
-    'os',
-    'v8',
-    'vm',
-    'inspector',
-    'inspector/promises',
-    'module',
-    'process',
-    'readline',
-    'repl',
-    'tty',
-    'wasi',
-    'sqlite',
-]);
+const MAX_PORT_RPC_CALLS = 1024;
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
     'return',
@@ -72,6 +54,15 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
     'do',
 ]);
 
+const CONTROL_HEADER_KEYWORDS = new Set([
+    'if',
+    'while',
+    'for',
+    'with',
+    'catch',
+    'switch',
+]);
+
 // Constructed dynamically so repository-wide Zero-Leak scanners never match pattern definitions.
 const SECRET_PREFIX_LEAK_RE = new RegExp(
     `(?:AIzaSy[A-Za-z0-9_-]{4,}|\\bsk-[A-Za-z0-9_-]{6,}|\\bgh[pousr]_[A-Za-z0-9]{6,}|\\bgithub_pat_[A-Za-z0-9_]{6,}|\\bxox[baprs]-[A-Za-z0-9-]{6,}|-----${'BEGIN'}\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE\\s+KEY)`
@@ -84,10 +75,447 @@ const PRIVATE_IPV4_LEAK_RE = new RegExp(
 );
 
 /**
- * Bootstrap script executed inside the hermetic `node --permission` child process.
- * Reads `{ cjsCode, exportName, input, hasUndefinedInput, bindingData, vmTimeoutMs }` from stdin,
- * evaluates inside a locked `vm.createContext` with `codeGeneration: { strings: false, wasm: false }`,
- * and writes a single JSON result object to stdout.
+ * Shared inner-realm bootstrap evaluated inside `vm.createContext(Object.create(null), ...)`
+ * so zero outer-realm constructors, functions, objects, or prototypes are ever reachable
+ * from untrusted brick code (`SEC-01`).
+ */
+const INNER_REALM_SETUP_SCRIPT = String.raw`(function (__hostBridge) {
+    'use strict';
+
+    globalThis.fetch = undefined;
+    globalThis.process = undefined;
+    globalThis.require = undefined;
+    globalThis.WebSocket = undefined;
+    globalThis.setTimeout = undefined;
+    globalThis.setInterval = undefined;
+    globalThis.clearTimeout = undefined;
+    globalThis.clearInterval = undefined;
+    globalThis.setImmediate = undefined;
+    globalThis.clearImmediate = undefined;
+
+    class TextEncoder {
+        get encoding() {
+            return 'utf-8';
+        }
+        encode(input = '') {
+            const bytes = JSON.parse(__hostBridge.encodeUtf8(String(input)));
+            return new Uint8Array(bytes);
+        }
+        encodeInto(src, dest) {
+            if (!(dest instanceof Uint8Array)) {
+                throw new TypeError('The "dest" argument must be an instance of Uint8Array');
+            }
+            const str = String(src);
+            const bytes = JSON.parse(__hostBridge.encodeUtf8(str));
+            const written = Math.min(bytes.length, dest.length);
+            for (let i = 0; i < written; i += 1) {
+                dest[i] = bytes[i];
+            }
+            return { read: str.length, written };
+        }
+    }
+
+    class TextDecoder {
+        constructor(label = 'utf-8', options = {}) {
+            const opts = options && typeof options === 'object' ? options : {};
+            this.encoding = String(label || 'utf-8').trim().toLowerCase();
+            this.fatal = Boolean(opts.fatal);
+            this.ignoreBOM = Boolean(opts.ignoreBOM);
+            const check = JSON.parse(__hostBridge.checkDecoder(this.encoding, this.fatal, this.ignoreBOM));
+            if (!check.ok) {
+                throw new RangeError(String(check.message || 'Unsupported encoding'));
+            }
+            this.encoding = String(check.encoding || this.encoding);
+        }
+        decode(input) {
+            if (input === undefined) return '';
+            let u8;
+            if (input instanceof Uint8Array) {
+                u8 = input;
+            } else if (input instanceof ArrayBuffer) {
+                u8 = new Uint8Array(input);
+            } else if (ArrayBuffer.isView(input)) {
+                u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+            } else {
+                throw new TypeError('The "input" argument must be an ArrayBuffer or ArrayBufferView');
+            }
+            const arr = new Array(u8.length);
+            for (let i = 0; i < u8.length; i += 1) arr[i] = u8[i];
+            const res = JSON.parse(
+                __hostBridge.decodeBytes(JSON.stringify(arr), this.encoding, this.fatal, this.ignoreBOM)
+            );
+            if (!res.ok) {
+                throw new TypeError(String(res.message || 'Failed to decode bytes'));
+            }
+            return String(res.text);
+        }
+    }
+
+    class URLSearchParams {
+        #pairs = [];
+        constructor(init = '') {
+            if (init instanceof URLSearchParams) {
+                for (const [k, v] of init.entries()) this.#pairs.push([k, v]);
+            } else if (typeof init === 'string') {
+                const parsed = JSON.parse(__hostBridge.parseSearchParams(init));
+                for (let i = 0; i < parsed.length; i += 1) {
+                    this.#pairs.push([String(parsed[i][0]), String(parsed[i][1])]);
+                }
+            } else if (Array.isArray(init)) {
+                for (const pair of init) {
+                    if (!Array.isArray(pair) || pair.length !== 2) {
+                        throw new TypeError('Each query pair must be a 2-tuple');
+                    }
+                    this.#pairs.push([String(pair[0]), String(pair[1])]);
+                }
+            } else if (init && typeof init === 'object') {
+                for (const k of Object.keys(init)) {
+                    this.#pairs.push([String(k), String(init[k])]);
+                }
+            }
+        }
+        append(name, value) {
+            this.#pairs.push([String(name), String(value)]);
+        }
+        delete(name, value) {
+            const key = String(name);
+            const hasVal = arguments.length >= 2 && value !== undefined;
+            const targetVal = hasVal ? String(value) : '';
+            this.#pairs = this.#pairs.filter(([k, v]) => !(k === key && (!hasVal || v === targetVal)));
+        }
+        get(name) {
+            const key = String(name);
+            const hit = this.#pairs.find(([k]) => k === key);
+            return hit ? hit[1] : null;
+        }
+        getAll(name) {
+            const key = String(name);
+            return this.#pairs.filter(([k]) => k === key).map(([, v]) => v);
+        }
+        has(name, value) {
+            const key = String(name);
+            const hasVal = arguments.length >= 2 && value !== undefined;
+            const targetVal = hasVal ? String(value) : '';
+            return this.#pairs.some(([k, v]) => k === key && (!hasVal || v === targetVal));
+        }
+        set(name, value) {
+            const key = String(name);
+            const val = String(value);
+            let replaced = false;
+            const next = [];
+            for (const pair of this.#pairs) {
+                if (pair[0] === key) {
+                    if (!replaced) {
+                        next.push([key, val]);
+                        replaced = true;
+                    }
+                } else {
+                    next.push(pair);
+                }
+            }
+            if (!replaced) next.push([key, val]);
+            this.#pairs = next;
+        }
+        sort() {
+            this.#pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        }
+        get size() {
+            return this.#pairs.length;
+        }
+        *entries() {
+            for (const pair of this.#pairs) yield [pair[0], pair[1]];
+        }
+        *keys() {
+            for (const pair of this.#pairs) yield pair[0];
+        }
+        *values() {
+            for (const pair of this.#pairs) yield pair[1];
+        }
+        [Symbol.iterator]() {
+            return this.entries();
+        }
+        forEach(cb, thisArg) {
+            for (const [k, v] of this.#pairs) {
+                cb.call(thisArg, v, k, this);
+            }
+        }
+        toString() {
+            return String(__hostBridge.stringifySearchParams(JSON.stringify(this.#pairs)));
+        }
+    }
+
+    class URL {
+        constructor(url, base) {
+            const res = JSON.parse(
+                __hostBridge.parseUrl(String(url), base === undefined ? null : String(base))
+            );
+            if (!res.ok) {
+                throw new TypeError(String(res.message || 'Invalid URL'));
+            }
+            this.href = String(res.href);
+            this.origin = String(res.origin);
+            this.protocol = String(res.protocol);
+            this.username = String(res.username);
+            this.password = String(res.password);
+            this.host = String(res.host);
+            this.hostname = String(res.hostname);
+            this.port = String(res.port);
+            this.pathname = String(res.pathname);
+            this.search = String(res.search);
+            this.hash = String(res.hash);
+            this.searchParams = new URLSearchParams(this.search);
+        }
+        toString() {
+            return this.href;
+        }
+        toJSON() {
+            return this.href;
+        }
+    }
+
+    function structuredClone(value) {
+        const seen = new WeakMap();
+        function cloneInner(val) {
+            if (val === null || typeof val !== 'object') {
+                if (typeof val === 'function' || typeof val === 'symbol') {
+                    throw new Error('Value could not be cloned');
+                }
+                return val;
+            }
+            if (typeof val === 'function') {
+                throw new Error('Function could not be cloned');
+            }
+            if (seen.has(val)) return seen.get(val);
+            if (val instanceof Date) return new Date(val.getTime());
+            if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+            if (val instanceof ArrayBuffer) {
+                const copy = val.slice(0);
+                seen.set(val, copy);
+                return copy;
+            }
+            if (ArrayBuffer.isView(val)) {
+                const bufCopy = val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength);
+                const Ctor = val.constructor;
+                const viewCopy = new Ctor(bufCopy);
+                seen.set(val, viewCopy);
+                return viewCopy;
+            }
+            if (Array.isArray(val)) {
+                const outArr = new Array(val.length);
+                seen.set(val, outArr);
+                for (let i = 0; i < val.length; i += 1) {
+                    outArr[i] = cloneInner(val[i]);
+                }
+                return outArr;
+            }
+            if (val instanceof Map) {
+                const outMap = new Map();
+                seen.set(val, outMap);
+                for (const [k, v] of val.entries()) {
+                    outMap.set(cloneInner(k), cloneInner(v));
+                }
+                return outMap;
+            }
+            if (val instanceof Set) {
+                const outSet = new Set();
+                seen.set(val, outSet);
+                for (const item of val.values()) {
+                    outSet.add(cloneInner(item));
+                }
+                return outSet;
+            }
+            const outObj = {};
+            seen.set(val, outObj);
+            for (const key of Object.keys(val)) {
+                if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+                Object.defineProperty(outObj, key, {
+                    value: cloneInner(val[key]),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                });
+            }
+            return outObj;
+        }
+        return cloneInner(value);
+    }
+
+    globalThis.TextEncoder = TextEncoder;
+    globalThis.TextDecoder = TextDecoder;
+    globalThis.URL = URL;
+    globalThis.URLSearchParams = URLSearchParams;
+    globalThis.structuredClone = structuredClone;
+
+    const asyncPending = new Map();
+
+    function reviveBinding(node) {
+        if (node === null || typeof node !== 'object') return node;
+        if (Array.isArray(node)) {
+            return node.map((item) => reviveBinding(item));
+        }
+        if (typeof node.__brickPortRef === 'string') {
+            const portId = node.__brickPortRef;
+            return function capabilityPort(...args) {
+                const undefIndices = [];
+                const cleanArgs = new Array(args.length);
+                for (let i = 0; i < args.length; i += 1) {
+                    if (args[i] === undefined) {
+                        undefIndices.push(i);
+                        cleanArgs[i] = null;
+                    } else {
+                        cleanArgs[i] = args[i];
+                    }
+                }
+                let rawResp;
+                try {
+                    rawResp = __hostBridge.callPort(
+                        portId,
+                        JSON.stringify({ args: cleanArgs, undefIndices })
+                    );
+                } catch (err) {
+                    throw new Error(err && err.message ? String(err.message) : 'Capability port invocation failed');
+                }
+                const resp = JSON.parse(String(rawResp));
+                if (resp.kind === 'throw') {
+                    throw new Error(String(resp.message || 'Capability port rejected'));
+                }
+                if (resp.kind === 'sync') {
+                    return resp.hasUndefined ? undefined : resp.value;
+                }
+                if (resp.kind === 'async') {
+                    const callId = Number(resp.callId);
+                    return new Promise((resolve, reject) => {
+                        asyncPending.set(callId, { resolve, reject });
+                    });
+                }
+                throw new Error('Unsupported capability port bridge response');
+            };
+        }
+        const out = {};
+        for (const k of Object.keys(node)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            Object.defineProperty(out, k, {
+                value: reviveBinding(node[k]),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+            });
+        }
+        return out;
+    }
+
+    function prepareExecution(exportNameJson, hasUndefinedInput, inputJson, bindingJson) {
+        globalThis.__exportName = JSON.parse(String(exportNameJson));
+        globalThis.__input = hasUndefinedInput ? undefined : JSON.parse(String(inputJson));
+        globalThis.__binding = reviveBinding(JSON.parse(String(bindingJson)));
+    }
+
+    function settleAsyncCall(callId, ok, hasUndefined, valueJson, errMessage) {
+        const entry = asyncPending.get(Number(callId));
+        if (!entry) return;
+        asyncPending.delete(Number(callId));
+        if (ok) {
+            entry.resolve(hasUndefined ? undefined : JSON.parse(String(valueJson)));
+        } else {
+            entry.reject(new Error(String(errMessage || 'Capability port failed')));
+        }
+    }
+
+    return { prepareExecution, settleAsyncCall };
+})`;
+
+/**
+ * Shared child-side helper source implementing `__hostBridge` primitives inside the
+ * isolated `node --permission --disallow-code-generation-from-strings` subprocess.
+ */
+const CHILD_HOST_BRIDGE_HELPERS = String.raw`
+const OuterTextEncoder = TextEncoder;
+const OuterTextDecoder = TextDecoder;
+const OuterURL = URL;
+const OuterURLSearchParams = URLSearchParams;
+
+function createHostBridge(callPortImpl) {
+    return Object.freeze({
+        encodeUtf8(str) {
+            const u8 = new OuterTextEncoder().encode(String(str));
+            return JSON.stringify(Array.from(u8));
+        },
+        checkDecoder(label, fatal, ignoreBOM) {
+            try {
+                const dec = new OuterTextDecoder(String(label), {
+                    fatal: Boolean(fatal),
+                    ignoreBOM: Boolean(ignoreBOM),
+                });
+                return JSON.stringify({ ok: true, encoding: dec.encoding });
+            } catch (err) {
+                return JSON.stringify({
+                    ok: false,
+                    message: err && err.message ? String(err.message) : 'Invalid encoding',
+                });
+            }
+        },
+        decodeBytes(bytesJson, label, fatal, ignoreBOM) {
+            try {
+                const dec = new OuterTextDecoder(String(label), {
+                    fatal: Boolean(fatal),
+                    ignoreBOM: Boolean(ignoreBOM),
+                });
+                const u8 = Uint8Array.from(JSON.parse(String(bytesJson)));
+                return JSON.stringify({ ok: true, text: dec.decode(u8) });
+            } catch (err) {
+                return JSON.stringify({
+                    ok: false,
+                    message: err && err.message ? String(err.message) : 'Decode failed',
+                });
+            }
+        },
+        parseSearchParams(raw) {
+            const sp = new OuterURLSearchParams(String(raw));
+            const pairs = [];
+            for (const [k, v] of sp.entries()) pairs.push([k, v]);
+            return JSON.stringify(pairs);
+        },
+        stringifySearchParams(pairsJson) {
+            const sp = new OuterURLSearchParams(JSON.parse(String(pairsJson)));
+            return sp.toString();
+        },
+        parseUrl(urlStr, baseStr) {
+            try {
+                const parsed = baseStr === null ? new OuterURL(String(urlStr)) : new OuterURL(String(urlStr), String(baseStr));
+                return JSON.stringify({
+                    ok: true,
+                    href: parsed.href,
+                    origin: parsed.origin,
+                    protocol: parsed.protocol,
+                    username: parsed.username,
+                    password: parsed.password,
+                    host: parsed.host,
+                    hostname: parsed.hostname,
+                    port: parsed.port,
+                    pathname: parsed.pathname,
+                    search: parsed.search,
+                    hash: parsed.hash,
+                });
+            } catch (err) {
+                return JSON.stringify({
+                    ok: false,
+                    message: err && err.message ? String(err.message) : 'Invalid URL',
+                });
+            }
+        },
+        callPort(portId, payloadJson) {
+            if (typeof callPortImpl !== 'function') {
+                return JSON.stringify({ kind: 'throw', message: 'Capability ports are disabled in pure data mode' });
+            }
+            return callPortImpl(String(portId), String(payloadJson));
+        },
+    });
+}
+`;
+
+/**
+ * Bootstrap script executed inside the hermetic `node --permission --disallow-code-generation-from-strings`
+ * child process for pure data bindings (`subprocess-permission`).
  */
 const WORKER_BOOTSTRAP_CODE = `
 'use strict';
@@ -96,6 +524,7 @@ const realSetTimeout = setTimeout;
 const realClearTimeout = clearTimeout;
 const realStdoutWrite = process.stdout.write.bind(process.stdout);
 const realExit = process.exit.bind(process);
+${CHILD_HOST_BRIDGE_HELPERS}
 
 try { delete globalThis.fetch; } catch {}
 try { delete globalThis.WebSocket; } catch {}
@@ -136,7 +565,7 @@ process.stdin.on('end', async () => {
     try {
         req = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         chunks = null;
-    } catch (err) {
+    } catch {
         writeResultAndExit({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
@@ -149,29 +578,7 @@ process.stdin.on('end', async () => {
     const exportName = String(req.exportName || 'default');
     const cjsCode = String(req.cjsCode || '');
 
-    const sandboxGlobals = {
-        TextEncoder,
-        TextDecoder,
-        URL,
-        URLSearchParams,
-        structuredClone,
-        fetch: undefined,
-        process: undefined,
-        require: undefined,
-        WebSocket: undefined,
-        setTimeout: undefined,
-        setInterval: undefined,
-        clearTimeout: undefined,
-        clearInterval: undefined,
-        setImmediate: undefined,
-        clearImmediate: undefined,
-        __rawInputJson: JSON.stringify(req.hasUndefinedInput ? null : req.input),
-        __hasUndefinedInput: Boolean(req.hasUndefinedInput),
-        __rawBindingJson: JSON.stringify(req.bindingData ?? {}),
-        __exportName: exportName,
-    };
-
-    const ctx = vm.createContext(sandboxGlobals, {
+    const ctx = vm.createContext(Object.create(null), {
         codeGeneration: { strings: false, wasm: false },
     });
 
@@ -179,8 +586,6 @@ process.stdin.on('end', async () => {
         '(function () {\\n' +
         '  const module = { exports: {} };\\n' +
         '  const exports = module.exports;\\n' +
-        '  const __input = __hasUndefinedInput ? undefined : JSON.parse(__rawInputJson);\\n' +
-        '  const __binding = JSON.parse(__rawBindingJson);\\n' +
         cjsCode + '\\n;\\n' +
         '  const __modOut = module.exports;\\n' +
         '  let __fn = undefined;\\n' +
@@ -198,6 +603,17 @@ process.stdin.on('end', async () => {
 
     let timer = null;
     try {
+        const initFn = new vm.Script(${JSON.stringify(INNER_REALM_SETUP_SCRIPT)}, {
+            filename: 'brick.realm-init.cjs',
+        }).runInContext(ctx, { timeout: vmTimeoutMs });
+        const realmHooks = initFn(createHostBridge(null));
+        realmHooks.prepareExecution(
+            JSON.stringify(exportName),
+            Boolean(req.hasUndefinedInput),
+            JSON.stringify(req.hasUndefinedInput ? null : req.input),
+            JSON.stringify(req.bindingData ?? {})
+        );
+
         const script = new vm.Script(runnerSource, { filename: 'brick.sandbox.cjs' });
         const rawOut = script.runInContext(ctx, { timeout: vmTimeoutMs });
 
@@ -235,271 +651,233 @@ process.stdin.on('end', async () => {
 });
 `;
 
-function isPlainObject(value) {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-        return false;
+/**
+ * Bootstrap script executed inside the hermetic `node --permission --disallow-code-generation-from-strings`
+ * child process when capability-port functions are injected (`subprocess-port-bridge`, `SEC-01`).
+ * Uses fd 3 (`writeSync`) + fd 4 (`readSync`) for synchronous port handshake and IPC (`process.on('message')`)
+ * for non-blocking async Promise resolution.
+ */
+const PORT_BRIDGE_BOOTSTRAP_CODE = `
+'use strict';
+const fs = require('node:fs');
+const vm = require('node:vm');
+const realSetTimeout = setTimeout;
+const realClearTimeout = clearTimeout;
+const realStdoutWrite = process.stdout.write.bind(process.stdout);
+const realExit = process.exit.bind(process);
+${CHILD_HOST_BRIDGE_HELPERS}
+
+try { delete globalThis.fetch; } catch {}
+try { delete globalThis.WebSocket; } catch {}
+
+let finished = false;
+function writeResultAndExit(payload) {
+    if (finished) return;
+    finished = true;
+    try {
+        if (typeof process.disconnect === 'function' && process.connected) {
+            process.disconnect();
+        }
+    } catch {}
+    let serialized;
+    try {
+        serialized = JSON.stringify(payload);
+    } catch (err) {
+        serialized = JSON.stringify({
+            ok: false,
+            code: 'SANDBOX_EXECUTION_ERROR',
+            message: 'Brick output is not JSON-serializable: ' + (err && err.message ? err.message : String(err))
+        });
     }
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
+    realStdoutWrite(serialized + '\\n', () => realExit(0));
 }
+
+const maxStreamBytes = ${MAX_CHILD_STREAM_BYTES};
+const maxPortCalls = ${MAX_PORT_RPC_CALLS};
+let portCallSeq = 0;
+let fd4Carry = '';
+const syncReadBuf = Buffer.alloc(16384);
+
+function readSyncRpcLine() {
+    while (true) {
+        const nlIdx = fd4Carry.indexOf('\\n');
+        if (nlIdx !== -1) {
+            const line = fd4Carry.slice(0, nlIdx);
+            fd4Carry = fd4Carry.slice(nlIdx + 1);
+            return line;
+        }
+        const bytesRead = fs.readSync(4, syncReadBuf, 0, syncReadBuf.length, null);
+        if (bytesRead <= 0) {
+            throw new Error('Capability port channel closed unexpectedly');
+        }
+        fd4Carry += syncReadBuf.subarray(0, bytesRead).toString('utf8');
+        if (Buffer.byteLength(fd4Carry, 'utf8') > maxStreamBytes) {
+            throw new Error('Capability port response exceeded stream limit');
+        }
+    }
+}
+
+function invokeParentPort(portId, payloadJson) {
+    portCallSeq += 1;
+    if (portCallSeq > maxPortCalls) {
+        return JSON.stringify({
+            kind: 'throw',
+            message: 'Exceeded maximum capability-port calls (' + maxPortCalls + ')'
+        });
+    }
+    const parsedPayload = JSON.parse(payloadJson);
+    const reqLine = JSON.stringify({
+        callId: portCallSeq,
+        portId,
+        args: parsedPayload.args,
+        undefIndices: parsedPayload.undefIndices
+    }) + '\\n';
+    const reqBuf = Buffer.from(reqLine, 'utf8');
+    let offset = 0;
+    while (offset < reqBuf.length) {
+        offset += fs.writeSync(3, reqBuf, offset, reqBuf.length - offset, null);
+    }
+    return readSyncRpcLine();
+}
+
+let chunks = [];
+let totalBytes = 0;
+const maxBytes = ${MAX_STDIN_PAYLOAD_BYTES};
+
+process.stdin.on('data', (chunk) => {
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+        writeResultAndExit({
+            ok: false,
+            code: 'SANDBOX_EXECUTION_ERROR',
+            message: 'Sandbox stdin payload exceeded limit'
+        });
+        return;
+    }
+    chunks.push(chunk);
+});
+
+process.stdin.on('end', async () => {
+    let req;
+    try {
+        req = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        chunks = null;
+    } catch {
+        writeResultAndExit({
+            ok: false,
+            code: 'SANDBOX_EXECUTION_ERROR',
+            message: 'Malformed sandbox request payload'
+        });
+        return;
+    }
+
+    const vmTimeoutMs = Math.max(5, Number(req.vmTimeoutMs) || ${DEFAULT_SANDBOX_TIMEOUT_MS});
+    const exportName = String(req.exportName || 'default');
+    const cjsCode = String(req.cjsCode || '');
+
+    const ctx = vm.createContext(Object.create(null), {
+        codeGeneration: { strings: false, wasm: false },
+    });
+
+    const runnerSource =
+        '(function () {\\n' +
+        '  const module = { exports: {} };\\n' +
+        '  const exports = module.exports;\\n' +
+        cjsCode + '\\n;\\n' +
+        '  const __modOut = module.exports;\\n' +
+        '  let __fn = undefined;\\n' +
+        '  if (__exportName === "default") {\\n' +
+        '    if (typeof __modOut === "function") { __fn = __modOut; }\\n' +
+        '    else if (__modOut && (typeof __modOut === "object" || typeof __modOut === "function") && typeof __modOut.default === "function") { __fn = __modOut.default; }\\n' +
+        '  } else if (__modOut && (typeof __modOut === "object" || typeof __modOut === "function") && typeof __modOut[__exportName] === "function") {\\n' +
+        '    __fn = __modOut[__exportName];\\n' +
+        '  }\\n' +
+        '  if (typeof __fn !== "function") {\\n' +
+        '    throw new TypeError("Export " + __exportName + " is not a function on brick module");\\n' +
+        '  }\\n' +
+        '  return __fn(__input, __binding);\\n' +
+        '})()';
+
+    let timer = null;
+    let onIpcMessage = null;
+    try {
+        const initFn = new vm.Script(${JSON.stringify(INNER_REALM_SETUP_SCRIPT)}, {
+            filename: 'brick.realm-init.cjs',
+        }).runInContext(ctx, { timeout: vmTimeoutMs });
+        const realmHooks = initFn(createHostBridge(invokeParentPort));
+        realmHooks.prepareExecution(
+            JSON.stringify(exportName),
+            Boolean(req.hasUndefinedInput),
+            JSON.stringify(req.hasUndefinedInput ? null : req.input),
+            JSON.stringify(req.bindingTree ?? {})
+        );
+
+        onIpcMessage = (msg) => {
+            if (!msg || typeof msg !== 'object' || msg.type !== 'async_settle') return;
+            try {
+                realmHooks.settleAsyncCall(
+                    msg.callId,
+                    Boolean(msg.ok),
+                    Boolean(msg.hasUndefined),
+                    String(msg.valueJson ?? 'null'),
+                    String(msg.message ?? '')
+                );
+            } catch {}
+        };
+        process.on('message', onIpcMessage);
+
+        const script = new vm.Script(runnerSource, { filename: 'brick.port-bridge.cjs' });
+        const rawOut = script.runInContext(ctx, { timeout: vmTimeoutMs });
+
+        if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function') && typeof rawOut.then === 'function') {
+            const timeoutPromise = new Promise((_, reject) => {
+                timer = realSetTimeout(() => {
+                    const err = new Error('Async brick execution timed out after ' + vmTimeoutMs + 'ms');
+                    err.code = 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+                    reject(err);
+                }, vmTimeoutMs);
+            });
+            const awaited = await Promise.race([rawOut, timeoutPromise]);
+            if (timer) realClearTimeout(timer);
+            if (onIpcMessage) process.off('message', onIpcMessage);
+            writeResultAndExit({
+                ok: true,
+                hasUndefined: awaited === undefined,
+                output: awaited === undefined ? null : awaited,
+            });
+            return;
+        }
+
+        if (onIpcMessage) process.off('message', onIpcMessage);
+        writeResultAndExit({
+            ok: true,
+            hasUndefined: rawOut === undefined,
+            output: rawOut === undefined ? null : rawOut,
+        });
+    } catch (err) {
+        if (timer) realClearTimeout(timer);
+        if (onIpcMessage) process.off('message', onIpcMessage);
+        const msg = err && err.message ? String(err.message) : String(err);
+        const code = err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || /Script execution timed out/i.test(msg)
+            ? 'SANDBOX_TIMEOUT'
+            : 'SANDBOX_EXECUTION_ERROR';
+        writeResultAndExit({ ok: false, code, message: msg });
+    }
+});
+`;
 
 function isIdentStart(code) {
     return (
         (code >= 65 && code <= 90) ||
         (code >= 97 && code <= 122) ||
         code === 95 ||
-        code === 36
+        code === 36 ||
+        code >= 128
     );
 }
 
 function isIdentPart(code) {
     return isIdentStart(code) || (code >= 48 && code <= 57);
-}
-
-/**
- * Deterministic fallback serializer when a value contains functions, symbols, or deep structures
- * outside strict RFC-8785 audit payload constraints.
- *
- * @param {unknown} value
- * @param {WeakSet<object>} [seen]
- * @returns {string}
- */
-function fallbackCanonicalJson(value, seen = new WeakSet()) {
-    if (value === null || value === undefined) {
-        return 'null';
-    }
-    const t = typeof value;
-    if (t === 'boolean') return value ? 'true' : 'false';
-    if (t === 'number') {
-        if (!Number.isFinite(value)) return JSON.stringify(String(value));
-        return Object.is(value, -0) ? '0' : JSON.stringify(value);
-    }
-    if (t === 'string') return JSON.stringify(value);
-    if (t === 'bigint') return JSON.stringify(`${value.toString()}n`);
-    if (t === 'symbol' || t === 'function') return JSON.stringify(`[${t}:${String(value)}]`);
-
-    if (value instanceof Date) {
-        const ms = value.getTime();
-        return Number.isFinite(ms) ? JSON.stringify(value.toISOString()) : 'null';
-    }
-
-    if (seen.has(value)) {
-        return '"[Circular]"';
-    }
-    seen.add(value);
-    try {
-        if (Array.isArray(value)) {
-            const parts = value.map((item) => (item === undefined ? 'null' : fallbackCanonicalJson(item, seen)));
-            return `[${parts.join(',')}]`;
-        }
-        const keys = Object.keys(value)
-            .filter((k) => !FORBIDDEN_PROTO_KEYS.has(k) && value[k] !== undefined)
-            .sort();
-        const entries = keys.map((k) => `${JSON.stringify(k)}:${fallbackCanonicalJson(value[k], seen)}`);
-        return `{${entries.join(',')}}`;
-    } finally {
-        seen.delete(value);
-    }
-}
-
-/**
- * Compute a deterministic 64-character lowercase SHA-256 hex digest for strings or structured values.
- *
- * @param {unknown} value - Raw source string or JSON-compatible object
- * @returns {string}
- */
-export function canonicalBrickHash(value) {
-    if (typeof value === 'string') {
-        return crypto.createHash('sha256').update(Buffer.from(value, 'utf8')).digest('hex');
-    }
-    const canon = canonicalizeAuditPayload(value, { maxDepth: 64, tool: 'brick-exchange.hash' });
-    if (canon.ok && typeof canon.data?.canonicalJson === 'string') {
-        return crypto
-            .createHash('sha256')
-            .update(Buffer.from(canon.data.canonicalJson, 'utf8'))
-            .digest('hex');
-    }
-    const fallback = fallbackCanonicalJson(value);
-    return crypto.createHash('sha256').update(Buffer.from(fallback, 'utf8')).digest('hex');
-}
-
-/**
- * Strip single-line (`//`) and multi-line (`/* ... * /`) JS/TS comments while preserving
- * single-quoted, double-quoted, template, and regex literals as well as line offsets.
- *
- * @param {string} source
- * @returns {string}
- */
-function stripJsCommentsPreservingLiterals(source) {
-    const len = source.length;
-    const out = [];
-    let i = 0;
-    let canStartRegex = true;
-    let braceDepth = 0;
-    const templateBraceStack = [];
-
-    while (i < len) {
-        const ch = source[i];
-        const next = i + 1 < len ? source[i + 1] : '';
-
-        // Single-line comment
-        if (ch === '/' && next === '/') {
-            out.push(' ', ' ');
-            i += 2;
-            while (i < len && source[i] !== '\n') {
-                out.push(source[i] === '\r' ? '\r' : ' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        // Multi-line comment
-        if (ch === '/' && next === '*') {
-            out.push(' ', ' ');
-            i += 2;
-            while (i < len) {
-                if (source[i] === '*' && source[i + 1] === '/') {
-                    out.push(' ', ' ');
-                    i += 2;
-                    break;
-                }
-                out.push(source[i] === '\n' || source[i] === '\r' ? source[i] : ' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        // Single or double quoted string literal
-        if (ch === "'" || ch === '"') {
-            const quote = ch;
-            out.push(ch);
-            i += 1;
-            while (i < len) {
-                const c = source[i];
-                out.push(c);
-                i += 1;
-                if (c === '\\' && i < len) {
-                    out.push(source[i]);
-                    i += 1;
-                    continue;
-                }
-                if (c === quote) break;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        // Template literal start
-        if (ch === '`') {
-            out.push(ch);
-            i += 1;
-            i = consumeTemplateBody(source, i, out, templateBraceStack, braceDepth);
-            if (templateBraceStack.length === 0) {
-                canStartRegex = false;
-            } else {
-                canStartRegex = true;
-            }
-            continue;
-        }
-
-        // Closing `}` of a `${ ... }` template expression resumes the enclosing template literal
-        if (ch === '}' && templateBraceStack.length > 0 && braceDepth === templateBraceStack[templateBraceStack.length - 1]) {
-            templateBraceStack.pop();
-            out.push(ch);
-            i += 1;
-            i = consumeTemplateBody(source, i, out, templateBraceStack, braceDepth);
-            if (templateBraceStack.length === 0) {
-                canStartRegex = false;
-            } else {
-                canStartRegex = true;
-            }
-            continue;
-        }
-
-        // Regex literal
-        if (ch === '/' && canStartRegex && next !== '/' && next !== '*') {
-            out.push(ch);
-            i += 1;
-            let inCharClass = false;
-            while (i < len) {
-                const c = source[i];
-                out.push(c);
-                i += 1;
-                if (c === '\\' && i < len) {
-                    out.push(source[i]);
-                    i += 1;
-                    continue;
-                }
-                if (c === '[') {
-                    inCharClass = true;
-                } else if (c === ']') {
-                    inCharClass = false;
-                } else if (c === '/' && !inCharClass) {
-                    while (i < len && isIdentPart(source.charCodeAt(i))) {
-                        out.push(source[i]);
-                        i += 1;
-                    }
-                    break;
-                } else if (c === '\n' || c === '\r') {
-                    break;
-                }
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        // Identifiers / keywords
-        if (isIdentStart(ch.charCodeAt(0))) {
-            const start = i;
-            while (i < len && isIdentPart(source.charCodeAt(i))) {
-                out.push(source[i]);
-                i += 1;
-            }
-            const word = source.slice(start, i);
-            canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
-            continue;
-        }
-
-        // Numbers
-        if (ch >= '0' && ch <= '9') {
-            while (i < len && (isIdentPart(source.charCodeAt(i)) || source[i] === '.')) {
-                out.push(source[i]);
-                i += 1;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        // Whitespace
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        // Braces and punctuation
-        if (ch === '{') {
-            braceDepth += 1;
-            canStartRegex = true;
-        } else if (ch === '}') {
-            braceDepth = Math.max(0, braceDepth - 1);
-            canStartRegex = false;
-        } else if (ch === ')' || ch === ']') {
-            canStartRegex = false;
-        } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
-            out.push(ch, next);
-            i += 2;
-            canStartRegex = false;
-            continue;
-        } else {
-            canStartRegex = true;
-        }
-
-        out.push(ch);
-        i += 1;
-    }
-
-    return out.join('');
 }
 
 function consumeTemplateBody(source, startIdx, out, templateBraceStack, currentBraceDepth) {
@@ -539,13 +917,19 @@ function stripTypeOnlyDeclarationsForScan(commentStrippedSource) {
         try {
             return nodeModule.stripTypeScriptTypes(commentStrippedSource, { mode: 'strip' });
         } catch {
-            // Fall back to explicit regex stripping if source contains syntax errors
+            // Fall back to explicit semicolon-bounded regex stripping if source contains syntax errors
         }
     }
     return commentStrippedSource
-        .replace(/\bimport\s+type\s+(?:[\s\S]*?\s+from\s+)?['"][^'"]+['"]\s*;?/g, ' ')
-        .replace(/\bexport\s+type\s+\{[\s\S]*?\}(?:\s+from\s+['"][^'"]+['"])?\s*;?/g, ' ')
-        .replace(/\bexport\s+type\s+[A-Za-z_$][A-Za-z0-9_$]*[\s\S]*?;/g, ' ');
+        .replace(
+            /\bimport\s+type\s+(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^;]*?\}|[A-Za-z_$][A-Za-z0-9_$]*)\s+from\s*(['"`])(?:\\.|(?!\1)[\s\S])*?\1\s*;?/g,
+            ' '
+        )
+        .replace(
+            /\bexport\s+type\s+\{[^;]*?\}(?:\s+from\s*(['"`])(?:\\.|(?!\1)[\s\S])*?\1)?\s*;?/g,
+            ' '
+        )
+        .replace(/\bexport\s+type\s+[A-Za-z_$][A-Za-z0-9_$]*[^;]*;/g, ' ');
 }
 
 function normalizeSpecifierModuleName(specifier) {
@@ -562,12 +946,13 @@ function isPureRelativeSpecifier(specifier) {
         return false;
     }
     const bare = normalizeSpecifierModuleName(trimmed);
-    return !BANNED_HOST_MODULES.has(bare);
+    const rootMod = bare.split('/')[0];
+    return !BANNED_HOST_MODULES.has(bare) && !BANNED_HOST_MODULES.has(rootMod);
 }
 
 /**
  * Collect runtime `import` and `require` findings after comments and TypeScript `import type`
- * declarations have been stripped.
+ * declarations have been stripped. Decodes `\xHH` / `\uHHHH` / `\u{...}` escapes (`SEC-08`).
  *
  * @param {string} runtimeCode
  * @param {boolean} allowPureRelativeImports
@@ -583,10 +968,26 @@ function scanAmbientImports(runtimeCode, allowPureRelativeImports) {
         findings.push({ ruleId: 'AMBIENT_IMPORT_FORBIDDEN', message });
     };
 
-    const checkSpecifier = (specifier, syntaxKind) => {
-        const clean = String(specifier || '').trim();
+    const checkSpecifier = (rawSpecifier, quoteChar, syntaxKind) => {
+        if (quoteChar === '`' && String(rawSpecifier || '').includes('${')) {
+            pushFinding(`Computed template ${syntaxKind} expression is forbidden in sealed bricks`);
+            return;
+        }
+        const { decoded, hasInvalidEscape } = decodeJsStringSpecifier(String(rawSpecifier ?? ''));
+        if (hasInvalidEscape) {
+            pushFinding(`Invalid backslash escape in ${syntaxKind} specifier is forbidden in sealed bricks`);
+            return;
+        }
+        const clean = decoded.trim();
         const bare = normalizeSpecifierModuleName(clean);
-        if (clean.startsWith('node:') || BANNED_HOST_MODULES.has(bare)) {
+        const rootMod = bare.split('/')[0];
+        if (
+            clean.startsWith('node:') ||
+            clean.startsWith('bun:') ||
+            clean.startsWith('deno:') ||
+            BANNED_HOST_MODULES.has(bare) ||
+            BANNED_HOST_MODULES.has(rootMod)
+        ) {
             pushFinding(`Forbidden host capability ${syntaxKind} of "${clean}"; inject ports via binding instead`);
             return;
         }
@@ -596,42 +997,50 @@ function scanAmbientImports(runtimeCode, allowPureRelativeImports) {
     };
 
     // Static `import ... from '...'`
-    const staticFromRe = /\bimport\s+(?!type\b)[\s\S]*?\bfrom\s*(['"`])([^'"`]+)\1/g;
+    const staticFromRe = /\bimport\s+(?!type\b)[^;'"`]*?\bfrom\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g;
     let m;
     while ((m = staticFromRe.exec(runtimeCode)) !== null) {
-        checkSpecifier(m[2], 'import');
+        checkSpecifier(m[2], m[1], 'import');
     }
 
     // Bare side-effect `import '...'`
-    const sideEffectImportRe = /\bimport\s*(['"`])([^'"`]+)\1/g;
+    const sideEffectImportRe = /\bimport\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g;
     while ((m = sideEffectImportRe.exec(runtimeCode)) !== null) {
-        checkSpecifier(m[2], 'import');
+        checkSpecifier(m[2], m[1], 'import');
     }
 
     // Re-exports `export ... from '...'`
-    const reExportRe = /\bexport\s+(?!type\b)(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[\s\S]*?\})\s*from\s*(['"`])([^'"`]+)\1/g;
+    const reExportRe =
+        /\bexport\s+(?!type\b)(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^;]*?\})\s*from\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g;
     while ((m = reExportRe.exec(runtimeCode)) !== null) {
-        checkSpecifier(m[2], 're-export');
+        checkSpecifier(m[2], m[1], 're-export');
     }
 
     // Dynamic `import(...)`
-    const dynamicImportRe = /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(?:(['"`])([^'"`]*)\1)?/g;
+    const dynamicImportRe =
+        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(?:(['"`])((?:\\.|(?!\1)[\s\S])*?)\1\s*(?=[,)]))?/g;
     while ((m = dynamicImportRe.exec(runtimeCode)) !== null) {
         if (m[2] !== undefined) {
-            checkSpecifier(m[2], 'dynamic import()');
+            checkSpecifier(m[2], m[1], 'dynamic import()');
         } else {
             pushFinding('Computed dynamic import() expression is forbidden in sealed bricks');
         }
     }
 
-    // CommonJS `require(...)`
-    const requireCallRe = /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(?:(['"`])([^'"`]*)\1)?/g;
+    // CommonJS `require(...)` and `createRequire(...)`
+    const requireCallRe =
+        /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(?:(['"`])((?:\\.|(?!\1)[\s\S])*?)\1\s*(?=[,)]))?/g;
     while ((m = requireCallRe.exec(runtimeCode)) !== null) {
         if (m[2] !== undefined) {
-            checkSpecifier(m[2], 'require()');
+            checkSpecifier(m[2], m[1], 'require()');
         } else {
             pushFinding('Dynamic require() call is forbidden in sealed bricks');
         }
+    }
+
+    const codeOnly = maskStringAndTemplateBodies(runtimeCode);
+    if (/(?<!(?:\.\s*|\?\.\s*|function\s+))\bcreateRequire\s*\(/.test(codeOnly)) {
+        pushFinding('createRequire() is forbidden in sealed bricks');
     }
 
     return findings;
@@ -693,30 +1102,74 @@ export function scanBrickSourceSafety(source, options = {}) {
 
     const commentStripped = stripJsCommentsPreservingLiterals(source);
     const runtimeCode = stripTypeOnlyDeclarationsForScan(commentStripped);
+    const codeOnly = maskStringAndTemplateBodies(runtimeCode);
 
     for (const impFinding of scanAmbientImports(runtimeCode, allowPureRelativeImports)) {
         pushFinding(impFinding.ruleId, impFinding.message);
     }
 
-    // Direct `process.*` and `globalThis.process` host escape vectors
+    // Inspect decoded string-literal bracket indexing (`['constructor']`, `['\x63onstructor']`, `['process']`, `['fetch']`, etc.)
+    const bracketLiteralRe = /\[\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1\s*\]/g;
+    let bMatch;
+    while ((bMatch = bracketLiteralRe.exec(runtimeCode)) !== null) {
+        if (bMatch[1] === '`' && bMatch[2].includes('${')) continue;
+        const { decoded } = decodeJsStringSpecifier(bMatch[2]);
+        const key = decoded.trim();
+        if (key === 'constructor' || key === '__proto__' || key === 'prototype') {
+            pushFinding(
+                'DYNAMIC_CODE_FORBIDDEN',
+                `Bracket prototype/constructor access (["${key}"]) is forbidden inside sealed bricks`
+            );
+        } else if (
+            key === 'process' ||
+            key === 'Deno' ||
+            key === 'Bun' ||
+            key === 'mainModule' ||
+            key === 'dlopen'
+        ) {
+            pushFinding(
+                'AMBIENT_PROCESS_FORBIDDEN',
+                `Direct host process/runtime access (["${key}"]) is forbidden; inject configuration via binding`
+            );
+        } else if (key === 'fetch' || key === 'WebSocket' || key === 'XMLHttpRequest') {
+            pushFinding(
+                'AMBIENT_NETWORK_FORBIDDEN',
+                `Ambient network I/O (["${key}"]) is forbidden; inject network capability ports via binding`
+            );
+        } else if (key === 'eval' || key === 'Function') {
+            pushFinding(
+                'DYNAMIC_CODE_FORBIDDEN',
+                `Dynamic code evaluation (["${key}"]) is forbidden inside sealed bricks`
+            );
+        }
+    }
+
+    // Direct `process`, `Deno`, and `Bun` host escape vectors (bare, destructured, or member `.process`)
     if (
-        /\bprocess\s*\.\s*(?:env|exit|binding|dlopen|kill|mainModule|chdir|umask|cwd)\b/.test(runtimeCode) ||
-        /\bprocess\s*\[\s*['"`](?:env|exit|binding|dlopen|kill|mainModule)['"`]\s*\]/.test(runtimeCode) ||
-        /\b(?:globalThis|global)\s*(?:\.\s*process\b|\[\s*['"`]process['"`]\s*\])/.test(runtimeCode)
+        /(?<!(?:function\s+|class\s+|const\s+|let\s+|var\s+|interface\s+|type\s+))\bprocess\b(?!\s*:)/.test(
+            codeOnly
+        ) ||
+        /(?:\.\s*|\?\.\s*)process\b/.test(codeOnly) ||
+        /\b(?:const|let|var)\s*\{[^}]*\bprocess\b[^}]*\}\s*=/.test(codeOnly) ||
+        /(?<!(?:function\s+|class\s+|const\s+|let\s+|var\s+|interface\s+|type\s+))\b(?:Deno|Bun)\b(?!\s*:)/.test(
+            codeOnly
+        ) ||
+        /(?:\.\s*|\?\.\s*)(?:Deno|Bun)\b/.test(codeOnly) ||
+        /\b(?:const|let|var)\s*\{[^}]*\b(?:Deno|Bun)\b[^}]*\}\s*=/.test(codeOnly)
     ) {
         pushFinding(
             'AMBIENT_PROCESS_FORBIDDEN',
-            'Direct process access (process.env, process.exit, process.binding, process.dlopen) is forbidden; inject configuration via binding'
+            'Direct host runtime access (process, Deno, Bun) is forbidden; inject configuration via binding'
         );
     }
 
     // Ambient network globals (`globalThis.fetch`, bare `fetch(`, `XMLHttpRequest`, `WebSocket`)
     if (
-        /\b(?:globalThis|global|window|self)\s*(?:\.\s*fetch\b|\[\s*['"`]fetch['"`]\s*\])/.test(runtimeCode) ||
-        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bfetch\s*\(/.test(runtimeCode) ||
-        /\bXMLHttpRequest\b/.test(runtimeCode) ||
-        /\b(?:globalThis|global|window|self)\s*\.\s*WebSocket\b/.test(runtimeCode) ||
-        /(?<!(?:\.\s*|\?\.\s*|function\s+|class\s+))\bWebSocket\b/.test(runtimeCode)
+        /\b(?:globalThis|global|window|self)\s*(?:\?\.)?\s*\.\s*fetch\b/.test(codeOnly) ||
+        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bfetch\s*\(/.test(codeOnly) ||
+        /\bXMLHttpRequest\b/.test(codeOnly) ||
+        /\b(?:globalThis|global|window|self)\s*(?:\?\.)?\s*\.\s*WebSocket\b/.test(codeOnly) ||
+        /(?<!(?:\.\s*|\?\.\s*|function\s+|class\s+))\bWebSocket\b/.test(codeOnly)
     ) {
         pushFinding(
             'AMBIENT_NETWORK_FORBIDDEN',
@@ -724,18 +1177,25 @@ export function scanBrickSourceSafety(source, options = {}) {
         );
     }
 
-    // Dynamic code generation (`eval(`, `new Function(`, `Function(`, `.constructor.constructor`)
+    // Dynamic code generation (`eval(`, `new Function(`, `Function(`, 1-hop `.constructor`, destructured `{ constructor }`, global bracket indexing)
     if (
-        /(?<!(?:\.\s*|\?\.\s*|function\s+))\beval\s*\(/.test(runtimeCode) ||
-        /\b(?:globalThis|global|window|self)\s*\.\s*eval\b/.test(runtimeCode) ||
-        /\(\s*0\s*,\s*eval\s*\)/.test(runtimeCode) ||
-        /\bnew\s+Function\s*\(/.test(runtimeCode) ||
-        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bFunction\s*\(/.test(runtimeCode) ||
-        /\.\s*constructor\s*\.\s*constructor\b/.test(runtimeCode)
+        /(?<!(?:\.\s*|\?\.\s*|function\s+))\beval\s*\(/.test(codeOnly) ||
+        /\b(?:globalThis|global|window|self)\s*(?:\?\.)?\s*\.\s*eval\b/.test(codeOnly) ||
+        /\(\s*0\s*,\s*eval\s*\)/.test(codeOnly) ||
+        /\bnew\s+Function\s*\(/.test(codeOnly) ||
+        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bFunction\s*\(/.test(codeOnly) ||
+        /(?:\.\s*|\?\.\s*)constructor\b/.test(codeOnly) ||
+        /(?:\.\s*|\?\.\s*)__proto__\b/.test(codeOnly) ||
+        /\{[^};=]*\bconstructor\b[^};=]*\}\s*=/.test(codeOnly) ||
+        /\b(?:globalThis|global|window|self|TextEncoder|TextDecoder|URL|URLSearchParams|Function|Object|Reflect)\s*(?:\?\.)?\s*\[/.test(
+            codeOnly
+        ) ||
+        /\bReflect\s*\.\s*(?:get|getOwnPropertyDescriptor|getPrototypeOf)\s*\(/.test(codeOnly) ||
+        /\bObject\s*\.\s*(?:getPrototypeOf|getOwnPropertyDescriptor)\s*\(/.test(codeOnly)
     ) {
         pushFinding(
             'DYNAMIC_CODE_FORBIDDEN',
-            'Dynamic code evaluation (eval, Function constructor) is forbidden inside sealed bricks'
+            'Dynamic code evaluation or constructor/prototype escape (eval, Function, .constructor, globalThis[...]) is forbidden inside sealed bricks'
         );
     }
 
@@ -1051,9 +1511,12 @@ export function transpileBrickSourceToCjs(source) {
 
     let i = 0;
     let canStartRegex = true;
+    let prevWasDot = false;
+    let pendingControlParen = false;
     let braceDepth = 0;
     let parenDepth = 0;
     let bracketDepth = 0;
+    const parenStack = [];
     const templateBraceStack = [];
 
     while (i < len) {
@@ -1071,6 +1534,10 @@ export function transpileBrickSourceToCjs(source) {
             i = Math.min(len, i + 2);
             continue;
         }
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+            i += 1;
+            continue;
+        }
         if (ch === "'" || ch === '"') {
             const q = ch;
             i += 1;
@@ -1086,19 +1553,27 @@ export function transpileBrickSourceToCjs(source) {
                 i += 1;
             }
             canStartRegex = false;
+            prevWasDot = false;
+            pendingControlParen = false;
             continue;
         }
         if (ch === '`') {
             const dummy = [];
+            const beforeLen = templateBraceStack.length;
             i = consumeTemplateBody(code, i + 1, dummy, templateBraceStack, braceDepth);
-            canStartRegex = templateBraceStack.length > 0;
+            canStartRegex = templateBraceStack.length > beforeLen;
+            prevWasDot = false;
+            pendingControlParen = false;
             continue;
         }
         if (ch === '}' && templateBraceStack.length > 0 && braceDepth === templateBraceStack[templateBraceStack.length - 1]) {
             templateBraceStack.pop();
             const dummy = [];
+            const beforeLen = templateBraceStack.length;
             i = consumeTemplateBody(code, i + 1, dummy, templateBraceStack, braceDepth);
-            canStartRegex = templateBraceStack.length > 0;
+            canStartRegex = templateBraceStack.length > beforeLen;
+            prevWasDot = false;
+            pendingControlParen = false;
             continue;
         }
         if (ch === '/' && canStartRegex && next !== '/' && next !== '*') {
@@ -1121,6 +1596,8 @@ export function transpileBrickSourceToCjs(source) {
                 }
             }
             canStartRegex = false;
+            prevWasDot = false;
+            pendingControlParen = false;
             continue;
         }
 
@@ -1128,16 +1605,17 @@ export function transpileBrickSourceToCjs(source) {
             const start = i;
             while (i < len && isIdentPart(code.charCodeAt(i))) i += 1;
             const word = code.slice(start, i);
+            const isMember = prevWasDot;
+            prevWasDot = false;
 
             // Transform top-level `export` statements
-            const prevChar = start > 0 ? code[start - 1] : '';
             if (
                 word === 'export' &&
+                !isMember &&
                 braceDepth === 0 &&
                 parenDepth === 0 &&
                 bracketDepth === 0 &&
-                templateBraceStack.length === 0 &&
-                prevChar !== '.'
+                templateBraceStack.length === 0
             ) {
                 const afterExport = skipWhitespaceAndComments(code, i);
                 if (code[afterExport] === '{') {
@@ -1163,6 +1641,7 @@ export function transpileBrickSourceToCjs(source) {
                         edits.push({ start, end: stmtEnd, replacement: '' });
                         i = stmtEnd;
                         canStartRegex = true;
+                        pendingControlParen = false;
                         continue;
                     }
                 } else {
@@ -1204,6 +1683,7 @@ export function transpileBrickSourceToCjs(source) {
                         }
                         i = kw.end;
                         canStartRegex = true;
+                        pendingControlParen = false;
                         continue;
                     }
 
@@ -1244,45 +1724,96 @@ export function transpileBrickSourceToCjs(source) {
                 }
             }
 
-            canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+            if (isMember) {
+                canStartRegex = false;
+                pendingControlParen = false;
+            } else {
+                if (CONTROL_HEADER_KEYWORDS.has(word)) {
+                    pendingControlParen = true;
+                } else if (word === 'await' && pendingControlParen) {
+                    pendingControlParen = true;
+                } else {
+                    pendingControlParen = false;
+                }
+                canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+            }
             continue;
         }
 
         if (ch >= '0' && ch <= '9') {
             while (i < len && (isIdentPart(code.charCodeAt(i)) || code[i] === '.')) i += 1;
             canStartRegex = false;
+            prevWasDot = false;
+            pendingControlParen = false;
             continue;
         }
 
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+        if (ch === '?' && next === '.' && !(code[i + 2] >= '0' && code[i + 2] <= '9')) {
+            i += 2;
+            canStartRegex = false;
+            prevWasDot = true;
+            pendingControlParen = false;
+            continue;
+        }
+
+        if (ch === '.') {
+            if (next === '.' && code[i + 2] === '.') {
+                i += 3;
+                canStartRegex = true;
+                prevWasDot = false;
+                pendingControlParen = false;
+                continue;
+            }
+            if (next >= '0' && next <= '9') {
+                i += 1;
+                while (i < len && isIdentPart(code.charCodeAt(i))) i += 1;
+                canStartRegex = false;
+                prevWasDot = false;
+                pendingControlParen = false;
+                continue;
+            }
             i += 1;
+            canStartRegex = false;
+            prevWasDot = true;
+            pendingControlParen = false;
             continue;
         }
 
+        prevWasDot = false;
         if (ch === '{') {
             braceDepth += 1;
             canStartRegex = true;
+            pendingControlParen = false;
         } else if (ch === '}') {
             braceDepth = Math.max(0, braceDepth - 1);
             canStartRegex = false;
+            pendingControlParen = false;
         } else if (ch === '(') {
             parenDepth += 1;
+            parenStack.push(pendingControlParen ? 'control-header' : 'expr');
+            pendingControlParen = false;
             canStartRegex = true;
         } else if (ch === ')') {
             parenDepth = Math.max(0, parenDepth - 1);
-            canStartRegex = false;
+            const pFrame = parenStack.length > 0 ? parenStack.pop() : 'expr';
+            pendingControlParen = false;
+            canStartRegex = pFrame === 'control-header';
         } else if (ch === '[') {
             bracketDepth += 1;
             canStartRegex = true;
+            pendingControlParen = false;
         } else if (ch === ']') {
             bracketDepth = Math.max(0, bracketDepth - 1);
             canStartRegex = false;
+            pendingControlParen = false;
         } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
             i += 2;
             canStartRegex = false;
+            pendingControlParen = false;
             continue;
         } else {
             canStartRegex = true;
+            pendingControlParen = false;
         }
 
         i += 1;
@@ -1558,167 +2089,412 @@ function executeInPermissionSubprocess({
     });
 }
 
-function normalizeVmOutputToHostRealm(value, seen = new WeakSet()) {
-    if (value === null || value === undefined || typeof value !== 'object') {
-        return value;
+function serializeBindingWithPorts(bindingValue, portMap, seen = new WeakSet()) {
+    if (typeof bindingValue === 'function') {
+        const portId = `port_${portMap.size}`;
+        portMap.set(portId, bindingValue);
+        return { __brickPortRef: portId };
     }
-    if (seen.has(value)) {
-        return null;
+    if (bindingValue === null || bindingValue === undefined || typeof bindingValue !== 'object') {
+        return bindingValue;
     }
-    seen.add(value);
+    if (bindingValue instanceof Date) {
+        const ms = bindingValue.getTime();
+        return Number.isFinite(ms) ? bindingValue.toISOString() : null;
+    }
+    if (seen.has(bindingValue)) {
+        throw new TypeError('Circular reference in sandbox binding');
+    }
+    seen.add(bindingValue);
     try {
-        if (Array.isArray(value)) {
-            const outArr = [];
-            for (let idx = 0; idx < value.length; idx += 1) {
-                outArr.push(normalizeVmOutputToHostRealm(value[idx], seen));
-            }
-            return outArr;
+        if (Array.isArray(bindingValue)) {
+            return bindingValue.map((item) => serializeBindingWithPorts(item, portMap, seen));
         }
-        const tag = Object.prototype.toString.call(value);
-        if (tag === '[object Date]') {
-            return new Date(Number(value));
-        }
-        if (tag === '[object RegExp]') {
-            return new RegExp(value.source, value.flags);
-        }
-        if (ArrayBuffer.isView(value)) {
-            return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
-        }
-        if (tag === '[object Map]') {
-            const outMap = new Map();
-            for (const [k, v] of value.entries()) {
-                outMap.set(
-                    normalizeVmOutputToHostRealm(k, seen),
-                    normalizeVmOutputToHostRealm(v, seen)
-                );
-            }
-            return outMap;
-        }
-        if (tag === '[object Set]') {
-            const outSet = new Set();
-            for (const item of value.values()) {
-                outSet.add(normalizeVmOutputToHostRealm(item, seen));
-            }
-            return outSet;
-        }
-        const outObj = {};
-        for (const key of Object.keys(value)) {
+        const out = {};
+        for (const key of Object.keys(bindingValue)) {
             if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
-            outObj[key] = normalizeVmOutputToHostRealm(value[key], seen);
+            if (bindingValue[key] === undefined) continue;
+            out[key] = serializeBindingWithPorts(bindingValue[key], portMap, seen);
         }
-        return outObj;
+        return out;
     } finally {
-        seen.delete(value);
+        seen.delete(bindingValue);
     }
 }
 
-async function executeInVmPortBridge({
+function executeInVmPortBridge({
     cjsCode,
     exportName,
     input,
     binding,
     safeTimeoutMs,
+    safeMaxMemoryMb = DEFAULT_SANDBOX_MAX_MEMORY_MB,
     startNs,
 }) {
     const tool = 'brick-exchange.sandbox';
-    const isolationMode = 'vm-port-bridge';
+    const isolationMode = 'subprocess-port-bridge';
 
-    const sandboxGlobals = {
-        TextEncoder,
-        TextDecoder,
-        URL,
-        URLSearchParams,
-        structuredClone,
-        fetch: undefined,
-        process: undefined,
-        require: undefined,
-        WebSocket: undefined,
-        setTimeout: undefined,
-        setInterval: undefined,
-        clearTimeout: undefined,
-        clearInterval: undefined,
-        setImmediate: undefined,
-        clearImmediate: undefined,
-        __injectedInput: input,
-        __injectedBinding: binding ?? {},
-        __exportName: exportName,
-    };
-
-    const ctx = vm.createContext(sandboxGlobals, {
-        codeGeneration: { strings: false, wasm: false },
-    });
-
-    const runnerSource =
-        '(function () {\n' +
-        '  const module = { exports: {} };\n' +
-        '  const exports = module.exports;\n' +
-        cjsCode + '\n;\n' +
-        '  const __modOut = module.exports;\n' +
-        '  let __fn = undefined;\n' +
-        '  if (__exportName === "default") {\n' +
-        '    if (typeof __modOut === "function") { __fn = __modOut; }\n' +
-        '    else if (__modOut && (typeof __modOut === "object" || typeof __modOut === "function") && typeof __modOut.default === "function") { __fn = __modOut.default; }\n' +
-        '  } else if (__modOut && (typeof __modOut === "object" || typeof __modOut === "function") && typeof __modOut[__exportName] === "function") {\n' +
-        '    __fn = __modOut[__exportName];\n' +
-        '  }\n' +
-        '  if (typeof __fn !== "function") {\n' +
-        '    throw new TypeError("Export " + __exportName + " is not a function on brick module");\n' +
-        '  }\n' +
-        '  return __fn(__injectedInput, __injectedBinding);\n' +
-        '})()';
-
-    let timer = null;
+    const portMap = new Map();
+    let bindingTree;
+    let stdinPayload;
     try {
-        const script = new vm.Script(runnerSource, { filename: 'brick.port-bridge.cjs' });
-        const rawOut = script.runInContext(ctx, { timeout: safeTimeoutMs });
-
-        let output = rawOut;
-        if (
-            rawOut !== null &&
-            (typeof rawOut === 'object' || typeof rawOut === 'function') &&
-            typeof rawOut.then === 'function'
-        ) {
-            const timeoutGuard = new Promise((_, reject) => {
-                timer = setTimeout(() => {
-                    const err = new Error(`Async brick execution timed out after ${safeTimeoutMs}ms`);
-                    err.code = 'ERR_SCRIPT_EXECUTION_TIMEOUT';
-                    reject(err);
-                }, safeTimeoutMs);
-                timer.unref?.();
-            });
-            output = await Promise.race([rawOut, timeoutGuard]);
-        }
-
-        const hostOutput = normalizeVmOutputToHostRealm(output);
-        const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
-        return okEnvelope(tool, 'Executed brick in isolated sandbox', {
-            output: hostOutput,
-            durationMs,
-            isolationMode,
+        bindingTree = serializeBindingWithPorts(binding ?? {}, portMap);
+        stdinPayload = JSON.stringify({
+            cjsCode,
+            exportName,
+            hasUndefinedInput: input === undefined,
+            input: input === undefined ? null : input,
+            bindingTree,
+            vmTimeoutMs: safeTimeoutMs,
         });
     } catch (err) {
-        const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
-        const msg = err && err.message ? String(err.message) : String(err);
-        const isTimeout =
-            (err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') ||
-            /Script execution timed out/i.test(msg);
-        return errorEnvelope(
-            isTimeout ? 'SANDBOX_TIMEOUT' : 'SANDBOX_EXECUTION_ERROR',
-            msg,
-            { durationMs, isolationMode },
-            tool
+        return Promise.resolve(
+            errorEnvelope(
+                'SANDBOX_EXECUTION_ERROR',
+                `Sandbox input/binding must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`,
+                { isolationMode },
+                tool
+            )
         );
-    } finally {
-        if (timer) clearTimeout(timer);
     }
+
+    const payloadBytes = Buffer.byteLength(stdinPayload, 'utf8');
+    if (payloadBytes > MAX_STDIN_PAYLOAD_BYTES) {
+        return Promise.resolve(
+            errorEnvelope(
+                'SANDBOX_EXECUTION_ERROR',
+                `Sandbox stdin payload (${payloadBytes} bytes) exceeds ${MAX_STDIN_PAYLOAD_BYTES} byte limit`,
+                { byteLength: payloadBytes, maxBytes: MAX_STDIN_PAYLOAD_BYTES, isolationMode },
+                tool
+            )
+        );
+    }
+
+    return new Promise((resolve) => {
+        let settled = false;
+        let killedByWallClock = false;
+        let streamOverflow = false;
+        const stdoutChunks = [];
+        const stderrChunks = [];
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let rpcBytes = 0;
+        let rpcBuffer = '';
+
+        const child = spawn(
+            process.execPath,
+            [
+                '--no-warnings',
+                '--permission',
+                '--disallow-code-generation-from-strings',
+                `--max-old-space-size=${safeMaxMemoryMb}`,
+                '-e',
+                PORT_BRIDGE_BOOTSTRAP_CODE,
+            ],
+            {
+                stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'ipc'],
+                env: { PATH: '' },
+            }
+        );
+
+        const reqStream = child.stdio[3];
+        const respStream = child.stdio[4];
+
+        const cleanupStreams = () => {
+            try {
+                reqStream?.destroy();
+            } catch {}
+            try {
+                respStream?.destroy();
+            } catch {}
+            try {
+                if (child.connected) child.disconnect();
+            } catch {}
+        };
+
+        const wallClockLimitMs = safeTimeoutMs + 250;
+        const killTimer = setTimeout(() => {
+            killedByWallClock = true;
+            cleanupStreams();
+            try {
+                child.kill('SIGKILL');
+            } catch {
+                // Ignore if already exited
+            }
+        }, wallClockLimitMs);
+        killTimer.unref?.();
+
+        const finish = (envelope) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(killTimer);
+            cleanupStreams();
+            resolve(envelope);
+        };
+
+        const writeSyncReply = (replyObj) => {
+            if (settled || !respStream || respStream.destroyed) return;
+            let line;
+            try {
+                line = `${JSON.stringify(replyObj)}\n`;
+            } catch (err) {
+                line = `${JSON.stringify({
+                    kind: 'throw',
+                    message: `Port return value is not JSON-serializable: ${err instanceof Error ? err.message : String(err)}`,
+                })}\n`;
+            }
+            try {
+                respStream.write(line);
+            } catch {
+                // Child already exited
+            }
+        };
+
+        const handleRpcLine = (rawLine) => {
+            if (!rawLine) return;
+            let reqMsg;
+            try {
+                reqMsg = JSON.parse(rawLine);
+            } catch {
+                writeSyncReply({ kind: 'throw', message: 'Malformed port RPC request' });
+                return;
+            }
+
+            const callId = Number(reqMsg?.callId);
+            const portId = String(reqMsg?.portId || '');
+            const fn = portMap.get(portId);
+            if (typeof fn !== 'function') {
+                writeSyncReply({ kind: 'throw', message: `Unknown capability port "${portId}"` });
+                return;
+            }
+
+            const rawArgs = Array.isArray(reqMsg?.args) ? [...reqMsg.args] : [];
+            const undefIndices = Array.isArray(reqMsg?.undefIndices) ? reqMsg.undefIndices : [];
+            for (const idx of undefIndices) {
+                if (Number.isInteger(idx) && idx >= 0 && idx < rawArgs.length) {
+                    rawArgs[idx] = undefined;
+                }
+            }
+
+            let callOut;
+            try {
+                callOut = fn(...rawArgs);
+            } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                writeSyncReply({ kind: 'throw', message: errMsg });
+                return;
+            }
+
+            if (
+                callOut !== null &&
+                (typeof callOut === 'object' || typeof callOut === 'function') &&
+                typeof callOut.then === 'function'
+            ) {
+                writeSyncReply({ kind: 'async', callId });
+                Promise.resolve(callOut).then(
+                    (val) => {
+                        if (settled || !child.connected) return;
+                        try {
+                            const hasUndefined = val === undefined;
+                            const valueJson = hasUndefined ? 'null' : JSON.stringify(val);
+                            child.send({
+                                type: 'async_settle',
+                                callId,
+                                ok: true,
+                                hasUndefined,
+                                valueJson,
+                            });
+                        } catch (serErr) {
+                            try {
+                                child.send({
+                                    type: 'async_settle',
+                                    callId,
+                                    ok: false,
+                                    message: `Port return value is not JSON-serializable: ${serErr instanceof Error ? serErr.message : String(serErr)}`,
+                                });
+                            } catch {}
+                        }
+                    },
+                    (rejErr) => {
+                        if (settled || !child.connected) return;
+                        try {
+                            child.send({
+                                type: 'async_settle',
+                                callId,
+                                ok: false,
+                                message: rejErr instanceof Error ? rejErr.message : String(rejErr),
+                            });
+                        } catch {}
+                    }
+                );
+                return;
+            }
+
+            writeSyncReply({
+                kind: 'sync',
+                hasUndefined: callOut === undefined,
+                value: callOut === undefined ? null : callOut,
+            });
+        };
+
+        if (reqStream) {
+            reqStream.on('data', (chunk) => {
+                rpcBytes += chunk.length;
+                if (rpcBytes > MAX_CHILD_STREAM_BYTES) {
+                    streamOverflow = true;
+                    cleanupStreams();
+                    try {
+                        child.kill('SIGKILL');
+                    } catch {}
+                    return;
+                }
+                rpcBuffer += chunk.toString('utf8');
+                let nlIdx = rpcBuffer.indexOf('\n');
+                while (nlIdx !== -1) {
+                    const line = rpcBuffer.slice(0, nlIdx);
+                    rpcBuffer = rpcBuffer.slice(nlIdx + 1);
+                    handleRpcLine(line);
+                    nlIdx = rpcBuffer.indexOf('\n');
+                }
+            });
+            reqStream.on('error', () => {});
+        }
+        if (respStream) {
+            respStream.on('error', () => {});
+        }
+
+        child.stdout.on('data', (chunk) => {
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > MAX_CHILD_STREAM_BYTES) {
+                streamOverflow = true;
+                cleanupStreams();
+                try {
+                    child.kill('SIGKILL');
+                } catch {}
+                return;
+            }
+            stdoutChunks.push(chunk);
+        });
+
+        child.stderr.on('data', (chunk) => {
+            stderrBytes += chunk.length;
+            if (stderrBytes <= MAX_CHILD_STREAM_BYTES) {
+                stderrChunks.push(chunk);
+            }
+        });
+
+        child.on('error', (err) => {
+            const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
+            finish(
+                errorEnvelope(
+                    'SANDBOX_EXECUTION_ERROR',
+                    `Failed to spawn port-bridge sandbox: ${err?.message || String(err)}`,
+                    { durationMs, isolationMode },
+                    tool
+                )
+            );
+        });
+
+        child.on('close', (exitCode, signal) => {
+            const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
+            const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+            const stdoutText = Buffer.concat(stdoutChunks).toString('utf8').trim();
+
+            if (streamOverflow) {
+                finish(
+                    errorEnvelope(
+                        'SANDBOX_MEMORY_LIMIT',
+                        `Sandbox output exceeded ${MAX_CHILD_STREAM_BYTES} byte limit`,
+                        { durationMs, isolationMode },
+                        tool
+                    )
+                );
+                return;
+            }
+
+            if (isMemoryExhaustionSignal(stderrText, exitCode, signal)) {
+                finish(
+                    errorEnvelope(
+                        'SANDBOX_MEMORY_LIMIT',
+                        `Brick execution exceeded memory limit (${safeMaxMemoryMb}MB)`,
+                        { maxMemoryMb: safeMaxMemoryMb, durationMs, isolationMode },
+                        tool
+                    )
+                );
+                return;
+            }
+
+            if (killedByWallClock) {
+                finish(
+                    errorEnvelope(
+                        'SANDBOX_TIMEOUT',
+                        `Brick execution exceeded sandbox wall-clock timeout (${safeTimeoutMs}ms)`,
+                        { timeoutMs: safeTimeoutMs, durationMs, isolationMode },
+                        tool
+                    )
+                );
+                return;
+            }
+
+            if (stdoutText.length > 0) {
+                const lines = stdoutText.split('\n');
+                const lastLine = lines[lines.length - 1];
+                try {
+                    const parsed = JSON.parse(lastLine);
+                    if (parsed && parsed.ok === true) {
+                        const output = parsed.hasUndefined ? undefined : parsed.output;
+                        finish(
+                            okEnvelope(tool, 'Executed brick in isolated sandbox', {
+                                output,
+                                durationMs,
+                                isolationMode,
+                            })
+                        );
+                        return;
+                    }
+                    if (parsed && parsed.ok === false) {
+                        const errCode =
+                            parsed.code === 'SANDBOX_TIMEOUT'
+                                ? 'SANDBOX_TIMEOUT'
+                                : parsed.code === 'SANDBOX_MEMORY_LIMIT'
+                                  ? 'SANDBOX_MEMORY_LIMIT'
+                                  : 'SANDBOX_EXECUTION_ERROR';
+                        finish(
+                            errorEnvelope(
+                                errCode,
+                                String(parsed.message || 'Brick execution failed'),
+                                { durationMs, isolationMode },
+                                tool
+                            )
+                        );
+                        return;
+                    }
+                } catch {
+                    // Fall through to generic crash error below
+                }
+            }
+
+            finish(
+                errorEnvelope(
+                    'SANDBOX_EXECUTION_ERROR',
+                    stderrText || `Sandbox process exited unexpectedly (code=${String(exitCode)}, signal=${String(signal)})`,
+                    { exitCode, signal, durationMs, isolationMode },
+                    tool
+                )
+            );
+        });
+
+        child.stdin.on('error', () => {});
+        child.stdin.end(stdinPayload);
+    });
 }
 
 /**
  * Execute a TypeScript or JavaScript brick inside a zero-ambient-I/O sandbox (`INV-LEGO-35`).
  *
- * Uses a Node 22 `--permission` subprocess (`subprocess-permission`) with zero filesystem,
- * child-process, worker, or native-addon capabilities for JSON data bindings, and falls back
- * to a locked `vm.createContext` (`vm-port-bridge`) when capability-port functions are injected.
+ * Uses a Node 22 `--permission --disallow-code-generation-from-strings` subprocess
+ * (`subprocess-permission` for pure data bindings, or `subprocess-port-bridge` over IPC/pipes
+ * when capability-port functions are injected) so untrusted code never executes in the parent realm.
  *
  * @param {{
  *   source: string,
@@ -1870,6 +2646,7 @@ export async function executeInBrickSandbox({
         input,
         binding,
         safeTimeoutMs,
+        safeMaxMemoryMb,
         startNs,
     });
 }
@@ -1949,6 +2726,22 @@ export async function runBrickVerificationGates({
     maxMemoryMb = DEFAULT_SANDBOX_MAX_MEMORY_MB,
 } = {}) {
     const tool = 'brick-exchange.verify';
+
+    const positiveCount = Array.isArray(positiveChecks) ? positiveChecks.length : 0;
+    const faultCount = Array.isArray(faultChecks) ? faultChecks.length : 0;
+    if (positiveCount + faultCount > MAX_BRICK_CHECKS) {
+        return errorEnvelope(
+            'TOO_MANY_BRICK_CHECKS',
+            `Verification check count (${positiveCount + faultCount}) exceeds MAX_BRICK_CHECKS (${MAX_BRICK_CHECKS})`,
+            {
+                totalChecks: positiveCount + faultCount,
+                positiveCount,
+                faultChallengeCount: faultCount,
+                maxChecks: MAX_BRICK_CHECKS,
+            },
+            tool
+        );
+    }
 
     // Gate 1: Safety (Zero-Ambient-I/O + Zero-Leak)
     const safetyRes = scanBrickSourceSafety(source);
@@ -2106,6 +2899,33 @@ export async function runBrickVerificationGates({
                     counterexample: {
                         input: check.input,
                         schemaIssues: inCheck.error.details?.issues || [],
+                    },
+                });
+                continue;
+            }
+        }
+
+        if (bindingJsonSchema !== null && !check.skipBindingSchema) {
+            const bindCheck = validateSchema(bindingJsonSchema, check.binding ?? {}, {
+                stripUnknown: false,
+                tool,
+            });
+            if (!bindCheck.ok) {
+                const detail = `Check binding failed blueprint.bindingSchema: ${bindCheck.error.message}`;
+                checks.push({
+                    name: checkName,
+                    kind: 'positive',
+                    passed: false,
+                    durationMs: 0,
+                    detail,
+                });
+                repairHints.push({
+                    gate: 'checks_and_fault_challenges',
+                    checkName,
+                    message: detail,
+                    counterexample: {
+                        binding: check.binding ?? {},
+                        schemaIssues: bindCheck.error.details?.issues || [],
                     },
                 });
                 continue;

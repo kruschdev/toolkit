@@ -24,8 +24,8 @@ import {
     verifyBrickBundle,
     generateBrickSigningKeyPair,
 } from './seal-and-policy.js';
+import { tryBrickLocally } from './repo-vendor.js';
 import {
-    tryBrickLocally,
     adoptBrickIntoRepo,
     auditRepoBrickLocks,
 } from './store-and-matcher.js';
@@ -42,6 +42,8 @@ import {
     CROSS_STACK_BRICK_EQUIVALENTS,
     resolveCrossStackCatalogEquivalents,
     normalizeBrickOntologyMetadata,
+} from './ontology-taxonomy.js';
+import {
     checkOntologyCompatibility,
     synthesizeBrickBinding,
 } from './ontology.js';
@@ -91,6 +93,67 @@ function cleanIdentifier(rawValue) {
  * @param {Map<string, string|boolean>|string[]|Record<string, string|boolean>|null} authTokens
  * @returns {Array<{ secret: string, memberId: string|null, isWildcardAdmin: boolean }>}
  */
+const HUB_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const HUB_STRIPPED_HTTP_KEYS = new Set([
+    'nowMs',
+    'repairFn',
+    'tiers',
+    'hydraOpenCypherClient',
+    'hydraClient',
+    'customRunner',
+    'authorizedBricks',
+    'tryBrickFn',
+    'getAuthorizedBricksFn',
+    'assertFn',
+]);
+
+function hasForbiddenObjectKeyDeep(val, depth = 0, seen = new WeakSet()) {
+    if (!val || typeof val !== 'object' || depth > 32) return null;
+    if (seen.has(val)) return null;
+    seen.add(val);
+    if (Array.isArray(val)) {
+        for (const item of val) {
+            const found = hasForbiddenObjectKeyDeep(item, depth + 1, seen);
+            if (found) return found;
+        }
+        return null;
+    }
+    for (const key of Object.keys(val)) {
+        if (HUB_FORBIDDEN_KEYS.has(key)) return key;
+        const found = hasForbiddenObjectKeyDeep(val[key], depth + 1, seen);
+        if (found) return found;
+    }
+    return null;
+}
+
+function sanitizeHttpPayloadBody(ctx, rawBody) {
+    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? rawBody : {};
+    const badKey = hasForbiddenObjectKeyDeep(body);
+    if (badKey) {
+        ctx.sendJson(
+            400,
+            errorEnvelope(
+                'ONTOLOGY_FORBIDDEN_KEY',
+                `Forbidden prototype key "${badKey}" rejected`,
+                { key: badKey },
+                HUB_TOOL
+            )
+        );
+        return null;
+    }
+    const clean = {};
+    for (const key of Object.keys(body)) {
+        if (HUB_FORBIDDEN_KEYS.has(key) || HUB_STRIPPED_HTTP_KEYS.has(key)) continue;
+        Object.defineProperty(clean, key, {
+            value: body[key],
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        });
+    }
+    return clean;
+}
+
 function normalizeAuthTokens(authTokens) {
     if (!authTokens) return [];
     const entries = [];
@@ -98,10 +161,11 @@ function normalizeAuthTokens(authTokens) {
     if (authTokens instanceof Map) {
         for (const [token, member] of authTokens.entries()) {
             const cleanTok = typeof token === 'string' ? token.trim() : '';
-            if (!cleanTok) continue;
+            if (!cleanTok || HUB_FORBIDDEN_KEYS.has(cleanTok)) continue;
             const rawMember = typeof member === 'string' ? member.trim() : '';
             const isWildcardAdmin = member === '*' || rawMember === '*' || member === true;
             const memberId = rawMember.length > 0 && rawMember !== '*' ? rawMember : null;
+            if (!isWildcardAdmin && !memberId) continue;
             entries.push({ secret: cleanTok, memberId, isWildcardAdmin });
         }
         return entries;
@@ -110,7 +174,7 @@ function normalizeAuthTokens(authTokens) {
     if (Array.isArray(authTokens)) {
         for (const token of authTokens) {
             const cleanTok = typeof token === 'string' ? token.trim() : '';
-            if (cleanTok) {
+            if (cleanTok && !HUB_FORBIDDEN_KEYS.has(cleanTok)) {
                 entries.push({ secret: cleanTok, memberId: null, isWildcardAdmin: true });
             }
         }
@@ -120,10 +184,11 @@ function normalizeAuthTokens(authTokens) {
     if (typeof authTokens === 'object') {
         for (const [token, member] of Object.entries(authTokens)) {
             const cleanTok = typeof token === 'string' ? token.trim() : '';
-            if (!cleanTok) continue;
+            if (!cleanTok || HUB_FORBIDDEN_KEYS.has(cleanTok)) continue;
             const rawMember = typeof member === 'string' ? member.trim() : '';
             const isWildcardAdmin = member === '*' || rawMember === '*' || member === true;
             const memberId = rawMember.length > 0 && rawMember !== '*' ? rawMember : null;
+            if (!isWildcardAdmin && !memberId) continue;
             entries.push({ secret: cleanTok, memberId, isWildcardAdmin });
         }
     }
@@ -162,6 +227,9 @@ function resolveRealOrDeepestAncestorPath(rawPath) {
  */
 function statusForStoreError(resEnvelope, fallbackStatus = 400) {
     const code = String(resEnvelope?.error?.code || '');
+    if (code === 'BRICK_ORG_CONFLICT') {
+        return 409;
+    }
     if (
         /(?:DENIED|FORBIDDEN|UNAUTHORIZED|NOT_AUTHORIZED|FEDERATION_DISABLED|MUTED|MODE_OFF|UNTRUSTED_SIGNING_KEY|REVOKED|EXPIRED)/i.test(
             code
@@ -768,6 +836,13 @@ export function renderBrickExchangeConsoleHtml({ title = 'Brick Exchange Console
       }
 
       async function loadGrants() {
+        const viewer = currentViewer();
+        if (!viewer) {
+          grantsContainer.replaceChildren(
+            makeEl('div', 'empty-state', 'Select or enter an X-Brick-Viewer ID to view authorized grants.')
+          );
+          return;
+        }
         const resp = await apiFetch('/api/grants');
         if (!resp.payload || !resp.payload.ok) {
           grantsContainer.replaceChildren(makeEl('div', 'empty-state', 'Unable to load grants.'));
@@ -979,7 +1054,7 @@ export function createBrickExchangeServer({
             }
         }
 
-        if (!matched) {
+        if (!matched || (!matchedWildcardAdmin && !mappedMemberId)) {
             ctx.sendJson(
                 401,
                 errorEnvelope('UNAUTHORIZED', 'Valid Bearer authentication token is required', null, HUB_TOOL)
@@ -1230,6 +1305,18 @@ export function createBrickExchangeServer({
         'GET /api/grants': (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
+            if (!auth.viewerId && !auth.isWildcardAdmin) {
+                ctx.sendJson(
+                    401,
+                    errorEnvelope(
+                        'VIEWER_REQUIRED',
+                        'Viewer identity is required via Bearer token or X-Brick-Viewer header',
+                        null,
+                        HUB_TOOL
+                    )
+                );
+                return;
+            }
             let grants = store.listGrants({
                 brickId: ctx.query.brickId || null,
                 recipientId: ctx.query.recipientId || null,
@@ -1238,18 +1325,36 @@ export function createBrickExchangeServer({
                 const viewer =
                     typeof store.getMember === 'function' ? store.getMember(auth.viewerId) : null;
                 const viewerOrgId = viewer?.orgId || null;
-                grants = grants.filter((g) => {
-                    if (!g) return false;
-                    if (g.issuerId === auth.viewerId) return true;
+                const redactedGrants = [];
+                for (const g of grants) {
+                    if (!g) continue;
+                    const issuer =
+                        typeof store.getMember === 'function' ? store.getMember(g.issuerId) : null;
+                    const sameOrgAsIssuer =
+                        g.issuerId === auth.viewerId ||
+                        Boolean(viewerOrgId && issuer?.orgId === viewerOrgId);
+                    if (sameOrgAsIssuer) {
+                        redactedGrants.push(g);
+                        continue;
+                    }
                     if (Array.isArray(g.recipients) && g.recipients.includes(auth.viewerId)) {
-                        return true;
+                        const vis =
+                            typeof store.getVisibleBrick === 'function'
+                                ? store.getVisibleBrick({
+                                      viewerId: auth.viewerId,
+                                      brickId: g.brickId,
+                                      sourceHash: g.sourceHash || null,
+                                  })
+                                : null;
+                        if (vis?.ok) {
+                            redactedGrants.push({
+                                ...g,
+                                recipients: [auth.viewerId],
+                            });
+                        }
                     }
-                    if (viewerOrgId && typeof store.getMember === 'function') {
-                        const issuer = store.getMember(g.issuerId);
-                        if (issuer?.orgId === viewerOrgId) return true;
-                    }
-                    return false;
-                });
+                }
+                grants = redactedGrants;
             }
             return okEnvelope(HUB_TOOL, 'Listed grants', {
                 grants,
@@ -1259,9 +1364,11 @@ export function createBrickExchangeServer({
         'POST /api/grants': (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
+            const body = sanitizeHttpPayloadBody(ctx, ctx.body);
+            if (!body) return;
             const res = store.issueGrant({
-                ...ctx.body,
-                issuerId: auth.viewerId || ctx.body?.issuerId,
+                ...body,
+                issuerId: auth.viewerId || body.issuerId,
             });
             if (!res.ok) {
                 ctx.sendJson(statusForStoreError(res), res);
@@ -1287,6 +1394,18 @@ export function createBrickExchangeServer({
         'GET /api/adoptions': (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
+            if (!auth.viewerId && !auth.isWildcardAdmin) {
+                ctx.sendJson(
+                    401,
+                    errorEnvelope(
+                        'VIEWER_REQUIRED',
+                        'Viewer identity is required via Bearer token or X-Brick-Viewer header',
+                        null,
+                        HUB_TOOL
+                    )
+                );
+                return;
+            }
             let adoptions = store.listAdoptions({
                 brickId: ctx.query.brickId || null,
                 orgId: ctx.query.orgId || null,
@@ -1295,17 +1414,23 @@ export function createBrickExchangeServer({
                 const viewer =
                     typeof store.getMember === 'function' ? store.getMember(auth.viewerId) : null;
                 const viewerOrgId = viewer?.orgId || null;
+                const visibilityMemo = new Map();
                 adoptions = adoptions.filter((a) => {
                     if (!a) return false;
                     if (a.userId === auth.viewerId) return true;
                     if (viewerOrgId && a.orgId === viewerOrgId) return true;
                     if (viewerOrgId && a.brickOrgId === viewerOrgId) return true;
                     if (viewerOrgId && typeof store.getVisibleBrick === 'function') {
-                        const vis = store.getVisibleBrick({
-                            viewerId: auth.viewerId,
-                            brickId: a.brickId,
-                            sourceHash: a.sourceHash || null,
-                        });
+                        const cacheKey = `${a.brickId}\0${a.sourceHash || ''}`;
+                        let vis = visibilityMemo.get(cacheKey);
+                        if (vis === undefined) {
+                            vis = store.getVisibleBrick({
+                                viewerId: auth.viewerId,
+                                brickId: a.brickId,
+                                sourceHash: a.sourceHash || null,
+                            });
+                            visibilityMemo.set(cacheKey, vis);
+                        }
                         if (vis?.ok && vis.data?.bundle?.orgId === viewerOrgId) {
                             return true;
                         }
@@ -1321,9 +1446,11 @@ export function createBrickExchangeServer({
         'POST /api/adoptions': async (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
+            const body = sanitizeHttpPayloadBody(ctx, ctx.body);
+            if (!body) return;
             const res = await store.recordAdoption({
-                ...ctx.body,
-                userId: auth.viewerId || ctx.body?.userId,
+                ...body,
+                userId: auth.viewerId || body.userId,
             });
             if (!res.ok) {
                 ctx.sendJson(statusForStoreError(res), res);
@@ -1390,7 +1517,8 @@ export function createBrickExchangeServer({
         'POST /api/ontology/check': (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
-            const body = ctx.body || {};
+            const body = sanitizeHttpPayloadBody(ctx, ctx.body);
+            if (!body) return;
             const resolved = resolveBundleFromArgsOrStore(store, {
                 ...body,
                 viewerId: auth.viewerId || body.viewerId,
@@ -1414,7 +1542,9 @@ export function createBrickExchangeServer({
         'POST /api/ontology/compose': async (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
-            const viewerId = auth.viewerId || cleanIdentifier(ctx.body?.viewerId);
+            const body = sanitizeHttpPayloadBody(ctx, ctx.body);
+            if (!body) return;
+            const viewerId = auth.viewerId || cleanIdentifier(body.viewerId);
             if (!viewerId) {
                 ctx.sendJson(
                     401,
@@ -1428,7 +1558,7 @@ export function createBrickExchangeServer({
                 return;
             }
             const res = await store.planCrossStackComposition({
-                ...(ctx.body || {}),
+                ...body,
                 viewerId,
             });
             if (!res.ok) {
@@ -1441,7 +1571,8 @@ export function createBrickExchangeServer({
         'POST /api/ontology/bind': async (ctx) => {
             const auth = authenticateAndResolveViewer(ctx);
             if (!auth.ok) return;
-            const body = ctx.body || {};
+            const body = sanitizeHttpPayloadBody(ctx, ctx.body);
+            if (!body) return;
             const resolved = resolveBundleFromArgsOrStore(store, {
                 ...body,
                 viewerId: auth.viewerId || body.viewerId,
@@ -1806,8 +1937,19 @@ export async function createBrickExchangeMcpServer({
         switch (toolName) {
             case 'brick_seal': {
                 let effectiveBlueprint = args.blueprint;
-                if (args.ontology && typeof args.ontology === 'object' && args.blueprint && typeof args.blueprint === 'object') {
-                    const normOnt = normalizeBrickOntologyMetadata(args.ontology, {
+                const rawMcpOntology =
+                    args.ontology && typeof args.ontology === 'object'
+                        ? {
+                              ...(args.blueprint?.ontology && typeof args.blueprint.ontology === 'object'
+                                  ? args.blueprint.ontology
+                                  : {}),
+                              ...args.ontology,
+                          }
+                        : args.blueprint?.ontology && typeof args.blueprint.ontology === 'object'
+                          ? args.blueprint.ontology
+                          : null;
+                if (rawMcpOntology && args.blueprint && typeof args.blueprint === 'object') {
+                    const normOnt = normalizeBrickOntologyMetadata(rawMcpOntology, {
                         source: args.source,
                         blueprint: args.blueprint,
                     });
@@ -1830,7 +1972,7 @@ export async function createBrickExchangeMcpServer({
                     source: args.source,
                     positiveChecks: Array.isArray(args.positiveChecks) ? args.positiveChecks : [],
                     faultChecks: Array.isArray(args.faultChecks) ? args.faultChecks : [],
-                    customRunner: typeof args.customRunner === 'function' ? args.customRunner : null,
+                    customRunner: null,
                     timeoutMs: args.timeoutMs,
                     maxMemoryMb: args.maxMemoryMb,
                 });
@@ -2106,7 +2248,7 @@ export async function createBrickExchangeMcpServer({
                     bundle: resolved.bundle,
                     binding: args.binding || {},
                     sampleInput: args.sampleInput,
-                    customRunner: typeof args.customRunner === 'function' ? args.customRunner : null,
+                    customRunner: null,
                     timeoutMs: args.timeoutMs,
                     maxMemoryMb: args.maxMemoryMb,
                 });
@@ -2128,6 +2270,29 @@ export async function createBrickExchangeMcpServer({
                 }
                 const bundle = resolved.bundle;
                 const adopter = args.adoptedBy || args.userId || args.viewerId || 'local-dev';
+                const actorUserId = args.userId || args.viewerId || null;
+
+                // SEC-05: Pre-flight store ACL check BEFORE vendoring files to disk when store recording is active
+                if (
+                    store &&
+                    typeof store.getVisibleBrick === 'function' &&
+                    args.recordInStore !== false &&
+                    (actorUserId || args.recordInStore === true)
+                ) {
+                    const preAcl = store.getVisibleBrick({
+                        viewerId: actorUserId || adopter,
+                        brickId: bundle.brickId,
+                        sourceHash: bundle.lineage?.sourceHash || null,
+                    });
+                    if (!preAcl.ok) {
+                        return errorMcpResult(
+                            'brick_adopt',
+                            preAcl.error?.code || 'ACCESS_DENIED',
+                            preAcl.error?.message || preAcl.summary,
+                            preAcl.error?.details ?? null
+                        );
+                    }
+                }
 
                 const adoptRes = await adoptBrickIntoRepo({
                     bundle,
@@ -2140,7 +2305,7 @@ export async function createBrickExchangeMcpServer({
                     targetStack: args.targetStack || null,
                     fieldMap: args.fieldMap || null,
                     binding: args.binding || {},
-                    customRunner: typeof args.customRunner === 'function' ? args.customRunner : null,
+                    customRunner: null,
                 });
                 if (!adoptRes.ok) {
                     return errorMcpResult(
@@ -2161,7 +2326,6 @@ export async function createBrickExchangeMcpServer({
                     );
                 }
 
-                const actorUserId = args.userId || args.viewerId || null;
                 let adoptionRecord = null;
                 if (
                     store &&

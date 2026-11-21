@@ -7,6 +7,7 @@ import type { McpToolDefinition, DisconnectedMcpServerHandle } from './mcp-serve
 export const DEFAULT_SANDBOX_TIMEOUT_MS: 800;
 export const DEFAULT_SANDBOX_MAX_MEMORY_MB: 32;
 export const MAX_BRICK_SOURCE_BYTES: 65536;
+export const MAX_BRICK_CHECKS: 64;
 
 export interface BrickSafetyFinding {
     ruleId: string;
@@ -38,8 +39,10 @@ export interface BrickPositiveCheck {
     binding?: Record<string, unknown>;
     expectedOutput?: unknown;
     expectedSubset?: Record<string, unknown>;
+    outputSchemaOverride?: SchemaInput<any>;
     assertFn?: (output: any) => boolean | Promise<boolean>;
     skipInputSchema?: boolean;
+    timeoutMs?: number;
 }
 
 export interface BrickFaultCheck {
@@ -50,7 +53,9 @@ export interface BrickFaultCheck {
     expectedErrorSubstring?: string;
     expectedOutput?: unknown;
     expectedSubset?: Record<string, unknown>;
+    outputSchemaOverride?: SchemaInput<any>;
     assertFn?: (output: any) => boolean | Promise<boolean>;
+    timeoutMs?: number;
 }
 
 export interface BrickCheckOutcome {
@@ -64,13 +69,32 @@ export interface BrickCheckOutcome {
 
 export interface BrickRepairHint {
     gate: string;
-    checkName?: string;
+    checkName?: string | null;
     message: string;
     counterexample?: unknown;
 }
 
+export interface BrickVerificationGates {
+    safety: {
+        passed: boolean;
+        byteLength: number;
+        findings: BrickSafetyFinding[];
+    };
+    contract: {
+        passed: boolean;
+        issues: string[];
+    };
+    checks_and_fault_challenges: {
+        passed: boolean;
+        passedCount: number;
+        totalCount: number;
+        positiveCount: number;
+        faultChallengeCount: number;
+    };
+}
+
 export interface BrickVerificationData {
-    gates: Record<string, boolean>;
+    gates: BrickVerificationGates;
     checks: BrickCheckOutcome[];
     passedCount: number;
     totalCount: number;
@@ -90,6 +114,7 @@ export interface BrickLineage {
     contractHash: string;
     sourceHash: string;
     checksHash: string;
+    metadataHash?: string;
     faultChallengeCount: number;
     provenance: string;
     authorId: string;
@@ -149,6 +174,7 @@ export interface BrickMember {
     capabilities?: string[];
     receiveMode?: BrickReceiveMode;
     mutedSenders?: string[];
+    denyPermissions?: string[];
 }
 
 export interface BrickGrant {
@@ -156,11 +182,13 @@ export interface BrickGrant {
     brickId: string;
     sourceHash: string;
     issuerId: string;
+    recipientOrgId?: string | null;
     scope: BrickGrantScope;
     recipients: string[];
     expiresAt: string;
     revoked: boolean;
-    reshare: false;
+    revokedAt?: string | null;
+    reshare: boolean;
     createdAt?: string;
 }
 
@@ -200,7 +228,7 @@ export interface BrickExchangeStore {
     issueGrant: (options: {
         issuerId: string;
         brickId: string;
-        sourceHash: string;
+        sourceHash?: string | null;
         scope?: BrickGrantScope;
         recipients: string[];
         expiresAt: string;
@@ -212,7 +240,17 @@ export interface BrickExchangeStore {
         brickId: string;
         sourceHash?: string | null;
         nowMs?: number;
-    }) => LegoEnvelope<{ bundle: SealedBrickBundle; accessMode: string }>;
+    }) => LegoEnvelope<{
+        brick: SealedBrickBundle;
+        bundle: SealedBrickBundle;
+        adoptionCount: number;
+        access: {
+            allowed: true;
+            mode: 'team-commons' | 'scoped-grant';
+            reason: string;
+            grantId?: string | null;
+        };
+    }>;
     listVisibleBricks: (options: {
         viewerId: string;
         query?: string;
@@ -242,7 +280,7 @@ export interface BrickExchangeStore {
     recordAdoption: (options: {
         userId: string;
         brickId: string;
-        sourceHash: string;
+        sourceHash?: string | null;
         grantId?: string | null;
         bindingHash?: string;
         localChecksPassed?: boolean;
@@ -269,6 +307,7 @@ export declare function executeInBrickSandbox(options: {
     binding?: Record<string, unknown>;
     timeoutMs?: number;
     maxMemoryMb?: number;
+    useSubprocess?: boolean;
     customRunner?: ((ctx: Record<string, unknown>) => unknown | Promise<unknown>) | null;
 }): Promise<LegoEnvelope<{ output: unknown; durationMs: number; isolationMode: string }>>;
 export declare function runBrickVerificationGates(options: {
@@ -320,7 +359,14 @@ export declare function canPublishBrick(options: {
     org: BrickOrg;
     bundle: SealedBrickBundle;
     scope?: BrickGrantScope;
-}): LegoEnvelope<{ allowed: true; scope: BrickGrantScope }>;
+}): LegoEnvelope<{
+    allowed: true;
+    scope: BrickGrantScope;
+    actorId?: string;
+    orgId?: string;
+    brickId?: string;
+    permission?: string;
+}>;
 export declare function canReceiveBrick(options: {
     recipient: BrickMember;
     recipientOrg: BrickOrg;
@@ -367,6 +413,7 @@ export declare function adoptBrickIntoRepo(options: {
 }): Promise<LegoEnvelope<{
     brickId: string;
     sourceHash: string;
+    bindingHash?: string;
     entryPath: string;
     bindingPath: string;
     bundlePath?: string;
@@ -477,6 +524,13 @@ export declare function runBrickRepairLoop(options: {
     estimatedHoursSaved?: number;
     privateKeyPem?: string;
     publicKeyPem?: string;
+    requirementId?: string | null;
+    provenance?: string;
+    ontology?: BrickOntologyMetadata | Record<string, unknown> | null;
+    createdAt?: string;
+    customRunner?: ((ctx: Record<string, unknown>) => unknown | Promise<unknown>) | null;
+    timeoutMs?: number;
+    maxMemoryMb?: number;
 }): Promise<LegoEnvelope<{
     bundle: SealedBrickBundle;
     verification: BrickVerificationData;
@@ -534,17 +588,61 @@ export interface BrickOntologyMetadata {
     timeSeriesContract?: BrickTimeSeriesContract | null;
 }
 
-export declare const ONTOLOGY_STACKS: Readonly<Record<string, Readonly<Record<string, any>>>>;
-export declare const ONTOLOGY_DATA_PORTS: Readonly<Record<string, Readonly<Record<string, any>>>>;
-export declare const ONTOLOGY_CHANNELS: Readonly<Record<string, Readonly<Record<string, any>>>>;
-export declare const ONTOLOGY_MOE_PROFILES: Readonly<Record<string, Readonly<Record<string, any>>>>;
+export interface BrickOntologyStackDefinition {
+    id: BrickStackSlug;
+    title?: string;
+    runtimeFamily: 'js' | 'python';
+    language?: string;
+    requiresWebStandardPurity: boolean;
+    adapterFileName: 'binding.js' | 'binding.ts' | 'binding_adapter.py';
+    summary?: string;
+}
+
+export interface BrickOntologyPortDefinition {
+    id: string;
+    shared: boolean;
+    summary?: string;
+    requiredFields?: readonly string[];
+    fieldAliases?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface BrickOntologyChannelDefinition {
+    id: string;
+    summary?: string;
+    inboundPorts: readonly string[];
+    outboundPorts: readonly string[];
+    requiredSecurityBricks: readonly string[];
+    requiresHmacVerification?: boolean;
+    requiresPiiScrub?: boolean;
+}
+
+export interface BrickOntologyMoeProfileDefinition {
+    id: string;
+    domain: string;
+    category?: string;
+    summary?: string;
+    numericalInvariants: Readonly<Record<string, unknown>>;
+    invariants?: Readonly<Record<string, unknown>>;
+    recommendedCascadeTier: string;
+    specialistModel: string;
+    fallbackChain: readonly string[];
+    threeChairModels?: Readonly<Record<string, string>>;
+}
+
+export declare const ONTOLOGY_STACKS: Readonly<Record<BrickStackSlug, Readonly<BrickOntologyStackDefinition>>>;
+export declare const ONTOLOGY_DATA_PORTS: Readonly<Record<string, Readonly<BrickOntologyPortDefinition>>>;
+export declare const ONTOLOGY_CHANNELS: Readonly<Record<string, Readonly<BrickOntologyChannelDefinition>>>;
+export declare const ONTOLOGY_MOE_PROFILES: Readonly<Record<string, Readonly<BrickOntologyMoeProfileDefinition>>>;
 export declare const CROSS_STACK_BRICK_EQUIVALENTS: Readonly<Record<string, Readonly<Record<string, any>>>>;
 export declare const CANONICAL_SHARED_TYPES: readonly string[];
 
 export declare function resolveCrossStackCatalogEquivalents(
     brickIdOrRuntime?: string | null
 ): LegoEnvelope<Record<string, any>>;
-export declare function isWebStandardPureSource(source: string): {
+export declare function isWebStandardPureSource(
+    source: string,
+    options?: { allowBuffer?: boolean }
+): {
     pure: boolean;
     violations: string[];
 };
@@ -577,7 +675,15 @@ export declare function checkOntologyCompatibility(options: {
     sampleData?: unknown;
     localSample?: unknown;
     localSampleOrSchema?: unknown;
-}): LegoEnvelope<Record<string, any>>;
+}): LegoEnvelope<{
+    compatible: true;
+    bridgeMode: string;
+    targetStack: string;
+    targetChannel: string | null;
+    ontology: Required<BrickOntologyMetadata>;
+    warnings?: string[];
+    [key: string]: any;
+}>;
 export declare function surrogateOntologyVertexId(namespace: string, logicalId?: string): number;
 export declare function compileBrickOntologyGraph(options?: {
     bricks?: Array<SealedBrickBundle | Record<string, any>>;
@@ -622,6 +728,7 @@ export declare function synthesizeBrickBinding(options: {
     fieldMap?: Record<string, string>;
     bindingOverrides?: Record<string, unknown>;
     repairFn?: ((ctx: Record<string, any>) => Record<string, any> | Promise<Record<string, any>>) | null;
+    tiers?: ReadonlyArray<Record<string, any>> | null;
     maxRepairAttempts?: number;
     timeoutMs?: number;
     maxMemoryMb?: number;
@@ -634,6 +741,7 @@ export declare function synthesizeBrickBinding(options: {
     adapterSource: string;
     pythonAdapterSource: string | null;
     resolvedFieldMap: Record<string, string>;
+    localToCanonicalFieldMap?: Record<string, string>;
     binding: Record<string, unknown>;
     localVerification: Record<string, any> | null;
     cascadeTierUsed: string;

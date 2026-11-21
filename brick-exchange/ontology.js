@@ -1,185 +1,77 @@
 /**
  * @module @krusch/toolkit/brick-exchange/ontology
  * @description Cross-Stack, Data-Port, Communication-Channel, and MoE Specialist Ontology
- * with HydraScope Graph Compilation & Zero-Upload Hexagonal Binding Synthesis (`INV-LEGO-36`).
+ * with HydraScope Graph Compilation and Zero-Upload Hexagonal Binding Synthesis (`INV-LEGO-36`).
  *
  * Copyright (c) 2026 kruschdev
  *
  * Zero external npm dependencies; depends only on Node 22 built-in `node:crypto` and
- * sibling `@krusch/toolkit` runtime bricks.
+ * cycle-free sibling `@krusch/toolkit` bricks (`./source-lexer.js`, `./ontology-taxonomy.js`,
+ * `./seal-and-policy.js`, `./repo-vendor.js`).
  */
 
 import crypto from 'node:crypto';
 import { okEnvelope, errorEnvelope } from '../http.js';
 import { scrubSensitiveText } from '../security.js';
-import { toJsonSchema } from '../schema.js';
-import { RUNTIME_BRICKS, PROJECT_ARCHETYPES } from '../catalog.js';
-import { CANONICAL_SHARED_TYPES } from '../tool-graph.js';
+import { validateSchema, toJsonSchema } from '../schema.js';
 import {
     DEFAULT_FLEET_CASCADE_TIERS,
     selectCascadeTier,
     executeWithCascadeFallback,
 } from '../cascade.js';
-import { canonicalBrickHash } from './sandbox.js';
+import {
+    FORBIDDEN_KEYS,
+    isPlainObject,
+    hasForbiddenKeyRecursive,
+    defineSafeProp,
+    canonicalBrickHash,
+} from './source-lexer.js';
+import {
+    CANONICAL_SHARED_TYPES,
+    ONTOLOGY_STACKS,
+    ONTOLOGY_DATA_PORTS,
+    ONTOLOGY_CHANNELS,
+    ONTOLOGY_MOE_PROFILES,
+    CROSS_STACK_BRICK_EQUIVALENTS,
+    resolveCrossStackCatalogEquivalents,
+    isWebStandardPureSource,
+    parsePortReference,
+    arePortsCompatible,
+    normalizeIsoDateString,
+    normalizeBrickOntologyMetadata,
+    extractRawOntologyFromBundle,
+} from './ontology-taxonomy.js';
 import { verifyBrickBundle } from './seal-and-policy.js';
-import { tryBrickLocally } from './store-and-matcher.js';
+import { tryBrickLocally } from './repo-vendor.js';
 
-export { CANONICAL_SHARED_TYPES };
+export {
+    CANONICAL_SHARED_TYPES,
+    ONTOLOGY_STACKS,
+    ONTOLOGY_DATA_PORTS,
+    ONTOLOGY_CHANNELS,
+    ONTOLOGY_MOE_PROFILES,
+    CROSS_STACK_BRICK_EQUIVALENTS,
+    resolveCrossStackCatalogEquivalents,
+    isWebStandardPureSource,
+    parsePortReference,
+    arePortsCompatible,
+    normalizeIsoDateString,
+    normalizeBrickOntologyMetadata,
+    extractRawOntologyFromBundle,
+};
 
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const TOOL_GRAPH_SHARED_PORT_SET = new Set(CANONICAL_SHARED_TYPES);
-
-const SAFE_PORT_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const SAFE_SUPERSEDES_RE = /^(?:brick:)?(?:([a-z0-9][a-z0-9-_]{1,63})@)?([0-9a-f]{64})$/i;
 const SAFE_CYPHER_REL_RE = /^[A-Z][A-Z0-9_]{1,47}$/;
-const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-const NODE_HOST_BARE_MODULES = new Set([
-    'assert',
-    'assert/strict',
-    'async_hooks',
-    'buffer',
-    'child_process',
-    'cluster',
-    'console',
-    'constants',
-    'crypto',
-    'dgram',
-    'diagnostics_channel',
-    'dns',
-    'dns/promises',
-    'domain',
-    'events',
-    'fs',
-    'fs/promises',
-    'http',
-    'http2',
-    'https',
-    'inspector',
-    'inspector/promises',
-    'module',
-    'net',
-    'os',
-    'path',
-    'path/posix',
-    'path/win32',
-    'perf_hooks',
-    'process',
-    'punycode',
-    'querystring',
-    'readline',
-    'readline/promises',
-    'repl',
-    'sqlite',
-    'stream',
-    'stream/consumers',
-    'stream/promises',
-    'stream/web',
-    'string_decoder',
-    'sys',
-    'timers',
-    'timers/promises',
-    'tls',
-    'trace_events',
-    'tty',
-    'url',
-    'util',
-    'util/types',
-    'v8',
-    'vm',
-    'wasi',
-    'worker_threads',
-    'zlib',
-]);
-
-const REGEX_PRECEDING_KEYWORDS = new Set([
-    'return',
-    'throw',
-    'case',
-    'delete',
-    'void',
-    'typeof',
-    'yield',
-    'await',
-    'in',
-    'instanceof',
-    'of',
-    'new',
-    'else',
-    'do',
-]);
-
-function isPlainObject(value) {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-        return false;
-    }
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
-}
-
-function hasForbiddenKeyRecursive(value, depth = 0, seen = new WeakSet()) {
-    if (value === null || typeof value !== 'object') {
-        return null;
-    }
-    if (seen.has(value)) {
-        return null;
-    }
-    if (depth > 24) {
-        return '__MAX_DEPTH_EXCEEDED__';
-    }
-    seen.add(value);
-    try {
-        if (Array.isArray(value)) {
-            for (let i = 0; i < value.length; i += 1) {
-                const nested = hasForbiddenKeyRecursive(value[i], depth + 1, seen);
-                if (nested) return nested;
-            }
-            return null;
+const ALL_ONTOLOGY_CANONICAL_FIELDS = (() => {
+    const fields = new Set();
+    for (const desc of Object.values(ONTOLOGY_DATA_PORTS)) {
+        for (const key of Object.keys(desc.fieldAliases)) {
+            fields.add(key);
         }
-        if (!isPlainObject(value)) {
-            return null;
-        }
-        const ownNames = Object.getOwnPropertyNames(value);
-        for (let i = 0; i < ownNames.length; i += 1) {
-            const key = ownNames[i];
-            if (FORBIDDEN_KEYS.has(key)) {
-                return key;
-            }
-            const nested = hasForbiddenKeyRecursive(value[key], depth + 1, seen);
-            if (nested) return nested;
-        }
-        return null;
-    } finally {
-        seen.delete(value);
     }
-}
-
-function defineSafeProp(target, key, value) {
-    if (FORBIDDEN_KEYS.has(key)) {
-        return;
-    }
-    Object.defineProperty(target, key, {
-        value,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-    });
-}
-
-function deepFreezePlain(value) {
-    if (value === null || typeof value !== 'object') {
-        return value;
-    }
-    if (Array.isArray(value)) {
-        return Object.freeze(value.map((item) => deepFreezePlain(item)));
-    }
-    const out = {};
-    for (const key of Object.keys(value)) {
-        if (FORBIDDEN_KEYS.has(key)) continue;
-        defineSafeProp(out, key, deepFreezePlain(value[key]));
-    }
-    return Object.freeze(out);
-}
+    return fields;
+})();
 
 function scrubText(value) {
     if (typeof value !== 'string' || value.length === 0) {
@@ -192,1672 +84,18 @@ function scrubText(value) {
     });
 }
 
-/**
- * Axis 1: Canonical Software Runtime Stacks (`INV-LEGO-36`).
- */
-export const ONTOLOGY_STACKS = deepFreezePlain({
-    'node-esm': {
-        id: 'node-esm',
-        name: 'Node.js 22+ ESM',
-        runtimeFamily: 'js',
-        catalogRuntime: 'node',
-        requiresWebStandardPurity: false,
-        supportsNodeBuiltins: true,
-        adapterFileName: 'binding.js',
-        projectArchetypes: ['node-api-sqlite', 'node-rag-pgvector', 'mcp-stdio-server'],
-        summary: 'Native Node.js 22+ ECMAScript module runtime with capability-port support.',
-    },
-    'typescript-node': {
-        id: 'typescript-node',
-        name: 'TypeScript on Node.js 22+',
-        runtimeFamily: 'js',
-        catalogRuntime: 'node',
-        requiresWebStandardPurity: false,
-        supportsNodeBuiltins: true,
-        adapterFileName: 'binding.ts',
-        projectArchetypes: ['node-ts-service'],
-        summary: 'Type-checked TypeScript runtime targeting Node.js 22+ native type stripping or tsc.',
-    },
-    'python-fastapi': {
-        id: 'python-fastapi',
-        name: 'Python 3.11+ FastAPI',
-        runtimeFamily: 'python',
-        catalogRuntime: 'python',
-        requiresWebStandardPurity: false,
-        supportsNodeBuiltins: false,
-        adapterFileName: 'binding_adapter.py',
-        projectArchetypes: ['python-fastapi-service'],
-        summary: 'Python 3.11+ FastAPI/Pydantic service bridging bricks across hexagonal HTTP/MCP contracts.',
-    },
-    'react-vite': {
-        id: 'react-vite',
-        name: 'React + Vite Browser UI',
-        runtimeFamily: 'js',
-        catalogRuntime: 'react',
-        requiresWebStandardPurity: true,
-        supportsNodeBuiltins: false,
-        adapterFileName: 'binding.js',
-        projectArchetypes: ['fullstack-react-vite'],
-        summary: 'Browser-pure React and Vite client runtime requiring zero Node host imports.',
-    },
-    'cloudflare-edge': {
-        id: 'cloudflare-edge',
-        name: 'Cloudflare Workers Edge',
-        runtimeFamily: 'js',
-        catalogRuntime: 'edge',
-        requiresWebStandardPurity: true,
-        supportsNodeBuiltins: false,
-        adapterFileName: 'binding.js',
-        projectArchetypes: ['cloudflare-worker'],
-        summary: 'Web-Standards WinterCG isolate runtime requiring strict zero-node:* purity.',
-    },
-});
-
-/**
- * Cross-stack runtime brick equivalence map linking Node (`@krusch/toolkit/*`),
- * Python (`krusch_toolkit.*`), React (`@krusch/toolkit/react`), and Edge (`@krusch/toolkit/edge`)
- * catalog bricks (`INV-LEGO-36`).
- */
-export const CROSS_STACK_BRICK_EQUIVALENTS = deepFreezePlain({
-    http: {
-        id: 'http',
-        capability: 'http-router-envelopes',
-        node: 'http',
-        python: 'fastapi_app',
-        react: 'react',
-        edge: 'edge',
-        imports: {
-            node: '@krusch/toolkit/http',
-            python: 'krusch_toolkit.fastapi_app',
-            react: '@krusch/toolkit/react',
-            edge: '@krusch/toolkit/edge',
-        },
-        summary: 'INV-LEGO-01 envelopes, bounded JSON body parsing, /health + /doctor, and CORS across runtimes.',
-    },
-    streaming: {
-        id: 'streaming',
-        capability: 'sse-streaming',
-        node: 'streaming',
-        python: 'fastapi_app',
-        react: 'react',
-        edge: 'edge',
-        imports: {
-            node: '@krusch/toolkit/streaming',
-            python: 'krusch_toolkit.fastapi_app',
-            react: '@krusch/toolkit/react',
-            edge: '@krusch/toolkit/edge',
-        },
-        summary: 'AbortController-managed Server-Sent Events (SSE) framing and heartbeat streams.',
-    },
-    mcp: {
-        id: 'mcp',
-        capability: 'mcp-tool-dispatch',
-        node: 'mcp',
-        python: 'python_mcp',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/mcp',
-            python: 'krusch_toolkit.mcp',
-        },
-        summary: 'INV-STACK-03 4-boolean MCP tool annotations, argument validation, and envelope dispatch.',
-    },
-    pg: {
-        id: 'pg',
-        capability: 'postgres-pgvector',
-        node: 'pg',
-        python: 'python_pg',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/pg',
-            python: 'krusch_toolkit.pg',
-        },
-        summary: 'PostgreSQL connection pooling, transactional SQL migrations, and 1024d pgvector cosine search.',
-    },
-    security: {
-        id: 'security',
-        capability: 'ssrf-outbound-guard',
-        node: 'security',
-        python: 'python_security',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/security',
-            python: 'krusch_toolkit.security',
-        },
-        summary: 'DNS-rebinding-safe SSRF IP/URL validation, secret/IP redaction, and rate limiting.',
-    },
-    webhooks: {
-        id: 'webhooks',
-        capability: 'webhook-hmac-verification',
-        node: 'webhooks',
-        python: 'python_security',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/webhooks',
-            python: 'krusch_toolkit.security',
-        },
-        summary: 'Constant-time HMAC-SHA256 webhook signature verification and replay-window enforcement.',
-    },
-    schema: {
-        id: 'schema',
-        capability: 'schema-validation',
-        node: 'schema',
-        python: 'python_schema',
-        react: 'schema',
-        edge: 'schema',
-        imports: {
-            node: '@krusch/toolkit/schema',
-            python: 'krusch_toolkit.schema',
-            react: '@krusch/toolkit/schema',
-            edge: '@krusch/toolkit/schema',
-        },
-        summary: 'Prototype-safe JSON Schema, s.*, Zod, and Pydantic v2 payload validation.',
-    },
-    upload: {
-        id: 'upload',
-        capability: 'bounded-multipart-upload',
-        node: 'upload',
-        python: 'python_upload',
-        react: null,
-        edge: 'upload',
-        imports: {
-            node: '@krusch/toolkit/upload',
-            python: 'krusch_toolkit.upload',
-            edge: '@krusch/toolkit/upload',
-        },
-        summary: 'Pre-buffer byte-bounded multipart upload parsing, filename sanitization, and MIME magic sniffing.',
-    },
-    yaml: {
-        id: 'yaml',
-        capability: 'safe-yaml-loader',
-        node: 'yaml',
-        python: 'python_yaml',
-        react: 'yaml',
-        edge: 'yaml',
-        imports: {
-            node: '@krusch/toolkit/yaml',
-            python: 'krusch_toolkit.yaml_loader',
-            react: '@krusch/toolkit/yaml',
-            edge: '@krusch/toolkit/yaml',
-        },
-        summary: 'YAML 1.2 Core schema safe loader blocking custom tags, alias bombs, and Norway booleans.',
-    },
-    db: {
-        id: 'db',
-        capability: 'sqlite-wal-engine',
-        node: 'db',
-        python: 'python_db_async',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/db',
-            python: 'krusch_toolkit.db_async',
-        },
-        summary: 'Crash-safe SQLite WAL & managed SQLAlchemy engine pools with busy_timeout and foreign_keys.',
-    },
-    sqlite: {
-        id: 'sqlite',
-        capability: 'sqlite-fts5-rrf',
-        node: 'sqlite',
-        python: 'python_db_async',
-        react: null,
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/sqlite',
-            python: 'krusch_toolkit.db_async',
-        },
-        summary: 'Zero-addon Node 22 node:sqlite WAL + FTS5 + RRF paired with Python async SQLite WAL engines.',
-    },
-    http_client: {
-        id: 'http_client',
-        capability: 'resilient-outbound-http',
-        node: 'security',
-        python: 'python_http_client',
-        react: 'react',
-        edge: null,
-        imports: {
-            node: '@krusch/toolkit/security',
-            python: 'krusch_toolkit.http_client',
-            react: '@krusch/toolkit/react',
-        },
-        summary: 'SSRF-guarded safeFetch / async_request_json with circuit breakers and AbortController timeouts.',
-    },
-    ui_shell: {
-        id: 'ui_shell',
-        capability: 'sovereign-ui-shell',
-        node: null,
-        python: 'python_streamlit_ui',
-        react: 'react',
-        edge: null,
-        imports: {
-            python: 'krusch_toolkit.streamlit_ui',
-            react: '@krusch/toolkit/react',
-        },
-        summary: 'Air-gapped Streamlit sovereign RAG shell paired with React AppShell and StreamingChatPanel.',
-    },
-});
-
-const CATALOG_BRICK_BY_ID = new Map(RUNTIME_BRICKS.map((b) => [b.id, b]));
-const CATALOG_BRICK_BY_IMPORT = new Map(RUNTIME_BRICKS.map((b) => [b.importPath, b]));
-
-function summarizeArchetype(arch) {
-    return {
-        id: arch.id,
-        title: arch.title,
-        runtime: arch.runtime,
-        description: arch.description,
-        bricks: Array.isArray(arch.bricks) ? [...arch.bricks] : [],
-    };
-}
-
-/**
- * Resolve cross-stack `@krusch/toolkit` (JS/TS/React/Edge) and `krusch_toolkit` (Python)
- * catalog brick and blueprint equivalents (`INV-LEGO-36`).
- *
- * @param {string | null} [brickIdOrRuntime=null] - Brick ID, import path, catalog runtime (`node`|`python`|`react`|`edge`), ontology stack slug, or `null`/`'*'`
- * @returns {ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>}
- */
-export function resolveCrossStackCatalogEquivalents(brickIdOrRuntime = null) {
-    const tool = 'brick-exchange.ontology.catalog';
-
-    if (
-        brickIdOrRuntime !== null &&
-        brickIdOrRuntime !== undefined &&
-        typeof brickIdOrRuntime !== 'string'
-    ) {
-        return errorEnvelope(
-            'INVALID_CATALOG_QUERY',
-            'brickIdOrRuntime must be a string or null',
-            null,
-            tool
-        );
-    }
-
-    const query = typeof brickIdOrRuntime === 'string' ? brickIdOrRuntime.trim() : '';
-    if (FORBIDDEN_KEYS.has(query)) {
-        return errorEnvelope(
-            'ONTOLOGY_FORBIDDEN_KEY',
-            `Forbidden prototype-pollution key "${query}" rejected`,
-            { key: query },
-            tool
-        );
-    }
-
-    const allArchetypes = Object.values(PROJECT_ARCHETYPES).map(summarizeArchetype);
-
-    if (!query || query === '*') {
-        const runtimeCounts = { node: 0, python: 0, react: 0, edge: 0 };
-        for (const brick of RUNTIME_BRICKS) {
-            if (Object.hasOwn(runtimeCounts, brick.runtime)) {
-                runtimeCounts[brick.runtime] += 1;
-            }
-        }
-        return okEnvelope(
-            tool,
-            `Resolved cross-stack catalog coverage across ${RUNTIME_BRICKS.length} runtime bricks and ${allArchetypes.length} blueprints`,
-            {
-                totalRuntimeBricks: RUNTIME_BRICKS.length,
-                runtimeCounts,
-                equivalents: CROSS_STACK_BRICK_EQUIVALENTS,
-                archetypes: allArchetypes,
-            }
-        );
-    }
-
-    // Check if query is an ontology stack slug or catalog runtime
-    const matchedStack = Object.hasOwn(ONTOLOGY_STACKS, query) ? ONTOLOGY_STACKS[query] : null;
-    const runtimeKey = matchedStack
-        ? matchedStack.catalogRuntime
-        : ['node', 'python', 'react', 'edge'].includes(query)
-          ? query
-          : null;
-
-    if (runtimeKey) {
-        const runtimeBricks = RUNTIME_BRICKS.filter((b) => b.runtime === runtimeKey);
-        const archetypes = matchedStack
-            ? matchedStack.projectArchetypes
-                  .map((id) => (Object.hasOwn(PROJECT_ARCHETYPES, id) ? summarizeArchetype(PROJECT_ARCHETYPES[id]) : null))
-                  .filter(Boolean)
-            : allArchetypes.filter((a) => a.runtime === runtimeKey);
-        const equivalents = Object.values(CROSS_STACK_BRICK_EQUIVALENTS).filter(
-            (eq) => eq[runtimeKey] !== null && eq[runtimeKey] !== undefined
-        );
-
-        return okEnvelope(
-            tool,
-            `Resolved ${runtimeBricks.length} catalog brick(s) and ${archetypes.length} blueprint(s) for "${query}"`,
-            {
-                query,
-                runtime: runtimeKey,
-                stack: matchedStack,
-                bricks: runtimeBricks,
-                archetypes,
-                equivalents,
-            }
-        );
-    }
-
-    // Resolve by brick ID, capability ID, or importPath
-    const catalogBrick =
-        CATALOG_BRICK_BY_ID.get(query) || CATALOG_BRICK_BY_IMPORT.get(query) || null;
-    const resolvedId = catalogBrick ? catalogBrick.id : query;
-
-    let equivalenceEntry = Object.hasOwn(CROSS_STACK_BRICK_EQUIVALENTS, resolvedId)
-        ? CROSS_STACK_BRICK_EQUIVALENTS[resolvedId]
-        : null;
-
-    if (!equivalenceEntry) {
-        equivalenceEntry =
-            Object.values(CROSS_STACK_BRICK_EQUIVALENTS).find(
-                (eq) =>
-                    eq.node === resolvedId ||
-                    eq.python === resolvedId ||
-                    eq.react === resolvedId ||
-                    eq.edge === resolvedId ||
-                    Object.values(eq.imports).includes(query)
-            ) || null;
-    }
-
-    if (!catalogBrick && !equivalenceEntry) {
-        return errorEnvelope(
-            'UNKNOWN_CATALOG_TARGET',
-            `Unknown runtime, ontology stack, or catalog brick "${query}"`,
-            { query },
-            tool
-        );
-    }
-
-    const hydratedByRuntime = {
-        node: equivalenceEntry?.node ? CATALOG_BRICK_BY_ID.get(equivalenceEntry.node) || null : null,
-        python: equivalenceEntry?.python ? CATALOG_BRICK_BY_ID.get(equivalenceEntry.python) || null : null,
-        react: equivalenceEntry?.react ? CATALOG_BRICK_BY_ID.get(equivalenceEntry.react) || null : null,
-        edge: equivalenceEntry?.edge ? CATALOG_BRICK_BY_ID.get(equivalenceEntry.edge) || null : null,
-    };
-
-    if (catalogBrick && !hydratedByRuntime[catalogBrick.runtime]) {
-        hydratedByRuntime[catalogBrick.runtime] = catalogBrick;
-    }
-
-    const matchingArchetypes = allArchetypes.filter((arch) =>
-        arch.bricks.some(
-            (bId) =>
-                bId === resolvedId ||
-                bId === equivalenceEntry?.node ||
-                bId === equivalenceEntry?.python ||
-                bId === equivalenceEntry?.react ||
-                bId === equivalenceEntry?.edge
-        )
-    );
-
-    return okEnvelope(
-        tool,
-        `Resolved cross-stack equivalents for "${resolvedId}"`,
-        {
-            query,
-            brickId: resolvedId,
-            brick: catalogBrick,
-            equivalence: equivalenceEntry,
-            byRuntime: hydratedByRuntime,
-            archetypes: matchingArchetypes,
-        }
-    );
-}
-
-/**
- * Axis 2: Canonical Schema-Typed Data Ports & Field-Alias Synonym Rings (`INV-LEGO-36`).
- */
-export const ONTOLOGY_DATA_PORTS = deepFreezePlain({
-    timeseries_window: {
-        id: 'timeseries_window',
-        shared: true,
-        category: 'telemetry',
-        requiredFields: ['ts', 'val'],
-        fieldAliases: {
-            ts: ['ts', 'timestamp', 'ts_ms', 'unix_ts', 'recorded_at', 'time'],
-            val: ['val', 'value', 'reading', 'measurement', 'metric_value'],
-        },
-        summary: 'Ordered numeric or nullable sensor/metric readings keyed by epoch timestamp and value.',
-    },
-    ledger_event: {
-        id: 'ledger_event',
-        shared: true,
-        category: 'finance',
-        requiredFields: ['gross', 'currency'],
-        fieldAliases: {
-            gross: ['gross', 'gross_cents', 'amount', 'amount_cents', 'amount_minor', 'total_cents'],
-            currency: ['currency', 'currency_code', 'iso_currency'],
-            orgId: ['orgId', 'org_id', 'tenant_id', 'company_id', 'workspace_id'],
-        },
-        summary: 'Minor-unit integer financial ledger event carrying gross amount, ISO currency, and optional tenant scope.',
-    },
-    webhook_envelope: {
-        id: 'webhook_envelope',
-        shared: true,
-        category: 'channel',
-        requiredFields: ['eventId', 'signature', 'rawBody'],
-        fieldAliases: {
-            eventId: ['eventId', 'event_id', 'delivery_id', 'id'],
-            signature: ['signature', 'sig', 'x_signature', 'hmac_signature'],
-            rawBody: ['rawBody', 'raw_body', 'body', 'payload_raw'],
-            timestamp: ['timestamp', 'ts', 'sent_at'],
-        },
-        summary: 'Signed inbound webhook delivery envelope with raw unparsed payload and replay timestamp.',
-    },
-    audit_record: {
-        id: 'audit_record',
-        shared: true,
-        category: 'compliance',
-        requiredFields: ['actor', 'action', 'resource'],
-        fieldAliases: {
-            actor: ['actor', 'actor_id', 'user_id', 'principal'],
-            action: ['action', 'event_type', 'verb'],
-            resource: ['resource', 'resource_id', 'target'],
-            tenantId: ['tenantId', 'tenant_id', 'org_id'],
-        },
-        summary: 'Immutable compliance audit event attributing an action by an actor against a resource.',
-    },
-    identity_claims: {
-        id: 'identity_claims',
-        shared: true,
-        category: 'auth',
-        requiredFields: ['subjectId', 'tenantId'],
-        fieldAliases: {
-            subjectId: ['subjectId', 'sub', 'user_id', 'member_id'],
-            tenantId: ['tenantId', 'tenant_id', 'org_id', 'orgId'],
-            roles: ['roles', 'role_list', 'scopes'],
-        },
-        summary: 'Verified principal identity claims scoped to a subject, tenant, and RBAC role set.',
-    },
-    document_page: {
-        id: 'document_page',
-        shared: true,
-        category: 'knowledge',
-        requiredFields: ['docId', 'pageNumber', 'text'],
-        fieldAliases: {
-            docId: ['docId', 'doc_id', 'file_path', 'source_id'],
-            pageNumber: ['pageNumber', 'page_number', 'page'],
-            text: ['text', 'content', 'body'],
-        },
-        summary: 'Bounded document page slice carrying document identifier, page number, and extracted text.',
-    },
-});
-
-/**
- * Axis 3: Canonical Communication & Ingestion Channels (`INV-LEGO-36`).
- */
-export const ONTOLOGY_CHANNELS = deepFreezePlain({
-    'webhook:github': {
-        id: 'webhook:github',
-        transport: 'https-webhook',
-        inboundPorts: ['webhook_envelope', 'repo_path', 'commit_sha'],
-        outboundPorts: ['audit_record', 'repo_path', 'commit_sha'],
-        requiredSecurityBricks: ['@krusch/toolkit/webhooks'],
-        verifierImport: '@krusch/toolkit/webhooks',
-        verifierExport: 'verifyGithubSignature',
-        mcpServer: null,
-        mcpVerbs: [],
-        requiresHmacVerification: true,
-        requiresReplayWindow: true,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'github',
-        summary: 'GitHub HMAC-SHA256 webhook ingestion channel verified via verifyGithubSignature.',
-    },
-    'webhook:slack': {
-        id: 'webhook:slack',
-        transport: 'https-webhook',
-        inboundPorts: ['webhook_envelope', 'channel_name'],
-        outboundPorts: ['audit_record', 'channel_name'],
-        requiredSecurityBricks: ['@krusch/toolkit/webhooks'],
-        verifierImport: '@krusch/toolkit/webhooks',
-        verifierExport: 'verifySlackSignature',
-        mcpServer: null,
-        mcpVerbs: [],
-        requiresHmacVerification: true,
-        requiresReplayWindow: true,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'slack',
-        summary: 'Slack v0 signing-secret webhook ingestion channel verified via verifySlackSignature.',
-    },
-    'webhook:stripe': {
-        id: 'webhook:stripe',
-        transport: 'https-webhook',
-        inboundPorts: ['webhook_envelope'],
-        outboundPorts: ['ledger_event', 'audit_record'],
-        requiredSecurityBricks: ['@krusch/toolkit/webhooks'],
-        verifierImport: '@krusch/toolkit/webhooks',
-        verifierExport: 'verifyStripeSignature',
-        mcpServer: null,
-        mcpVerbs: [],
-        requiresHmacVerification: true,
-        requiresReplayWindow: true,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'stripe',
-        summary: 'Stripe v1 HMAC-signed financial webhook channel verified via verifyStripeSignature.',
-    },
-    'workspace:gmail': {
-        id: 'workspace:gmail',
-        transport: 'workspace-api',
-        inboundPorts: ['identity_claims', 'email_address'],
-        outboundPorts: ['document_page', 'audit_record', 'email_address'],
-        requiredSecurityBricks: ['@krusch/toolkit/security'],
-        verifierImport: '@krusch/toolkit/security',
-        verifierExport: 'scrubSensitiveData',
-        mcpServer: 'g-krusch',
-        mcpVerbs: ['search_gmail_messages', 'compose_gmail_message'],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'gmail',
-        summary: 'Workspace Gmail channel (g-krusch) with mandatory PII/token scrubbing.',
-    },
-    'workspace:drive': {
-        id: 'workspace:drive',
-        transport: 'workspace-api',
-        inboundPorts: ['identity_claims', 'file_path'],
-        outboundPorts: ['document_page', 'file_path'],
-        requiredSecurityBricks: ['@krusch/toolkit/security'],
-        verifierImport: '@krusch/toolkit/security',
-        verifierExport: 'scrubSensitiveData',
-        mcpServer: 'g-krusch',
-        mcpVerbs: [
-            'search_drive_rag',
-            'read_drive_file',
-            'write_drive_file',
-            'list_drive_workspace',
-            'sync_drive_rag',
-        ],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'drive',
-        summary: 'Workspace Drive RAG & document storage channel (g-krusch) producing bounded document pages.',
-    },
-    'workspace:calendar': {
-        id: 'workspace:calendar',
-        transport: 'workspace-api',
-        inboundPorts: ['identity_claims', 'email_address'],
-        outboundPorts: ['timeseries_window', 'audit_record'],
-        requiredSecurityBricks: ['@krusch/toolkit/security'],
-        verifierImport: '@krusch/toolkit/security',
-        verifierExport: 'scrubSensitiveData',
-        mcpServer: 'g-krusch',
-        mcpVerbs: ['list_calendar_events', 'create_calendar_event'],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'calendar',
-        summary: 'Workspace Calendar scheduling channel (g-krusch) with tenant-scoped event claims.',
-    },
-    'mcp:stdio': {
-        id: 'mcp:stdio',
-        transport: 'stdio-jsonrpc',
-        inboundPorts: ['identity_claims'],
-        outboundPorts: ['document_page', 'audit_record'],
-        requiredSecurityBricks: ['@krusch/toolkit/mcp'],
-        verifierImport: '@krusch/toolkit/mcp',
-        verifierExport: 'validateToolArgs',
-        mcpServer: 'krusch-stack',
-        mcpVerbs: ['defineMcpTool', 'createMcpServer'],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: true,
-        scopedIdNamespace: 'mcp',
-        summary: 'Model Context Protocol stdio JSON-RPC tool transport.',
-    },
-    'http:sse': {
-        id: 'http:sse',
-        transport: 'http-sse',
-        inboundPorts: ['identity_claims'],
-        outboundPorts: ['timeseries_window', 'document_page'],
-        requiredSecurityBricks: ['@krusch/toolkit/streaming'],
-        verifierImport: '@krusch/toolkit/streaming',
-        verifierExport: 'sseResponse',
-        mcpServer: null,
-        mcpVerbs: [],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: false,
-        scopedIdNamespace: 'sse',
-        summary: 'AbortController-governed Server-Sent Events streaming channel.',
-    },
-    'telemetry:timeseries': {
-        id: 'telemetry:timeseries',
-        transport: 'telemetry-stream',
-        inboundPorts: ['timeseries_window'],
-        outboundPorts: ['timeseries_window', 'audit_record'],
-        requiredSecurityBricks: [],
-        verifierImport: null,
-        verifierExport: null,
-        mcpServer: null,
-        mcpVerbs: [],
-        requiresHmacVerification: false,
-        requiresReplayWindow: false,
-        requiresPiiScrub: false,
-        scopedIdNamespace: 'telemetry',
-        summary: 'High-cadence numeric sensor and infrastructure metric stream.',
-    },
-});
-
-/**
- * Axis 4: MoE & Numerical Specialist Profiles Mapped to `@krusch/toolkit/cascade` Tiers (`INV-LEGO-36`).
- */
-export const ONTOLOGY_MOE_PROFILES = deepFreezePlain({
-    'timeseries-cadence-moe': {
-        id: 'timeseries-cadence-moe',
-        domain: 'telemetry',
-        recommendedCascadeTier: 'L2_HEAVY_MOE',
-        specialistModel: 'qwen3-coder-30b-moe:latest',
-        fallbackChain: ['TIER_0_DETERMINISTIC', 'L1_FAST', 'L2_HEAVY_MOE'],
-        numericalInvariants: {
-            cadenceMs: 60_000,
-            requireMonotonicTimestamps: true,
-            preserveNegativeValues: true,
-            nanInfPolicy: 'reject',
-            anomalyMethod: 'iqr_zscore',
-        },
-        summary:
-            'Time-series cadence gap, monotonic timestamp, and signed sensor value specialist routed to 30B MoE when deterministic alias rules need repair.',
-    },
-    'financial-integer-ledger': {
-        id: 'financial-integer-ledger',
-        domain: 'finance',
-        recommendedCascadeTier: 'L2_HEAVY_MOE',
-        specialistModel: 'qwen3-coder-30b-moe:latest',
-        fallbackChain: ['TIER_0_DETERMINISTIC', 'L2_HEAVY_MOE', 'L3_FRONTIER_ARGON'],
-        numericalInvariants: {
-            integerMinorUnitsOnly: true,
-            rejectFloatCurrency: true,
-            preserveNegativeValues: true,
-            nanInfPolicy: 'reject',
-            anomalyMethod: 'exact_balance',
-        },
-        summary: 'Minor-unit integer financial reconciliation profile forbidding IEEE-754 float rounding drift.',
-    },
-    'cross-stack-schema-adapter': {
-        id: 'cross-stack-schema-adapter',
-        domain: 'interoperability',
-        recommendedCascadeTier: 'TIER_0_DETERMINISTIC',
-        specialistModel: 'gemma4:e4b',
-        fallbackChain: ['TIER_0_DETERMINISTIC', 'L1_FAST', 'L2_HEAVY_MOE'],
-        numericalInvariants: {
-            preserveNegativeValues: true,
-            nanInfPolicy: 'reject',
-            anomalyMethod: 'schema_contract',
-        },
-        summary:
-            'Zero-LLM synonym-ring field adapter escalating to L1 gemma4:e4b and L2 qwen3-coder-30b-moe only on unmapped schema mismatches.',
-    },
-    'channel-security-normalizer': {
-        id: 'channel-security-normalizer',
-        domain: 'security',
-        recommendedCascadeTier: 'L1_FAST',
-        specialistModel: 'gemma4:e4b',
-        fallbackChain: ['TIER_0_DETERMINISTIC', 'L1_FAST', 'L2_HEAVY_MOE'],
-        numericalInvariants: {
-            requireReplayWindow: true,
-            nanInfPolicy: 'reject',
-            anomalyMethod: 'hmac_replay_guard',
-        },
-        summary: 'Webhook HMAC, SSRF, and replay-window normalization profile.',
-    },
-});
-
-function isIdentStart(code) {
+function isSealedBrickBundleCandidate(entry) {
     return (
-        (code >= 65 && code <= 90) ||
-        (code >= 97 && code <= 122) ||
-        code === 95 ||
-        code === 36
+        isPlainObject(entry) &&
+        (entry.format === 'krusch-sealed-brick/v1' || isPlainObject(entry.attestation))
     );
 }
 
-function isIdentPart(code) {
-    return isIdentStart(code) || (code >= 48 && code <= 57);
-}
-
-function consumeTemplateBody(source, startIdx, out, templateBraceStack, currentBraceDepth) {
-    const len = source.length;
-    let i = startIdx;
-    while (i < len) {
-        const c = source[i];
-        if (c === '\\' && i + 1 < len) {
-            out.push(c, source[i + 1]);
-            i += 2;
-            continue;
-        }
-        if (c === '`') {
-            out.push(c);
-            i += 1;
-            return i;
-        }
-        if (c === '$' && source[i + 1] === '{') {
-            out.push('$', '{');
-            templateBraceStack.push(currentBraceDepth);
-            return i + 2;
-        }
-        out.push(c);
-        i += 1;
-    }
-    return i;
-}
-
-function stripCommentsPreservingLiterals(source) {
-    const len = source.length;
-    const out = [];
-    let i = 0;
-    let canStartRegex = true;
-    let braceDepth = 0;
-    const templateBraceStack = [];
-
-    while (i < len) {
-        const ch = source[i];
-        const next = i + 1 < len ? source[i + 1] : '';
-
-        if (ch === '/' && next === '/') {
-            out.push(' ', ' ');
-            i += 2;
-            while (i < len && source[i] !== '\n') {
-                out.push(source[i] === '\r' ? '\r' : ' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        if (ch === '/' && next === '*') {
-            out.push(' ', ' ');
-            i += 2;
-            while (i < len) {
-                if (source[i] === '*' && source[i + 1] === '/') {
-                    out.push(' ', ' ');
-                    i += 2;
-                    break;
-                }
-                out.push(source[i] === '\n' || source[i] === '\r' ? source[i] : ' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        if (ch === "'" || ch === '"') {
-            const quote = ch;
-            out.push(ch);
-            i += 1;
-            while (i < len) {
-                const c = source[i];
-                out.push(c);
-                i += 1;
-                if (c === '\\' && i < len) {
-                    out.push(source[i]);
-                    i += 1;
-                    continue;
-                }
-                if (c === quote) break;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (ch === '`') {
-            out.push(ch);
-            i += 1;
-            i = consumeTemplateBody(source, i, out, templateBraceStack, braceDepth);
-            canStartRegex = templateBraceStack.length > 0;
-            continue;
-        }
-
-        if (
-            ch === '}' &&
-            templateBraceStack.length > 0 &&
-            braceDepth === templateBraceStack[templateBraceStack.length - 1]
-        ) {
-            templateBraceStack.pop();
-            out.push(ch);
-            i += 1;
-            i = consumeTemplateBody(source, i, out, templateBraceStack, braceDepth);
-            canStartRegex = templateBraceStack.length > 0;
-            continue;
-        }
-
-        if (ch === '/' && canStartRegex && next !== '/' && next !== '*') {
-            out.push(ch);
-            i += 1;
-            let inCharClass = false;
-            while (i < len) {
-                const c = source[i];
-                out.push(c);
-                i += 1;
-                if (c === '\\' && i < len) {
-                    out.push(source[i]);
-                    i += 1;
-                    continue;
-                }
-                if (c === '[') inCharClass = true;
-                else if (c === ']') inCharClass = false;
-                else if (c === '/' && !inCharClass) {
-                    while (i < len && isIdentPart(source.charCodeAt(i))) {
-                        out.push(source[i]);
-                        i += 1;
-                    }
-                    break;
-                } else if (c === '\n' || c === '\r') {
-                    break;
-                }
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (isIdentStart(ch.charCodeAt(0))) {
-            const start = i;
-            while (i < len && isIdentPart(source.charCodeAt(i))) {
-                out.push(source[i]);
-                i += 1;
-            }
-            const word = source.slice(start, i);
-            canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
-            continue;
-        }
-
-        if (ch >= '0' && ch <= '9') {
-            while (i < len && (isIdentPart(source.charCodeAt(i)) || source[i] === '.')) {
-                out.push(source[i]);
-                i += 1;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if (ch === '{') {
-            braceDepth += 1;
-            canStartRegex = true;
-        } else if (ch === '}') {
-            braceDepth = Math.max(0, braceDepth - 1);
-            canStartRegex = false;
-        } else if (ch === ')' || ch === ']') {
-            canStartRegex = false;
-        } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
-            out.push(ch, next);
-            i += 2;
-            canStartRegex = false;
-            continue;
-        } else {
-            canStartRegex = true;
-        }
-
-        out.push(ch);
-        i += 1;
-    }
-
-    return out.join('');
-}
-
-function consumeMaskedTemplateBody(code, startIdx, out, templateBraceStack, currentBraceDepth) {
-    const len = code.length;
-    let i = startIdx;
-    while (i < len) {
-        const c = code[i];
-        if (c === '\\' && i + 1 < len) {
-            out.push(' ', ' ');
-            i += 2;
-            continue;
-        }
-        if (c === '`') {
-            out.push('`');
-            return i + 1;
-        }
-        if (c === '$' && code[i + 1] === '{') {
-            out.push('$', '{');
-            templateBraceStack.push(currentBraceDepth);
-            return i + 2;
-        }
-        out.push(c === '\n' || c === '\r' ? c : ' ');
-        i += 1;
-    }
-    return i;
-}
-
-function maskStringAndTemplateBodies(commentStrippedCode) {
-    const len = commentStrippedCode.length;
-    const out = [];
-    let i = 0;
-    let canStartRegex = true;
-    let braceDepth = 0;
-    const templateBraceStack = [];
-
-    while (i < len) {
-        const ch = commentStrippedCode[i];
-        const next = i + 1 < len ? commentStrippedCode[i + 1] : '';
-
-        if (ch === "'" || ch === '"') {
-            const quote = ch;
-            out.push(quote);
-            i += 1;
-            while (i < len) {
-                const c = commentStrippedCode[i];
-                if (c === '\\' && i + 1 < len) {
-                    out.push(' ', ' ');
-                    i += 2;
-                    continue;
-                }
-                if (c === quote) {
-                    out.push(quote);
-                    i += 1;
-                    break;
-                }
-                out.push(c === '\n' || c === '\r' ? c : ' ');
-                i += 1;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (ch === '`') {
-            out.push('`');
-            i += 1;
-            i = consumeMaskedTemplateBody(
-                commentStrippedCode,
-                i,
-                out,
-                templateBraceStack,
-                braceDepth
-            );
-            canStartRegex = templateBraceStack.length > 0;
-            continue;
-        }
-
-        if (
-            ch === '}' &&
-            templateBraceStack.length > 0 &&
-            braceDepth === templateBraceStack[templateBraceStack.length - 1]
-        ) {
-            templateBraceStack.pop();
-            out.push('}');
-            i += 1;
-            i = consumeMaskedTemplateBody(
-                commentStrippedCode,
-                i,
-                out,
-                templateBraceStack,
-                braceDepth
-            );
-            canStartRegex = templateBraceStack.length > 0;
-            continue;
-        }
-
-        if (ch === '/' && canStartRegex && next !== '/' && next !== '*') {
-            out.push('/');
-            i += 1;
-            let inCharClass = false;
-            while (i < len) {
-                const c = commentStrippedCode[i];
-                if (c === '\\' && i + 1 < len) {
-                    out.push(' ', ' ');
-                    i += 2;
-                    continue;
-                }
-                if (c === '[') {
-                    inCharClass = true;
-                    out.push(' ');
-                    i += 1;
-                    continue;
-                }
-                if (c === ']') {
-                    inCharClass = false;
-                    out.push(' ');
-                    i += 1;
-                    continue;
-                }
-                if (c === '/' && !inCharClass) {
-                    out.push('/');
-                    i += 1;
-                    while (i < len && isIdentPart(commentStrippedCode.charCodeAt(i))) {
-                        out.push(commentStrippedCode[i]);
-                        i += 1;
-                    }
-                    break;
-                }
-                if (c === '\n' || c === '\r') {
-                    out.push(c);
-                    i += 1;
-                    break;
-                }
-                out.push(' ');
-                i += 1;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (isIdentStart(ch.charCodeAt(0))) {
-            const start = i;
-            while (i < len && isIdentPart(commentStrippedCode.charCodeAt(i))) {
-                out.push(commentStrippedCode[i]);
-                i += 1;
-            }
-            const word = commentStrippedCode.slice(start, i);
-            canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
-            continue;
-        }
-
-        if (ch >= '0' && ch <= '9') {
-            while (
-                i < len &&
-                (isIdentPart(commentStrippedCode.charCodeAt(i)) || commentStrippedCode[i] === '.')
-            ) {
-                out.push(commentStrippedCode[i]);
-                i += 1;
-            }
-            canStartRegex = false;
-            continue;
-        }
-
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if (ch === '{') {
-            braceDepth += 1;
-            canStartRegex = true;
-        } else if (ch === '}') {
-            braceDepth = Math.max(0, braceDepth - 1);
-            canStartRegex = false;
-        } else if (ch === ')' || ch === ']') {
-            canStartRegex = false;
-        } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
-            out.push(ch, next);
-            i += 2;
-            canStartRegex = false;
-            continue;
-        } else {
-            canStartRegex = true;
-        }
-
-        out.push(ch);
-        i += 1;
-    }
-
-    return out.join('');
-}
-
-/**
- * Inspect JS/TS source code for Web-Standard WinterCG/Browser purity (`INV-LEGO-36`).
- * Rejects `node:*` specifiers, bare Node host modules (`fs`, `path`, `crypto`, `child_process`, etc.),
- * non-literal dynamic `import(...)` / `require(...)`, `process` / `__dirname` / `__filename`, and Node `Buffer`.
- *
- * @param {string} source
- * @returns {{ pure: boolean, violations: string[] }}
- */
-export function isWebStandardPureSource(source) {
-    if (typeof source !== 'string') {
-        return { pure: false, violations: ['Source must be a string'] };
-    }
-    if (source.trim().length === 0) {
-        return { pure: true, violations: [] };
-    }
-
-    const violations = [];
-    const pushViolation = (msg) => {
-        if (!violations.includes(msg)) {
-            violations.push(msg);
-        }
-    };
-
-    const commentStripped = stripCommentsPreservingLiterals(source)
-        .replace(/\bimport\s+type\s+(?:[\s\S]*?\s+from\s+)?['"][^'"]+['"]\s*;?/g, ' ')
-        .replace(/\bexport\s+type\s+\{[\s\S]*?\}(?:\s+from\s+['"][^'"]+['"])?\s*;?/g, ' ');
-
-    const inspectSpecifier = (rawSpec, kind) => {
-        const spec = String(rawSpec || '').trim();
-        if (!spec) return;
-        if (spec.startsWith('node:')) {
-            pushViolation(`Node builtin ${kind} "${spec}" is incompatible with Web-Standard runtimes`);
-            return;
-        }
-        const baseMod = spec.split('/')[0];
-        if (NODE_HOST_BARE_MODULES.has(spec) || NODE_HOST_BARE_MODULES.has(baseMod)) {
-            pushViolation(`Bare Node host module ${kind} "${spec}" is incompatible with Web-Standard runtimes`);
-        }
-    };
-
-    let match;
-    const staticImportRe = /\bimport\s+(?!type\b)[\s\S]*?\bfrom\s*(['"`])([^'"`$]+)\1/g;
-    while ((match = staticImportRe.exec(commentStripped)) !== null) {
-        inspectSpecifier(match[2], 'import');
-    }
-
-    const sideEffectImportRe = /\bimport\s*(['"`])([^'"`$]+)\1/g;
-    while ((match = sideEffectImportRe.exec(commentStripped)) !== null) {
-        inspectSpecifier(match[2], 'import');
-    }
-
-    const reExportRe = /\bexport\s+(?!type\b)(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[\s\S]*?\})\s*from\s*(['"`])([^'"`$]+)\1/g;
-    while ((match = reExportRe.exec(commentStripped)) !== null) {
-        inspectSpecifier(match[2], 're-export');
-    }
-
-    const dynImportRe = /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(['"`])([^'"`$]+)\1\s*\)/g;
-    while ((match = dynImportRe.exec(commentStripped)) !== null) {
-        inspectSpecifier(match[2], 'dynamic import()');
-    }
-
-    const requireRe = /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(['"`])([^'"`$]+)\1\s*\)/g;
-    while ((match = requireRe.exec(commentStripped)) !== null) {
-        inspectSpecifier(match[2], 'require()');
-    }
-
-    const codeWithoutStringLiterals = maskStringAndTemplateBodies(commentStripped);
-
-    if (
-        /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(?!(?:['"][\s]*['"]|`[\s]*`)\s*\))/.test(
-            codeWithoutStringLiterals
-        )
-    ) {
-        pushViolation('Non-literal dynamic import() is incompatible with Web-Standard purity verification');
-    }
-
-    if (
-        /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(?!(?:['"][\s]*['"]|`[\s]*`)\s*\))/.test(
-            codeWithoutStringLiterals
-        ) ||
-        /\bcreateRequire\s*\(/.test(codeWithoutStringLiterals)
-    ) {
-        pushViolation('Non-literal or CommonJS require() is incompatible with Web-Standard runtimes');
-    }
-
-    if (
-        /(?<!(?:\.\s*|\?\.\s*|function\s+|class\s+|const\s+|let\s+|var\s+|interface\s+|type\s+))\bprocess\b(?!\s*:)/.test(
-            codeWithoutStringLiterals
-        ) ||
-        /\b(?:globalThis|global|self|window)\s*(?:\?\.)?\s*(?:\.\s*process\b|\[\s*(['"`])\s*process\s*\1\s*\])/.test(
-            commentStripped
-        ) ||
-        /\b(?:const|let|var)\s*\{[^}]*\bprocess\b[^}]*\}\s*=\s*(?:globalThis|global|self|window)\b/.test(
-            codeWithoutStringLiterals
-        )
-    ) {
-        pushViolation('Node host process access is incompatible with Web-Standard runtimes');
-    }
-
-    if (
-        /(?<!(?:\.\s*|\?\.\s*|const\s+|let\s+|var\s+|function\s+))\b(?:__dirname|__filename)\b(?!\s*:)/.test(
-            codeWithoutStringLiterals
-        ) ||
-        /\bimport\s*\.\s*meta\s*\.\s*(?:dirname|filename)\b/.test(codeWithoutStringLiterals)
-    ) {
-        pushViolation('Node host __dirname/__filename access is incompatible with Web-Standard runtimes');
-    }
-
-    if (
-        /(?<!(?:\.\s*|\?\.\s*|interface\s+|type\s+|class\s+|function\s+|const\s+|let\s+|var\s+))\bBuffer\b(?!\s*:)/.test(
-            codeWithoutStringLiterals
-        ) ||
-        /\bnew\s+Buffer\s*\(/.test(codeWithoutStringLiterals) ||
-        /\b(?:globalThis|global|self|window)\s*(?:\?\.)?\s*(?:\.\s*Buffer\b|\[\s*(['"`])\s*Buffer\s*\1\s*\])/.test(
-            commentStripped
-        ) ||
-        /\b(?:const|let|var)\s*\{[^}]*\bBuffer\b[^}]*\}\s*=\s*(?:globalThis|global|self|window)\b/.test(
-            codeWithoutStringLiterals
-        )
-    ) {
-        pushViolation('Node Buffer API is incompatible with Web-Standard runtimes; use Uint8Array/TextEncoder');
-    }
-
-    return {
-        pure: violations.length === 0,
-        violations,
-    };
-}
-
-function isCanonicalSharedPortName(bareName) {
-    return Object.hasOwn(ONTOLOGY_DATA_PORTS, bareName) || TOOL_GRAPH_SHARED_PORT_SET.has(bareName);
-}
-
-/**
- * Normalize a port string into `{ id, namespace, bareName, shared }`.
- * Canonical ports registered in `ONTOLOGY_DATA_PORTS` or `CANONICAL_SHARED_TYPES` (`@krusch/toolkit/tool-graph`),
- * or explicitly prefixed with `canonical:`, resolve to `{ shared: true, namespace: 'canonical' }`;
- * `<ns>:<type>` (or `<ns>.<type>`) ports resolve to `{ shared: false, namespace: '<ns>', bareName: '<type>' }`.
- *
- * @param {unknown} rawPort
- * @returns {Readonly<{ id: string, namespace: string, bareName: string, shared: boolean }> | null}
- */
-export function parsePortReference(rawPort) {
-    if (isPlainObject(rawPort) && typeof rawPort.id === 'string') {
-        return parsePortReference(rawPort.id);
-    }
-    if (typeof rawPort !== 'string') {
-        return null;
-    }
-    const trimmed = rawPort.trim();
-    if (trimmed.length === 0 || FORBIDDEN_KEYS.has(trimmed)) {
-        return null;
-    }
-
-    const separator = trimmed.includes(':') ? ':' : trimmed.includes('.') ? '.' : null;
-
-    if (separator !== null) {
-        const parts = trimmed.split(separator);
-        if (parts.length !== 2) {
-            return null;
-        }
-        const rawNs = parts[0].trim().toLowerCase();
-        const rawBare = parts[1].trim();
-        if (
-            !SAFE_PORT_SEGMENT_RE.test(rawNs) ||
-            !SAFE_PORT_SEGMENT_RE.test(rawBare) ||
-            FORBIDDEN_KEYS.has(rawNs) ||
-            FORBIDDEN_KEYS.has(rawBare)
-        ) {
-            return null;
-        }
-        if (rawNs === 'canonical') {
-            const canonicalId = isCanonicalSharedPortName(rawBare)
-                ? rawBare
-                : `canonical:${rawBare}`;
-            return Object.freeze({
-                id: canonicalId,
-                namespace: 'canonical',
-                bareName: rawBare,
-                shared: true,
-            });
-        }
-        return Object.freeze({
-            id: `${rawNs}:${rawBare}`,
-            namespace: rawNs,
-            bareName: rawBare,
-            shared: false,
-        });
-    }
-
-    if (!SAFE_PORT_SEGMENT_RE.test(trimmed) || FORBIDDEN_KEYS.has(trimmed)) {
-        return null;
-    }
-    if (isCanonicalSharedPortName(trimmed)) {
-        return Object.freeze({
-            id: trimmed,
-            namespace: 'canonical',
-            bareName: trimmed,
-            shared: true,
-        });
-    }
-    return Object.freeze({
-        id: trimmed,
-        namespace: 'unscoped',
-        bareName: trimmed,
-        shared: false,
-    });
-}
-
-/**
- * Determine whether `producedPort` can safely satisfy `consumedPort` without crossing
- * incompatible opaque ID namespaces (`slack:channel_id` !== `discord:channel_id`).
- *
- * @param {string | object} producedPort
- * @param {string | object} consumedPort
- * @returns {boolean}
- */
-export function arePortsCompatible(producedPort, consumedPort) {
-    const prod = parsePortReference(producedPort);
-    const cons = parsePortReference(consumedPort);
-    if (!prod || !cons) {
-        return false;
-    }
-    if (prod.shared && cons.shared && prod.namespace === 'canonical' && cons.namespace === 'canonical') {
-        return prod.bareName === cons.bareName;
-    }
-    if (!prod.shared && (prod.namespace === 'unscoped' || cons.namespace === 'unscoped')) {
-        return false;
-    }
-    if (!cons.shared && (prod.namespace === 'unscoped' || cons.namespace === 'unscoped')) {
-        return false;
-    }
-    return prod.namespace === cons.namespace && prod.bareName === cons.bareName;
-}
-
-function normalizeIsoDateString(rawDate) {
-    if (typeof rawDate !== 'string') {
-        return null;
-    }
-    const trimmed = rawDate.trim();
-    if (trimmed.length === 0) {
-        return null;
-    }
-    const dateMatch = ISO_DATE_ONLY_RE.exec(trimmed);
-    if (dateMatch) {
-        const year = Number(dateMatch[1]);
-        const month = Number(dateMatch[2]);
-        const day = Number(dateMatch[3]);
-        const utcMs = Date.UTC(year, month - 1, day);
-        const dt = new Date(utcMs);
-        if (
-            dt.getUTCFullYear() !== year ||
-            dt.getUTCMonth() + 1 !== month ||
-            dt.getUTCDate() !== day
-        ) {
-            return null;
-        }
-        return trimmed;
-    }
-    const parsedMs = Date.parse(trimmed);
-    if (!Number.isFinite(parsedMs)) {
-        return null;
-    }
-    return new Date(parsedMs).toISOString().slice(0, 10);
-}
-
-/**
- * Validate and normalize 4-axis ontology metadata for a candidate or sealed brick (`INV-LEGO-36`).
- *
- * @param {object} [rawOntology={}]
- * @param {{ source?: string, blueprint?: object }} [options={}]
- * @returns {ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>}
- */
-export function normalizeBrickOntologyMetadata(rawOntology = {}, options = {}) {
-    const tool = 'brick-exchange.ontology.normalize';
-    if (!isPlainObject(rawOntology)) {
-        return errorEnvelope(
-            'INVALID_ONTOLOGY_METADATA',
-            'Ontology metadata must be a plain object',
-            null,
-            tool
-        );
-    }
-
-    const forbiddenInOntology = hasForbiddenKeyRecursive(rawOntology);
-    if (forbiddenInOntology) {
-        return errorEnvelope(
-            'ONTOLOGY_FORBIDDEN_KEY',
-            `Forbidden prototype-pollution key "${forbiddenInOntology}" rejected`,
-            { key: forbiddenInOntology },
-            tool
-        );
-    }
-
-    const opts = isPlainObject(options) ? options : {};
-    const forbiddenInOpts = hasForbiddenKeyRecursive(opts);
-    if (forbiddenInOpts) {
-        return errorEnvelope(
-            'ONTOLOGY_FORBIDDEN_KEY',
-            `Forbidden prototype-pollution key "${forbiddenInOpts}" rejected in options`,
-            { key: forbiddenInOpts },
-            tool
-        );
-    }
-
-    const source = typeof opts.source === 'string' ? opts.source : '';
-    const webStandardPurity = isWebStandardPureSource(source);
-
-    let normalizedStacks = [];
-    if (rawOntology.stacks === undefined || rawOntology.stacks === null) {
-        normalizedStacks = webStandardPurity.pure
-            ? ['node-esm', 'typescript-node', 'react-vite', 'cloudflare-edge']
-            : ['node-esm', 'typescript-node'];
-    } else if (!Array.isArray(rawOntology.stacks) || rawOntology.stacks.length === 0) {
-        return errorEnvelope(
-            'INVALID_ONTOLOGY_STACKS',
-            'ontology.stacks must be a non-empty array of canonical stack slugs when provided',
-            null,
-            tool
-        );
-    } else {
-        const seen = new Set();
-        for (const item of rawOntology.stacks) {
-            const slug = typeof item === 'string' ? item.trim() : '';
-            if (!slug || FORBIDDEN_KEYS.has(slug) || !Object.hasOwn(ONTOLOGY_STACKS, slug)) {
-                return errorEnvelope(
-                    'UNKNOWN_ONTOLOGY_STACK',
-                    `Unknown ontology stack "${String(item)}"`,
-                    { stack: item, supportedStacks: Object.keys(ONTOLOGY_STACKS) },
-                    tool
-                );
-            }
-            if (!seen.has(slug)) {
-                seen.add(slug);
-                normalizedStacks.push(slug);
-            }
-        }
-    }
-
-    const parsePortList = (list, fieldName) => {
-        if (list === undefined || list === null) return { ok: true, ports: [] };
-        if (!Array.isArray(list)) {
-            return {
-                ok: false,
-                err: errorEnvelope(
-                    'INVALID_ONTOLOGY_PORT',
-                    `ontology.${fieldName} must be an array of port strings`,
-                    { field: fieldName },
-                    tool
-                ),
-            };
-        }
-        const out = [];
-        const seen = new Set();
-        for (const rawItem of list) {
-            const parsed = parsePortReference(rawItem);
-            if (!parsed) {
-                return {
-                    ok: false,
-                    err: errorEnvelope(
-                        'INVALID_ONTOLOGY_PORT',
-                        `Invalid port reference "${String(rawItem)}" in ontology.${fieldName}`,
-                        { field: fieldName, port: rawItem },
-                        tool
-                    ),
-                };
-            }
-            if (!seen.has(parsed.id)) {
-                seen.add(parsed.id);
-                out.push(parsed.id);
-            }
-        }
-        return { ok: true, ports: out };
-    };
-
-    const consumesRes = parsePortList(rawOntology.consumesPorts, 'consumesPorts');
-    if (!consumesRes.ok) return consumesRes.err;
-
-    const producesRes = parsePortList(rawOntology.producesPorts, 'producesPorts');
-    if (!producesRes.ok) return producesRes.err;
-
-    const normalizedChannels = [];
-    if (rawOntology.channels !== undefined && rawOntology.channels !== null) {
-        if (!Array.isArray(rawOntology.channels)) {
-            return errorEnvelope(
-                'INVALID_ONTOLOGY_CHANNELS',
-                'ontology.channels must be an array of canonical channel IDs',
-                null,
-                tool
-            );
-        }
-        const seen = new Set();
-        for (const rawCh of rawOntology.channels) {
-            const ch = typeof rawCh === 'string' ? rawCh.trim() : '';
-            if (!ch || FORBIDDEN_KEYS.has(ch) || !Object.hasOwn(ONTOLOGY_CHANNELS, ch)) {
-                return errorEnvelope(
-                    'UNKNOWN_ONTOLOGY_CHANNEL',
-                    `Unknown ontology channel "${String(rawCh)}"`,
-                    { channel: rawCh, supportedChannels: Object.keys(ONTOLOGY_CHANNELS) },
-                    tool
-                );
-            }
-            if (!seen.has(ch)) {
-                seen.add(ch);
-                normalizedChannels.push(ch);
-            }
-        }
-    }
-
-    let moeProfile = null;
-    if (rawOntology.moeProfile !== undefined && rawOntology.moeProfile !== null && rawOntology.moeProfile !== '') {
-        const rawMoe = typeof rawOntology.moeProfile === 'string' ? rawOntology.moeProfile.trim() : '';
-        if (!rawMoe || FORBIDDEN_KEYS.has(rawMoe) || !Object.hasOwn(ONTOLOGY_MOE_PROFILES, rawMoe)) {
-            return errorEnvelope(
-                'UNKNOWN_MOE_PROFILE',
-                `Unknown ontology MoE profile "${String(rawOntology.moeProfile)}"`,
-                {
-                    moeProfile: rawOntology.moeProfile,
-                    supportedProfiles: Object.keys(ONTOLOGY_MOE_PROFILES),
-                },
-                tool
-            );
-        }
-        moeProfile = rawMoe;
-    }
-
-    const supersedes = [];
-    if (rawOntology.supersedes !== undefined && rawOntology.supersedes !== null) {
-        if (!Array.isArray(rawOntology.supersedes)) {
-            return errorEnvelope(
-                'INVALID_SUPERSEDES_REF',
-                'ontology.supersedes must be an array of 64-hex sourceHash or brickId@sourceHash references',
-                null,
-                tool
-            );
-        }
-        const seen = new Set();
-        for (const item of rawOntology.supersedes) {
-            const rawStr = typeof item === 'string' ? item.trim() : '';
-            const m = SAFE_SUPERSEDES_RE.exec(rawStr);
-            if (!m) {
-                return errorEnvelope(
-                    'INVALID_SUPERSEDES_REF',
-                    `Invalid supersedes reference "${String(item)}"; expected 64-hex sourceHash or brickId@sourceHash`,
-                    { reference: item },
-                    tool
-                );
-            }
-            const normalizedRef = m[1] ? `${m[1]}@${m[2].toLowerCase()}` : m[2].toLowerCase();
-            if (!seen.has(normalizedRef)) {
-                seen.add(normalizedRef);
-                supersedes.push(normalizedRef);
-            }
-        }
-    }
-
-    let validFrom = null;
-    if (rawOntology.validFrom !== undefined && rawOntology.validFrom !== null && rawOntology.validFrom !== '') {
-        validFrom = normalizeIsoDateString(rawOntology.validFrom);
-        if (!validFrom) {
-            return errorEnvelope(
-                'INVALID_ONTOLOGY_DATE',
-                `Invalid validFrom date "${String(rawOntology.validFrom)}"`,
-                { field: 'validFrom', value: rawOntology.validFrom },
-                tool
-            );
-        }
-    }
-
-    let retiredAt = null;
-    if (rawOntology.retiredAt !== undefined && rawOntology.retiredAt !== null && rawOntology.retiredAt !== '') {
-        retiredAt = normalizeIsoDateString(rawOntology.retiredAt);
-        if (!retiredAt) {
-            return errorEnvelope(
-                'INVALID_ONTOLOGY_DATE',
-                `Invalid retiredAt date "${String(rawOntology.retiredAt)}"`,
-                { field: 'retiredAt', value: rawOntology.retiredAt },
-                tool
-            );
-        }
-    }
-
-    let timeSeriesContract = null;
-    if (rawOntology.timeSeriesContract !== undefined && rawOntology.timeSeriesContract !== null) {
-        if (!isPlainObject(rawOntology.timeSeriesContract)) {
-            return errorEnvelope(
-                'INVALID_TIMESERIES_CONTRACT',
-                'ontology.timeSeriesContract must be a plain object',
-                null,
-                tool
-            );
-        }
-        const rawTs = rawOntology.timeSeriesContract;
-        let cadenceMs = null;
-        if (rawTs.cadenceMs !== undefined && rawTs.cadenceMs !== null) {
-            if (typeof rawTs.cadenceMs !== 'number' || !Number.isFinite(rawTs.cadenceMs) || rawTs.cadenceMs <= 0) {
-                return errorEnvelope(
-                    'INVALID_TIMESERIES_CONTRACT',
-                    'timeSeriesContract.cadenceMs must be a positive finite number',
-                    { cadenceMs: rawTs.cadenceMs },
-                    tool
-                );
-            }
-            cadenceMs = rawTs.cadenceMs;
-        }
-        const nanInfPolicy =
-            rawTs.nanInfPolicy === undefined ? 'reject' : String(rawTs.nanInfPolicy).trim();
-        if (nanInfPolicy !== 'reject' && nanInfPolicy !== 'impute_null') {
-            return errorEnvelope(
-                'INVALID_TIMESERIES_CONTRACT',
-                `Unsupported timeSeriesContract.nanInfPolicy "${nanInfPolicy}"`,
-                { nanInfPolicy },
-                tool
-            );
-        }
-        timeSeriesContract = deepFreezePlain({
-            ...(cadenceMs !== null ? { cadenceMs } : {}),
-            requireMonotonicTimestamps: Boolean(rawTs.requireMonotonicTimestamps),
-            preserveNegativeValues:
-                rawTs.preserveNegativeValues === undefined
-                    ? true
-                    : Boolean(rawTs.preserveNegativeValues),
-            nanInfPolicy,
-        });
-    }
-
-    const ontology = deepFreezePlain({
-        stacks: normalizedStacks,
-        consumesPorts: consumesRes.ports,
-        producesPorts: producesRes.ports,
-        channels: normalizedChannels,
-        moeProfile,
-        supersedes,
-        validFrom,
-        retiredAt,
-        timeSeriesContract,
-    });
-
-    return okEnvelope(tool, 'Normalized 4-axis brick ontology metadata', {
-        ontology,
-        webStandardPurity,
-    });
-}
-
-function extractRawOntologyFromBundle(bundle, explicitOntology = null) {
-    if (isPlainObject(explicitOntology)) {
-        return explicitOntology;
-    }
-    if (isPlainObject(bundle?.lineage)) {
-        if (isPlainObject(bundle?.blueprint?.ontology)) {
-            return bundle.blueprint.ontology;
-        }
-        const isAttestedSealedBundle =
-            bundle?.format === 'krusch-sealed-brick/v1' ||
-            isPlainObject(bundle?.attestation) ||
-            typeof bundle?.lineage?.blueprintHash === 'string' ||
-            isPlainObject(bundle?.blueprint);
-        if (isAttestedSealedBundle) {
-            return {};
-        }
-    }
-    if (isPlainObject(bundle?.blueprint?.ontology)) {
-        return bundle.blueprint.ontology;
-    }
-    if (isPlainObject(bundle?.ontology)) {
-        return bundle.ontology;
-    }
-    return {};
+function isTamperedOntologySignal(raw) {
+    return (
+        raw === 'TAMPERED_ONTOLOGY' ||
+        (isPlainObject(raw) && raw.ok === false && raw.error?.code === 'TAMPERED_ONTOLOGY')
+    );
 }
 
 function validateTimeSeriesSample(sampleData, tsContract) {
@@ -1958,20 +196,21 @@ function validateTimeSeriesSample(sampleData, tsContract) {
     return { ok: true };
 }
 
+function resolveProfileComplexityScore(profile) {
+    const rec = profile?.recommendedCascadeTier;
+    if (rec === 'L3_FRONTIER_ARGON') return 0.95;
+    if (rec === 'L2_FIRST_CHAIR_INKLING') return 0.75;
+    if (rec === 'L2_HEAVY_MOE' || rec === 'L2_SECOND_CHAIR_CODER') return 0.6;
+    return 0.25;
+}
+
 function buildCascadePlanForProfile(moeProfileId) {
     const profile =
         (moeProfileId && Object.hasOwn(ONTOLOGY_MOE_PROFILES, moeProfileId)
             ? ONTOLOGY_MOE_PROFILES[moeProfileId]
             : null) || ONTOLOGY_MOE_PROFILES['cross-stack-schema-adapter'];
 
-    const complexityScore =
-        profile.recommendedCascadeTier === 'L3_FRONTIER_ARGON'
-            ? 0.95
-            : profile.recommendedCascadeTier === 'L2_HEAVY_MOE'
-              ? 0.6
-              : profile.recommendedCascadeTier === 'L1_FAST'
-                ? 0.25
-                : 0.15;
+    const complexityScore = resolveProfileComplexityScore(profile);
 
     const cascadeRes = selectCascadeTier({
         complexityScore,
@@ -1984,6 +223,7 @@ function buildCascadePlanForProfile(moeProfileId) {
         moeProfile: profile.id,
         recommendedCascadeTier: profile.recommendedCascadeTier,
         specialistModel: profile.specialistModel,
+        threeChairModels: profile.threeChairModels,
         fallbackChain: [...profile.fallbackChain],
         selectedFleetTier: cascadeRes.ok ? cascadeRes.data.selectedTier.id : null,
         candidateChain: cascadeRes.ok
@@ -1997,7 +237,7 @@ function buildCascadePlanForProfile(moeProfileId) {
 }
 
 /**
- * `<1ms` Zero-LLM pre-flight answerability and cross-stack compatibility gate (`INV-LEGO-36`).
+ * `<1ms` Zero-LLM pre-flight answerability and cross-stack compatibility gate (`INV-LEGO-36`, `SEC-04`, `SEC-08`).
  *
  * @param {object} [options={}]
  * @returns {ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>}
@@ -2008,7 +248,7 @@ export function checkOntologyCompatibility(options = {}) {
         return errorEnvelope('INVALID_COMPATIBILITY_OPTIONS', 'Options must be a plain object', null, tool);
     }
 
-    const forbiddenOpt = hasForbiddenKeyRecursive(options);
+    const forbiddenOpt = hasForbiddenKeyRecursive(options, 24);
     if (forbiddenOpt) {
         return errorEnvelope(
             'ONTOLOGY_FORBIDDEN_KEY',
@@ -2019,7 +259,7 @@ export function checkOntologyCompatibility(options = {}) {
     }
 
     const {
-        bundle,
+        bundle: rawBundleOption,
         ontology: explicitOntology = null,
         targetStack = 'node-esm',
         targetChannel = null,
@@ -2031,6 +271,25 @@ export function checkOntologyCompatibility(options = {}) {
         localSample = undefined,
         localSampleOrSchema = undefined,
     } = options;
+
+    const bundle =
+        isPlainObject(rawBundleOption) &&
+        typeof rawBundleOption.source !== 'string' &&
+        isPlainObject(rawBundleOption.bundle)
+            ? rawBundleOption.bundle
+            : rawBundleOption;
+
+    if (isSealedBrickBundleCandidate(rawBundleOption) || isSealedBrickBundleCandidate(bundle)) {
+        const vRes = verifyBrickBundle(bundle);
+        if (!vRes || !vRes.ok) {
+            return errorEnvelope(
+                vRes?.error?.code || 'INVALID_BRICK_BUNDLE',
+                vRes?.error?.message || 'Sealed brick bundle verification failed',
+                vRes?.error?.details ?? null,
+                tool
+            );
+        }
+    }
 
     if (!isPlainObject(bundle) || typeof bundle.source !== 'string' || bundle.source.trim().length === 0) {
         return errorEnvelope(
@@ -2056,6 +315,16 @@ export function checkOntologyCompatibility(options = {}) {
 
     const stackDesc = ONTOLOGY_STACKS[targetStack];
     const rawOntology = extractRawOntologyFromBundle(bundle, explicitOntology);
+    if (isTamperedOntologySignal(rawOntology)) {
+        return errorEnvelope(
+            'TAMPERED_ONTOLOGY',
+            rawOntology?.error?.message ||
+                'Unsigned or mismatched top-level bundle.ontology detected on sealed brick bundle',
+            rawOntology?.error?.details ?? { field: 'ontology' },
+            tool
+        );
+    }
+
     const normRes = normalizeBrickOntologyMetadata(rawOntology, {
         source: bundle.source,
         blueprint: isPlainObject(bundle.blueprint) ? bundle.blueprint : {},
@@ -2089,10 +358,7 @@ export function checkOntologyCompatibility(options = {}) {
         warnings.push(
             `Target stack "${targetStack}" uses hexagonal contract-adapter mode (${stackDesc.adapterFileName}); invoke JS/TS brick across HTTP/MCP or sandboxed subprocess rather than in-process Python import.`
         );
-    } else if (
-        Array.isArray(rawOntology.stacks) &&
-        !ontology.stacks.includes(targetStack)
-    ) {
+    } else if (Array.isArray(rawOntology.stacks) && !ontology.stacks.includes(targetStack)) {
         warnings.push(
             `Brick ontology explicitly declared stacks [${ontology.stacks.join(', ')}]; verify local binding on "${targetStack}".`
         );
@@ -2127,15 +393,38 @@ export function checkOntologyCompatibility(options = {}) {
                 }
             }
         }
-        if (Array.isArray(bundle.capabilities)) {
+
+        // SEC-04: Only trust bundle.capabilities for channel guard satisfaction when
+        // top-level metadata is cryptographically bound via lineage.metadataHash on a verified sealed bundle.
+        const hasAttestedMetadataHash =
+            isSealedBrickBundleCandidate(bundle) &&
+            typeof bundle?.lineage?.metadataHash === 'string' &&
+            bundle.lineage.metadataHash.length > 0;
+
+        if (
+            (!enforceChannelGuards || hasAttestedMetadataHash) &&
+            Array.isArray(bundle.capabilities)
+        ) {
             for (const cap of bundle.capabilities) {
-                if (typeof cap === 'string' && cap.trim().startsWith('@krusch/toolkit/')) {
-                    providedSet.add(cap.trim());
+                if (typeof cap === 'string' && cap.trim()) {
+                    const cleanCap = cap.trim();
+                    if (cleanCap.startsWith('@krusch/toolkit/')) {
+                        providedSet.add(cleanCap);
+                    } else if (
+                        hasAttestedMetadataHash &&
+                        ['webhooks', 'security', 'mcp', 'streaming', 'schema', 'rbac', 'idempotency'].includes(
+                            cleanCap
+                        )
+                    ) {
+                        providedSet.add(`@krusch/toolkit/${cleanCap}`);
+                    }
                 }
             }
         }
 
-        const missingSecurityBricks = recommendedSecurityBricks.filter((req) => !providedSet.has(req));
+        const missingSecurityBricks = recommendedSecurityBricks.filter(
+            (req) => !providedSet.has(req)
+        );
         if (missingSecurityBricks.length > 0) {
             if (enforceChannelGuards === true) {
                 return errorEnvelope(
@@ -2286,7 +575,7 @@ export function surrogateOntologyVertexId(namespace, logicalId) {
 
 /**
  * Compile sealed brick bundles, organization stack/channel/port profiles, and `:SUPERSEDES`
- * lineage into a Zero-Leak-scrubbed HydraScope property graph (`INV-LEGO-36`).
+ * lineage into a Zero-Leak-scrubbed HydraScope property graph (`INV-LEGO-36`, `SEC-08`).
  *
  * @param {object} [options={}]
  * @returns {ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>}
@@ -2297,7 +586,7 @@ export function compileBrickOntologyGraph(options = {}) {
         return errorEnvelope('INVALID_GRAPH_OPTIONS', 'Options must be a plain object', null, tool);
     }
 
-    const forbiddenKey = hasForbiddenKeyRecursive(options);
+    const forbiddenKey = hasForbiddenKeyRecursive(options, 24);
     if (forbiddenKey) {
         return errorEnvelope(
             'ONTOLOGY_FORBIDDEN_KEY',
@@ -2347,7 +636,6 @@ export function compileBrickOntologyGraph(options = {}) {
         });
     };
 
-    // Seed canonical 4-axis taxonomy vertices
     for (const stack of Object.values(ONTOLOGY_STACKS)) {
         const id = `stack:${stack.id}`;
         addNode({
@@ -2435,6 +723,7 @@ export function compileBrickOntologyGraph(options = {}) {
             kind: 'moe_profile',
             profileId: profile.id,
             domain: profile.domain,
+            category: profile.category,
             recommendedCascadeTier: profile.recommendedCascadeTier,
             specialistModel: scrubText(profile.specialistModel),
             title: scrubText(profile.id),
@@ -2462,6 +751,19 @@ export function compileBrickOntologyGraph(options = {}) {
         }
 
         const bundle = isPlainObject(entry.bundle) ? entry.bundle : entry;
+
+        if (isSealedBrickBundleCandidate(entry) || isSealedBrickBundleCandidate(bundle)) {
+            const vRes = verifyBrickBundle(bundle);
+            if (!vRes || !vRes.ok) {
+                return errorEnvelope(
+                    vRes?.error?.code || 'INVALID_BRICK_BUNDLE',
+                    vRes?.error?.message || `Sealed brick bundle at index ${idx} failed verification`,
+                    vRes?.error?.details ?? { index: idx },
+                    tool
+                );
+            }
+        }
+
         const brickId = typeof bundle.brickId === 'string' ? bundle.brickId.trim() : '';
         const source = typeof bundle.source === 'string' ? bundle.source : '';
         if (!brickId || FORBIDDEN_KEYS.has(brickId) || !source) {
@@ -2473,13 +775,24 @@ export function compileBrickOntologyGraph(options = {}) {
             );
         }
 
+        const extractedRaw = extractRawOntologyFromBundle(bundle);
+        if (isTamperedOntologySignal(extractedRaw)) {
+            return errorEnvelope(
+                'TAMPERED_ONTOLOGY',
+                extractedRaw?.error?.message || `Tampered ontology metadata at brick index ${idx}`,
+                extractedRaw?.error?.details ?? { index: idx },
+                tool
+            );
+        }
+
         const sourceHash =
-            typeof bundle.lineage?.sourceHash === 'string' && /^[0-9a-f]{64}$/i.test(bundle.lineage.sourceHash)
+            typeof bundle.lineage?.sourceHash === 'string' &&
+            /^[0-9a-f]{64}$/i.test(bundle.lineage.sourceHash)
                 ? bundle.lineage.sourceHash.toLowerCase()
                 : canonicalBrickHash(source);
 
         const mergedRawOntology = {
-            ...extractRawOntologyFromBundle(bundle),
+            ...extractedRaw,
             ...(isPlainObject(entry.ontology) ? entry.ontology : {}),
             ...(entry.validFrom !== undefined ? { validFrom: entry.validFrom } : {}),
             ...(entry.retiredAt !== undefined ? { retiredAt: entry.retiredAt } : {}),
@@ -2515,8 +828,8 @@ export function compileBrickOntologyGraph(options = {}) {
             kind: 'brick',
             brickId: scrubText(brickId),
             sourceHash,
-            orgId: scrubText(String(bundle.orgId || '')),
-            authorId: scrubText(String(bundle.authorId || '')),
+            orgId: scrubText(String(bundle.orgId || entry.orgId || '')),
+            authorId: scrubText(String(bundle.authorId || entry.authorId || '')),
             title: scrubText(String(bundle.name || bundle.blueprint?.name || brickId)),
             summary: scrubText(String(bundle.summary || bundle.blueprint?.summary || '')),
             stacks: [...ontology.stacks],
@@ -2559,7 +872,7 @@ export function compileBrickOntologyGraph(options = {}) {
         }
     }
 
-    // Resolve `:SUPERSEDES` lineage across brick versions (same-org & cycle-free)
+    // Resolve `:SUPERSEDES` lineage across brick versions (strict same-org & cycle-free, `SEC-08`)
     const supersedesOutMap = new Map();
     const createsSupersedesCycle = (fromId, toId) => {
         if (fromId === toId) return true;
@@ -2591,11 +904,7 @@ export function compileBrickOntologyGraph(options = {}) {
             if (!targetBrick || newerBrick.id === targetBrick.id) {
                 continue;
             }
-            if (
-                newerBrick.orgId &&
-                targetBrick.orgId &&
-                newerBrick.orgId !== targetBrick.orgId
-            ) {
+            if (String(newerBrick.orgId || '') !== String(targetBrick.orgId || '')) {
                 continue;
             }
             if (createsSupersedesCycle(newerBrick.id, targetBrick.id)) {
@@ -2615,7 +924,6 @@ export function compileBrickOntologyGraph(options = {}) {
         }
     }
 
-    // Compile organization capability & channel profiles
     for (let idx = 0; idx < orgProfiles.length; idx += 1) {
         const profile = orgProfiles[idx];
         if (!isPlainObject(profile) || typeof profile.orgId !== 'string' || !profile.orgId.trim()) {
@@ -2892,7 +1200,7 @@ export function traverseBrickOntology(graphInput, options = {}) {
         return errorEnvelope('INVALID_TRAVERSE_OPTIONS', 'Options must be a plain object', null, tool);
     }
 
-    const forbiddenOpt = hasForbiddenKeyRecursive(options);
+    const forbiddenOpt = hasForbiddenKeyRecursive(options, 24);
     if (forbiddenOpt) {
         return errorEnvelope(
             'ONTOLOGY_FORBIDDEN_KEY',
@@ -3061,7 +1369,9 @@ export function traverseBrickOntology(graphInput, options = {}) {
 
         if (matchedChannel || matchedRequiredPorts.length > 0) {
             const score =
-                (matchedChannel ? 2 : 0) + matchedRequiredPorts.length * 2 + (bridgeMode === 'native' ? 0.5 : 0);
+                (matchedChannel ? 2 : 0) +
+                matchedRequiredPorts.length * 2 +
+                (bridgeMode === 'native' ? 0.5 : 0);
             directMatches.push({
                 ...summarizeBrickVertex(node, bridgeMode),
                 matchedChannel,
@@ -3082,8 +1392,12 @@ export function traverseBrickOntology(graphInput, options = {}) {
         for (let i = 0; i < stackEligible.length; i += 1) {
             const stage1 = stackEligible[i];
             const s1Channels = Array.isArray(stage1.node.channels) ? stage1.node.channels : [];
-            const s1Consumes = Array.isArray(stage1.node.consumesPorts) ? stage1.node.consumesPorts : [];
-            const s1Produces = Array.isArray(stage1.node.producesPorts) ? stage1.node.producesPorts : [];
+            const s1Consumes = Array.isArray(stage1.node.consumesPorts)
+                ? stage1.node.consumesPorts
+                : [];
+            const s1Produces = Array.isArray(stage1.node.producesPorts)
+                ? stage1.node.producesPorts
+                : [];
 
             if (s1Produces.length === 0) continue;
 
@@ -3104,8 +1418,12 @@ export function traverseBrickOntology(graphInput, options = {}) {
                 const stage2 = stackEligible[j];
                 if (stage1.node.brickId === stage2.node.brickId) continue;
 
-                const s2Consumes = Array.isArray(stage2.node.consumesPorts) ? stage2.node.consumesPorts : [];
-                const s2Produces = Array.isArray(stage2.node.producesPorts) ? stage2.node.producesPorts : [];
+                const s2Consumes = Array.isArray(stage2.node.consumesPorts)
+                    ? stage2.node.consumesPorts
+                    : [];
+                const s2Produces = Array.isArray(stage2.node.producesPorts)
+                    ? stage2.node.producesPorts
+                    : [];
                 if (s2Consumes.length === 0) continue;
 
                 const bridgedPorts = [];
@@ -3178,8 +1496,8 @@ export function traverseBrickOntology(graphInput, options = {}) {
 
     try {
         const probeResult = runCypher(
-            'MATCH (b:Entity {kind: $kind}) RETURN b.id AS id LIMIT 64',
-            { kind: 'brick' }
+            'MATCH (b:Entity {kind: $kind, namespace: $ns}) RETURN b.id AS id LIMIT 256',
+            { kind: 'brick', ns: graph.namespace || 'brick-ontology' }
         );
         if (probeResult && typeof probeResult.then === 'function') {
             return probeResult.then(
@@ -3207,10 +1525,16 @@ function extractTargetSchemaInfo(rawInputSchema) {
             itemProperties: {},
             additionalProperties: true,
             isArrayInput: false,
+            integerFields: [],
+            floatFields: [],
+            numericFields: [],
         };
     }
     let jsonSchema = rawInputSchema;
-    if (typeof rawInputSchema.toJsonSchema === 'function' || typeof rawInputSchema.safeParse === 'function') {
+    if (
+        typeof rawInputSchema.toJsonSchema === 'function' ||
+        typeof rawInputSchema.safeParse === 'function'
+    ) {
         try {
             jsonSchema = toJsonSchema(rawInputSchema);
         } catch {
@@ -3218,24 +1542,48 @@ function extractTargetSchemaInfo(rawInputSchema) {
         }
     }
 
+    let itemProperties = {};
+    let additionalProperties = true;
+    let isArrayInput = false;
+
     if (jsonSchema?.type === 'array' && isPlainObject(jsonSchema.items)) {
-        return {
-            itemProperties: isPlainObject(jsonSchema.items.properties) ? jsonSchema.items.properties : {},
-            additionalProperties: jsonSchema.items.additionalProperties !== false,
-            isArrayInput: true,
-        };
+        itemProperties = isPlainObject(jsonSchema.items.properties)
+            ? jsonSchema.items.properties
+            : {};
+        additionalProperties = jsonSchema.items.additionalProperties !== false;
+        isArrayInput = true;
+    } else if (jsonSchema?.type === 'object') {
+        itemProperties = isPlainObject(jsonSchema.properties) ? jsonSchema.properties : {};
+        additionalProperties = jsonSchema.additionalProperties !== false;
     }
-    if (jsonSchema?.type === 'object') {
-        return {
-            itemProperties: isPlainObject(jsonSchema.properties) ? jsonSchema.properties : {},
-            additionalProperties: jsonSchema.additionalProperties !== false,
-            isArrayInput: false,
-        };
+
+    const integerFields = [];
+    const floatFields = [];
+    for (const [key, desc] of Object.entries(itemProperties)) {
+        if (FORBIDDEN_KEYS.has(key) || !isPlainObject(desc)) continue;
+        const propType = desc.type;
+        const isInt =
+            propType === 'integer' ||
+            (Array.isArray(propType) &&
+                propType.includes('integer') &&
+                !propType.includes('number'));
+        const isFloat =
+            propType === 'number' ||
+            (Array.isArray(propType) && propType.includes('number'));
+        if (isInt) {
+            integerFields.push(key);
+        } else if (isFloat) {
+            floatFields.push(key);
+        }
     }
+
     return {
-        itemProperties: {},
-        additionalProperties: true,
-        isArrayInput: false,
+        itemProperties,
+        additionalProperties,
+        isArrayInput,
+        integerFields,
+        floatFields,
+        numericFields: [...integerFields, ...floatFields],
     };
 }
 
@@ -3276,21 +1624,90 @@ function detectHeaderUnitRow(localSample) {
     return sawHeaderStringVsNumber;
 }
 
+/**
+ * Normalize an explicit caller `fieldMap` passed in either `{ [canonical]: local }`
+ * (`@krusch/toolkit` convention) or `{ [local]: canonical }` (`krusch-stack` convention)
+ * into `{ [canonical]: local }` (`BUG-01`).
+ */
+function normalizeExplicitFieldMapToCanonical({
+    explicitFieldMap = {},
+    observedKeysSet = new Set(),
+    schemaFieldsSet = new Set(),
+    consumedPortCanonicalSet = new Set(),
+}) {
+    const resolved = {};
+    if (!isPlainObject(explicitFieldMap)) {
+        return resolved;
+    }
+
+    for (const rawKey of Object.keys(explicitFieldMap)) {
+        const key = rawKey.trim();
+        if (!key || FORBIDDEN_KEYS.has(rawKey) || FORBIDDEN_KEYS.has(key)) continue;
+        const rawVal = explicitFieldMap[rawKey];
+        if (typeof rawVal !== 'string') continue;
+        const val = rawVal.trim();
+        if (!val || FORBIDDEN_KEYS.has(val)) continue;
+
+        if (key === val) {
+            defineSafeProp(resolved, key, val);
+            continue;
+        }
+
+        let canonicalKey = key;
+        let localKey = val;
+
+        if (schemaFieldsSet.has(key) && !schemaFieldsSet.has(val)) {
+            canonicalKey = key;
+            localKey = val;
+        } else if (schemaFieldsSet.has(val) && !schemaFieldsSet.has(key)) {
+            canonicalKey = val;
+            localKey = key;
+        } else if (observedKeysSet.has(val) && !observedKeysSet.has(key)) {
+            canonicalKey = key;
+            localKey = val;
+        } else if (observedKeysSet.has(key) && !observedKeysSet.has(val)) {
+            canonicalKey = val;
+            localKey = key;
+        } else if (consumedPortCanonicalSet.has(key) && !consumedPortCanonicalSet.has(val)) {
+            canonicalKey = key;
+            localKey = val;
+        } else if (consumedPortCanonicalSet.has(val) && !consumedPortCanonicalSet.has(key)) {
+            canonicalKey = val;
+            localKey = key;
+        } else if (ALL_ONTOLOGY_CANONICAL_FIELDS.has(key) && !ALL_ONTOLOGY_CANONICAL_FIELDS.has(val)) {
+            canonicalKey = key;
+            localKey = val;
+        } else if (ALL_ONTOLOGY_CANONICAL_FIELDS.has(val) && !ALL_ONTOLOGY_CANONICAL_FIELDS.has(key)) {
+            canonicalKey = val;
+            localKey = key;
+        }
+
+        defineSafeProp(resolved, canonicalKey, localKey);
+    }
+
+    return resolved;
+}
+
+function buildLocalToCanonicalFieldMap(canonicalToLocalMap) {
+    const out = {};
+    if (!isPlainObject(canonicalToLocalMap)) {
+        return out;
+    }
+    for (const [canonicalKey, localKey] of Object.entries(canonicalToLocalMap)) {
+        if (FORBIDDEN_KEYS.has(canonicalKey) || FORBIDDEN_KEYS.has(localKey)) continue;
+        if (typeof localKey === 'string' && localKey && !Object.hasOwn(out, localKey)) {
+            defineSafeProp(out, localKey, canonicalKey);
+        }
+    }
+    return out;
+}
+
 function inferDeterministicFieldMap({
     explicitFieldMap = {},
     localSample = undefined,
     schemaProperties = {},
     consumesPorts = [],
 }) {
-    const resolved = {};
-    for (const key of Object.keys(explicitFieldMap)) {
-        if (FORBIDDEN_KEYS.has(key)) continue;
-        const val = explicitFieldMap[key];
-        if (typeof val === 'string' && val.trim() && !FORBIDDEN_KEYS.has(val.trim())) {
-            defineSafeProp(resolved, key, val.trim());
-        }
-    }
-
     const sampleObjects = collectSampleObjects(localSample);
     const observedKeys = [];
     const seenObserved = new Set();
@@ -3302,17 +1719,23 @@ function inferDeterministicFieldMap({
             }
         }
     }
-    if (observedKeys.length === 0) {
-        return resolved;
-    }
+
+    const schemaFieldsSet = new Set(
+        Object.keys(schemaProperties).filter((k) => !FORBIDDEN_KEYS.has(k))
+    );
 
     const orderedPortDescriptors = [];
     const addedPortIds = new Set();
+    const consumedPortCanonicalSet = new Set();
     for (const portRef of consumesPorts) {
         const parsed = parsePortReference(portRef);
         if (parsed && parsed.shared && Object.hasOwn(ONTOLOGY_DATA_PORTS, parsed.bareName)) {
             addedPortIds.add(parsed.bareName);
-            orderedPortDescriptors.push(ONTOLOGY_DATA_PORTS[parsed.bareName]);
+            const desc = ONTOLOGY_DATA_PORTS[parsed.bareName];
+            orderedPortDescriptors.push(desc);
+            for (const f of Object.keys(desc.fieldAliases)) {
+                consumedPortCanonicalSet.add(f);
+            }
         }
     }
     for (const [portId, desc] of Object.entries(ONTOLOGY_DATA_PORTS)) {
@@ -3321,16 +1744,21 @@ function inferDeterministicFieldMap({
         }
     }
 
-    const targetFields = new Set(Object.keys(schemaProperties).filter((k) => !FORBIDDEN_KEYS.has(k)));
+    const resolved = normalizeExplicitFieldMapToCanonical({
+        explicitFieldMap,
+        observedKeysSet: seenObserved,
+        schemaFieldsSet,
+        consumedPortCanonicalSet,
+    });
+
+    if (observedKeys.length === 0) {
+        return resolved;
+    }
+
+    const targetFields = new Set(schemaFieldsSet);
     if (targetFields.size === 0) {
-        for (const portRef of consumesPorts) {
-            const parsed = parsePortReference(portRef);
-            if (parsed && parsed.shared && Object.hasOwn(ONTOLOGY_DATA_PORTS, parsed.bareName)) {
-                const desc = ONTOLOGY_DATA_PORTS[parsed.bareName];
-                for (const field of Object.keys(desc.fieldAliases)) {
-                    targetFields.add(field);
-                }
-            }
+        for (const field of consumedPortCanonicalSet) {
+            targetFields.add(field);
         }
     }
 
@@ -3419,14 +1847,23 @@ export function applyFieldMapToSample(sample, fieldMap = {}, options = {}) {
             if (Object.hasOwn(record, sourceKey)) {
                 let value = record[sourceKey];
                 const propSchema = schemaProperties[canonicalKey];
-                if (
-                    rowIndex === 0 &&
-                    skipHeaderRow &&
-                    (propSchema?.type === 'number' || propSchema?.type === 'integer') &&
-                    typeof value === 'string'
-                ) {
+                const isIntProp =
+                    propSchema?.type === 'integer' ||
+                    (Array.isArray(propSchema?.type) &&
+                        propSchema.type.includes('integer') &&
+                        !propSchema.type.includes('number'));
+                const isNumProp =
+                    isIntProp ||
+                    propSchema?.type === 'number' ||
+                    (Array.isArray(propSchema?.type) && propSchema.type.includes('number'));
+
+                if (rowIndex === 0 && skipHeaderRow && isNumProp && typeof value === 'string') {
                     const parsedNum = Number(value);
-                    value = Number.isFinite(parsedNum) ? parsedNum : 0;
+                    value = Number.isFinite(parsedNum)
+                        ? isIntProp
+                            ? Math.trunc(parsedNum)
+                            : parsedNum
+                        : 0;
                 }
                 defineSafeProp(out, canonicalKey, value);
             }
@@ -3458,22 +1895,32 @@ function renderJsOrTsAdapterSource({
     brickId,
     sourceHash,
     targetStack,
+    exportName = 'default',
+    brickLanguage = 'js',
     fieldMap,
+    localToCanonicalFieldMap,
     bindingConfig,
-    schemaProperties,
-    additionalProperties,
+    schemaInfo,
 }) {
     const isTs = targetStack === 'typescript-node';
-    const numericFields = Object.entries(schemaProperties || {})
-        .filter(([, desc]) => desc?.type === 'number' || desc?.type === 'integer')
-        .map(([k]) => k);
-    const allowedKeys = Object.keys(schemaProperties || {});
-    const stripUnknown = additionalProperties === false && allowedKeys.length > 0;
+    const integerFields = Array.isArray(schemaInfo?.integerFields) ? schemaInfo.integerFields : [];
+    const numericFields = Array.isArray(schemaInfo?.numericFields) ? schemaInfo.numericFields : [];
+    const allowedKeys = Object.keys(schemaInfo?.itemProperties || {});
+    const stripUnknown = schemaInfo?.additionalProperties === false && allowedKeys.length > 0;
+    const safeExportName =
+        typeof exportName === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exportName.trim())
+            ? exportName.trim()
+            : 'default';
+    const entryModuleSpec = isTs && brickLanguage === 'ts' ? './index.ts' : './index.js';
 
     const fieldMapJson = JSON.stringify(fieldMap, null, 2);
+    const localToCanonicalJson = JSON.stringify(localToCanonicalFieldMap || {}, null, 2);
     const bindingJson = JSON.stringify(bindingConfig, null, 2);
+    const intFieldsJson = JSON.stringify(integerFields);
     const numericFieldsJson = JSON.stringify(numericFields);
     const allowedKeysJson = JSON.stringify(allowedKeys);
+    const exportNameJson = JSON.stringify(safeExportName);
+    const entryModuleJson = JSON.stringify(entryModuleSpec);
 
     const header = [
         `/**`,
@@ -3486,13 +1933,21 @@ function renderJsOrTsAdapterSource({
 
     if (isTs) {
         return `${header}export const FIELD_MAP: Readonly<Record<string, string>> = Object.freeze(${fieldMapJson});
-
+export const fieldMap: Readonly<Record<string, string>> = Object.freeze(${localToCanonicalJson});
 export const binding: Readonly<Record<string, unknown>> = Object.freeze(${bindingJson});
 
+const EXPORT_NAME: string = ${exportNameJson};
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const INTEGER_HEADER_FIELDS = new Set<string>(${intFieldsJson});
 const NUMERIC_HEADER_FIELDS = new Set<string>(${numericFieldsJson});
 const ALLOWED_SCHEMA_KEYS = new Set<string>(${allowedKeysJson});
 const STRIP_UNKNOWN_KEYS = ${stripUnknown ? 'true' : 'false'};
+
+function coerceHeaderNumeric(rawVal: string, canonicalKey: string): number {
+  const parsed = Number(rawVal);
+  if (!Number.isFinite(parsed)) return 0;
+  return INTEGER_HEADER_FIELDS.has(canonicalKey) ? Math.trunc(parsed) : parsed;
+}
 
 function adaptRecord(record: unknown, rowIndex: number): unknown {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) {
@@ -3507,20 +1962,31 @@ function adaptRecord(record: unknown, rowIndex: number): unknown {
     if (Object.hasOwn(src, localKey)) {
       let val = src[localKey];
       if (rowIndex === 0 && Boolean(binding.skipHeaderRow) && NUMERIC_HEADER_FIELDS.has(canonicalKey) && typeof val === 'string') {
-        const parsed = Number(val);
-        val = Number.isFinite(parsed) ? parsed : 0;
+        val = coerceHeaderNumeric(val, canonicalKey);
       }
-      out[canonicalKey] = val;
+      Object.defineProperty(out, canonicalKey, { value: val, enumerable: true, writable: true, configurable: true });
     }
   }
 
   for (const key of Object.keys(src)) {
     if (FORBIDDEN_KEYS.has(key) || mappedSources.has(key) || Object.hasOwn(out, key)) continue;
     if (STRIP_UNKNOWN_KEYS && !ALLOWED_SCHEMA_KEYS.has(key)) continue;
-    out[key] = src[key];
+    Object.defineProperty(out, key, { value: src[key], enumerable: true, writable: true, configurable: true });
   }
 
   return out;
+}
+
+function mergeBinding(extraBinding: Record<string, unknown> = {}): Record<string, unknown> {
+  if (extraBinding === null || typeof extraBinding !== 'object' || Array.isArray(extraBinding)) {
+    return binding as Record<string, unknown>;
+  }
+  const merged: Record<string, unknown> = { ...binding };
+  for (const key of Object.keys(extraBinding)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    Object.defineProperty(merged, key, { value: extraBinding[key], enumerable: true, writable: true, configurable: true });
+  }
+  return merged;
 }
 
 export function adaptInput<T = unknown>(rawInput: T): unknown {
@@ -3530,24 +1996,64 @@ export function adaptInput<T = unknown>(rawInput: T): unknown {
   return adaptRecord(rawInput, -1);
 }
 
+export function adaptBatch(rows: unknown[]): unknown[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => adaptInput(row));
+}
+
 export function invokeBoundBrick<TOut = unknown>(
   brickFn: (input: unknown, bindingConfig?: Record<string, unknown>) => TOut,
   rawInput: unknown,
   extraBinding: Record<string, unknown> = {}
 ): TOut {
-  return brickFn(adaptInput(rawInput), { ...binding, ...extraBinding });
+  return brickFn(adaptInput(rawInput), mergeBinding(extraBinding));
+}
+
+export function invokeAdaptedBrick<TOut = unknown>(
+  brickFnOrInput: ((input: unknown, bindingConfig?: Record<string, unknown>) => TOut) | unknown,
+  maybeInput?: unknown,
+  extraBinding: Record<string, unknown> = {}
+): TOut | Promise<TOut> {
+  if (typeof brickFnOrInput === 'function') {
+    return (brickFnOrInput as (input: unknown, bindingConfig?: Record<string, unknown>) => TOut)(
+      adaptInput(maybeInput),
+      mergeBinding(extraBinding)
+    );
+  }
+  // @ts-ignore - resolved when vendored alongside sealed brick entrypoint
+  return import(${entryModuleJson}).then((mod: Record<string, unknown>) => {
+    const fn = (EXPORT_NAME !== 'default' && typeof mod[EXPORT_NAME] === 'function'
+      ? mod[EXPORT_NAME]
+      : mod.default) as ((input: unknown, bindingConfig?: Record<string, unknown>) => TOut) | undefined;
+    if (typeof fn !== 'function') {
+      throw new TypeError(\`Sealed brick export "\${EXPORT_NAME}" is not callable\`);
+    }
+    const runtimeExtra =
+      maybeInput !== null && typeof maybeInput === 'object' && !Array.isArray(maybeInput)
+        ? (maybeInput as Record<string, unknown>)
+        : {};
+    return fn(adaptInput(brickFnOrInput), mergeBinding(runtimeExtra));
+  });
 }
 `;
     }
 
     return `${header}export const FIELD_MAP = Object.freeze(${fieldMapJson});
-
+export const fieldMap = Object.freeze(${localToCanonicalJson});
 export const binding = Object.freeze(${bindingJson});
 
+const EXPORT_NAME = ${exportNameJson};
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const INTEGER_HEADER_FIELDS = new Set(${intFieldsJson});
 const NUMERIC_HEADER_FIELDS = new Set(${numericFieldsJson});
 const ALLOWED_SCHEMA_KEYS = new Set(${allowedKeysJson});
 const STRIP_UNKNOWN_KEYS = ${stripUnknown ? 'true' : 'false'};
+
+function coerceHeaderNumeric(rawVal, canonicalKey) {
+  const parsed = Number(rawVal);
+  if (!Number.isFinite(parsed)) return 0;
+  return INTEGER_HEADER_FIELDS.has(canonicalKey) ? Math.trunc(parsed) : parsed;
+}
 
 function adaptRecord(record, rowIndex) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) {
@@ -3561,20 +2067,31 @@ function adaptRecord(record, rowIndex) {
     if (Object.hasOwn(record, localKey)) {
       let val = record[localKey];
       if (rowIndex === 0 && Boolean(binding.skipHeaderRow) && NUMERIC_HEADER_FIELDS.has(canonicalKey) && typeof val === 'string') {
-        const parsed = Number(val);
-        val = Number.isFinite(parsed) ? parsed : 0;
+        val = coerceHeaderNumeric(val, canonicalKey);
       }
-      out[canonicalKey] = val;
+      Object.defineProperty(out, canonicalKey, { value: val, enumerable: true, writable: true, configurable: true });
     }
   }
 
   for (const key of Object.keys(record)) {
     if (FORBIDDEN_KEYS.has(key) || mappedSources.has(key) || Object.hasOwn(out, key)) continue;
     if (STRIP_UNKNOWN_KEYS && !ALLOWED_SCHEMA_KEYS.has(key)) continue;
-    out[key] = record[key];
+    Object.defineProperty(out, key, { value: record[key], enumerable: true, writable: true, configurable: true });
   }
 
   return out;
+}
+
+function mergeBinding(extraBinding = {}) {
+  if (extraBinding === null || typeof extraBinding !== 'object' || Array.isArray(extraBinding)) {
+    return binding;
+  }
+  const merged = { ...binding };
+  for (const key of Object.keys(extraBinding)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    Object.defineProperty(merged, key, { value: extraBinding[key], enumerable: true, writable: true, configurable: true });
+  }
+  return merged;
 }
 
 export function adaptInput(rawInput) {
@@ -3584,8 +2101,30 @@ export function adaptInput(rawInput) {
   return adaptRecord(rawInput, -1);
 }
 
+export function adaptBatch(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => adaptInput(row));
+}
+
 export function invokeBoundBrick(brickFn, rawInput, extraBinding = {}) {
-  return brickFn(adaptInput(rawInput), { ...binding, ...extraBinding });
+  return brickFn(adaptInput(rawInput), mergeBinding(extraBinding));
+}
+
+export function invokeAdaptedBrick(brickFnOrInput, maybeInput = undefined, extraBinding = {}) {
+  if (typeof brickFnOrInput === 'function') {
+    return brickFnOrInput(adaptInput(maybeInput), mergeBinding(extraBinding));
+  }
+  return import('./index.js').then((mod) => {
+    const fn = EXPORT_NAME !== 'default' && typeof mod[EXPORT_NAME] === 'function' ? mod[EXPORT_NAME] : mod.default;
+    if (typeof fn !== 'function') {
+      throw new TypeError(\`Sealed brick export "\${EXPORT_NAME}" is not callable\`);
+    }
+    const runtimeExtra =
+      maybeInput !== null && typeof maybeInput === 'object' && !Array.isArray(maybeInput)
+        ? maybeInput
+        : {};
+    return fn(adaptInput(brickFnOrInput), mergeBinding(runtimeExtra));
+  });
 }
 `;
 }
@@ -3638,15 +2177,14 @@ function renderPythonFastApiAdapterSource({
     brickId,
     sourceHash,
     fieldMap,
+    localToCanonicalFieldMap,
     bindingConfig,
-    schemaProperties,
-    additionalProperties,
+    schemaInfo,
 }) {
-    const numericFields = Object.entries(schemaProperties || {})
-        .filter(([, desc]) => desc?.type === 'number' || desc?.type === 'integer')
-        .map(([k]) => k);
-    const allowedKeys = Object.keys(schemaProperties || {});
-    const stripUnknown = additionalProperties === false && allowedKeys.length > 0;
+    const integerFields = Array.isArray(schemaInfo?.integerFields) ? schemaInfo.integerFields : [];
+    const floatFields = Array.isArray(schemaInfo?.floatFields) ? schemaInfo.floatFields : [];
+    const allowedKeys = Object.keys(schemaInfo?.itemProperties || {});
+    const stripUnknown = schemaInfo?.additionalProperties === false && allowedKeys.length > 0;
 
     return `"""Generated Hexagonal Contract Adapter for sealed brick ${JSON.stringify(brickId)}.
 
@@ -3656,17 +2194,21 @@ Normalizes Pydantic v2 models, SQLAlchemy row mappings, or plain dicts to the se
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 BRICK_ID: str = ${JSON.stringify(brickId)}
 SOURCE_HASH: str = ${JSON.stringify(sourceHash)}
 
 FIELD_MAP: dict[str, str] = ${toPythonLiteral(fieldMap, 0)}
+LOCAL_TO_CANONICAL_FIELD_MAP: dict[str, str] = ${toPythonLiteral(localToCanonicalFieldMap || {}, 0)}
 
 BINDING_CONFIG: dict[str, Any] = ${toPythonLiteral(bindingConfig, 0)}
 
 _FORBIDDEN_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
-_NUMERIC_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(numericFields, 0)})
+INTEGER_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(integerFields, 0)})
+FLOAT_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(floatFields, 0)})
+_NUMERIC_HEADER_FIELDS: frozenset[str] = INTEGER_HEADER_FIELDS | FLOAT_HEADER_FIELDS
 _ALLOWED_SCHEMA_KEYS: frozenset[str] = frozenset(${toPythonLiteral(allowedKeys, 0)})
 _STRIP_UNKNOWN_KEYS: bool = ${stripUnknown ? 'True' : 'False'}
 
@@ -3679,6 +2221,28 @@ def _coerce_mapping(item: Any) -> Mapping[str, Any] | None:
     if isinstance(item, Mapping):
         return item
     return None
+
+
+def _coerce_header_numeric(raw_val: str, field_name: str) -> int | float:
+    text = raw_val.strip()
+    if not text:
+        return 0
+    if field_name in INTEGER_HEADER_FIELDS:
+        try:
+            return int(text, 10)
+        except ValueError:
+            try:
+                parsed_int = float(text)
+                return int(parsed_int) if math.isfinite(parsed_int) else 0
+            except ValueError:
+                return 0
+    if field_name in FLOAT_HEADER_FIELDS:
+        try:
+            parsed_float = float(text)
+            return parsed_float if math.isfinite(parsed_float) else 0
+        except ValueError:
+            return 0
+    return 0
 
 
 def _adapt_record(record: Any, row_index: int) -> Any:
@@ -3701,10 +2265,9 @@ def _adapt_record(record: Any, row_index: int) -> Any:
                 and canonical_key in _NUMERIC_HEADER_FIELDS
                 and isinstance(val, str)
             ):
-                try:
-                    val = float(val)
-                except ValueError:
-                    val = 0
+                val = _coerce_header_numeric(val, canonical_key)
+            elif isinstance(val, float) and not math.isfinite(val):
+                val = 0
             out[canonical_key] = val
 
     for key, val in mapping.items():
@@ -3714,6 +2277,15 @@ def _adapt_record(record: Any, row_index: int) -> Any:
             continue
         if _STRIP_UNKNOWN_KEYS and key not in _ALLOWED_SCHEMA_KEYS:
             continue
+        if (
+            row_index == 0
+            and skip_header
+            and key in _NUMERIC_HEADER_FIELDS
+            and isinstance(val, str)
+        ):
+            val = _coerce_header_numeric(val, key)
+        elif isinstance(val, float) and not math.isfinite(val):
+            val = 0
         out[key] = val
 
     return out
@@ -3867,35 +2439,37 @@ function sanitizeBindingObject(rawObj) {
     return out;
 }
 
-function buildRepairCascadeChain(moeProfileId, boundedRepairMax, customTiers = DEFAULT_FLEET_CASCADE_TIERS) {
-    const activeTiers = Array.isArray(customTiers) && customTiers.length > 0
-        ? customTiers
-        : DEFAULT_FLEET_CASCADE_TIERS;
+function buildRepairCascadeChain(
+    moeProfileId,
+    boundedRepairMax,
+    customTiers = DEFAULT_FLEET_CASCADE_TIERS
+) {
+    const activeTiers =
+        Array.isArray(customTiers) && customTiers.length > 0
+            ? customTiers
+            : DEFAULT_FLEET_CASCADE_TIERS;
     const profile =
         (moeProfileId && Object.hasOwn(ONTOLOGY_MOE_PROFILES, moeProfileId)
             ? ONTOLOGY_MOE_PROFILES[moeProfileId]
             : null) || ONTOLOGY_MOE_PROFILES['cross-stack-schema-adapter'];
 
     const isCustomTiers = activeTiers !== DEFAULT_FLEET_CASCADE_TIERS;
-    const complexityScore = isCustomTiers
-        ? 0.2
-        : profile.recommendedCascadeTier === 'L2_HEAVY_MOE'
-          ? 0.6
-          : profile.recommendedCascadeTier === 'L3_FRONTIER_ARGON'
-            ? 0.95
-            : 0.2;
+    const complexityScore = resolveProfileComplexityScore(profile);
 
     const sel = selectCascadeTier({
         complexityScore,
         requiresTools: true,
         allowBurst: false,
-        allowFrontier: !isCustomTiers && profile.fallbackChain.includes('L3_FRONTIER_ARGON'),
+        allowFrontier:
+            profile.recommendedCascadeTier === 'L3_FRONTIER_ARGON' ||
+            (!isCustomTiers && profile.fallbackChain.includes('L3_FRONTIER_ARGON')),
         tiers: activeTiers,
     });
 
-    const baseTiers = sel.ok && sel.data.candidateChain.length > 0
-        ? sel.data.candidateChain
-        : activeTiers.filter((t) => !t.isBurst && !t.isFrontier);
+    const baseTiers =
+        sel.ok && sel.data.candidateChain.length > 0
+            ? sel.data.candidateChain
+            : activeTiers.filter((t) => !t.isBurst && !t.isFrontier);
 
     const schedule = [];
     for (let idx = 0; idx < boundedRepairMax; idx += 1) {
@@ -3911,11 +2485,22 @@ function buildRepairCascadeChain(moeProfileId, boundedRepairMax, customTiers = D
     return schedule;
 }
 
+function stripHeaderRowForTimeSeriesCheck(sample, skipHeaderRow) {
+    if (!skipHeaderRow) return sample;
+    if (Array.isArray(sample)) {
+        return sample.slice(1);
+    }
+    if (isPlainObject(sample) && Array.isArray(sample.rows)) {
+        return { ...sample, rows: sample.rows.slice(1) };
+    }
+    return sample;
+}
+
 /**
  * Synthesize a zero-upload cross-stack Hexagonal `binding` adapter (`binding.js`, `binding.ts`, or
- * `binding_adapter.py`), infer `$0` field-alias mappings & header-row settings from `localSample`,
- * and verify locally inside `tryBrickLocally` with `@krusch/toolkit/cascade` (`executeWithCascadeFallback`)
- * MoE `repairFn` escalation (`L1_FAST` `gemma4:e4b` -> `L2_HEAVY_MOE` `qwen3-coder-30b-moe:latest`) (`INV-LEGO-36`).
+ * `binding_adapter.py`), infer `$0` field-alias mappings and header-row settings from `localSample`,
+ * and verify locally inside `tryBrickLocally` across all 5 stacks (including `python-fastapi`)
+ * with `@krusch/toolkit/cascade` (`executeWithCascadeFallback`) MoE `repairFn` escalation (`INV-LEGO-36`, `BUG-01`, `BUG-02`).
  *
  * @param {object} [options={}]
  * @returns {Promise<ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>>}
@@ -3959,7 +2544,7 @@ export async function synthesizeBrickBinding(options = {}) {
         }
     }
 
-    const forbiddenOpt = hasForbiddenKeyRecursive(options);
+    const forbiddenOpt = hasForbiddenKeyRecursive(options, 24);
     if (forbiddenOpt) {
         return errorEnvelope(
             'ONTOLOGY_FORBIDDEN_KEY',
@@ -4027,16 +2612,72 @@ export async function synthesizeBrickBinding(options = {}) {
         consumesPorts: ontology.consumesPorts,
     });
 
+    const rawBindingSchema = bundle.blueprint?.bindingSchema;
+    let compiledBindingSchema = null;
+    if (rawBindingSchema !== undefined && rawBindingSchema !== null) {
+        if (
+            typeof rawBindingSchema.toJsonSchema === 'function' ||
+            typeof rawBindingSchema.safeParse === 'function'
+        ) {
+            try {
+                compiledBindingSchema = toJsonSchema(rawBindingSchema);
+            } catch {
+                compiledBindingSchema = null;
+            }
+        } else if (isPlainObject(rawBindingSchema)) {
+            compiledBindingSchema = rawBindingSchema;
+        }
+    }
+
+    const bindingProps = isPlainObject(compiledBindingSchema?.properties)
+        ? compiledBindingSchema.properties
+        : null;
+    const bindingForbidsAdditional =
+        compiledBindingSchema?.additionalProperties === false && bindingProps !== null;
+
+    const schemaDefaults = {};
+    if (bindingProps !== null) {
+        for (const [k, propSpec] of Object.entries(bindingProps)) {
+            if (!FORBIDDEN_KEYS.has(k) && isPlainObject(propSpec) && propSpec.default !== undefined) {
+                defineSafeProp(schemaDefaults, k, propSpec.default);
+            }
+        }
+    }
+
     const inferredSkipHeader = detectHeaderUnitRow(localSample);
+    const canInjectSkipHeader =
+        inferredSkipHeader &&
+        (!bindingForbidsAdditional || Object.hasOwn(bindingProps, 'skipHeaderRow'));
+
     let resolvedBinding = sanitizeBindingObject({
-        ...(inferredSkipHeader ? { skipHeaderRow: true } : {}),
+        ...schemaDefaults,
+        ...(canInjectSkipHeader ? { skipHeaderRow: true } : {}),
         ...bindingOverrides,
     });
+
+    const observedKeysSet = new Set();
+    for (const obj of collectSampleObjects(localSample)) {
+        for (const k of Object.keys(obj)) {
+            if (!FORBIDDEN_KEYS.has(k)) observedKeysSet.add(k);
+        }
+    }
+    const schemaFieldsSet = new Set(
+        Object.keys(schemaInfo.itemProperties).filter((k) => !FORBIDDEN_KEYS.has(k))
+    );
+    const consumedPortCanonicalSet = new Set();
+    for (const portRef of ontology.consumesPorts) {
+        const parsed = parsePortReference(portRef);
+        if (parsed && parsed.shared && Object.hasOwn(ONTOLOGY_DATA_PORTS, parsed.bareName)) {
+            for (const f of Object.keys(ONTOLOGY_DATA_PORTS[parsed.bareName].fieldAliases)) {
+                consumedPortCanonicalSet.add(f);
+            }
+        }
+    }
 
     let cascadeTierUsed = 'TIER_0_DETERMINISTIC';
     let localVerification = null;
 
-    if (localSample !== undefined && targetStack !== 'python-fastapi') {
+    if (localSample !== undefined) {
         const boundedRepairMax =
             Number.isInteger(maxRepairAttempts) && maxRepairAttempts >= 0
                 ? Math.min(maxRepairAttempts, 5)
@@ -4047,6 +2688,28 @@ export async function synthesizeBrickBinding(options = {}) {
             additionalProperties: schemaInfo.additionalProperties,
             skipHeaderRow: Boolean(resolvedBinding.skipHeaderRow),
         });
+
+        // Pre-check timeSeriesContract when no repairFn is supplied so NaN/Inf and non-monotonic
+        // timestamps surface deterministic TIMESERIES_INVARIANT_VIOLATION envelopes (`BUG-02`).
+        if (ontology.timeSeriesContract && typeof repairFn !== 'function') {
+            const tsSample = stripHeaderRowForTimeSeriesCheck(
+                adaptedSample,
+                Boolean(resolvedBinding.skipHeaderRow)
+            );
+            const tsCompatCheck = checkOntologyCompatibility({
+                bundle,
+                targetStack,
+                sampleData: tsSample,
+            });
+            if (!tsCompatCheck.ok) {
+                return errorEnvelope(
+                    tsCompatCheck.error.code,
+                    tsCompatCheck.error.message,
+                    tsCompatCheck.error.details ?? null,
+                    tool
+                );
+            }
+        }
 
         let tryRes = await tryBrickLocally({
             bundle,
@@ -4060,7 +2723,11 @@ export async function synthesizeBrickBinding(options = {}) {
         let cascadeAttempts = [];
 
         if (!tryRes.ok && typeof repairFn === 'function' && boundedRepairMax >= 1) {
-            const repairChain = buildRepairCascadeChain(ontology.moeProfile, boundedRepairMax, tiers);
+            const repairChain = buildRepairCascadeChain(
+                ontology.moeProfile,
+                boundedRepairMax,
+                tiers
+            );
             let forbiddenRepairKey = null;
 
             const cascadeExec = await executeWithCascadeFallback(
@@ -4085,16 +2752,25 @@ export async function synthesizeBrickBinding(options = {}) {
                         throw new Error('repairFn did not return a plain repair patch object');
                     }
 
-                    const badKey = hasForbiddenKeyRecursive(patch);
+                    const badKey = hasForbiddenKeyRecursive(patch, 24);
                     if (badKey) {
                         forbiddenRepairKey = badKey;
                         throw new Error(`Forbidden prototype key "${badKey}"`);
                     }
 
                     if (isPlainObject(patch.fieldMap)) {
+                        const normalizedPatchMap = normalizeExplicitFieldMapToCanonical({
+                            explicitFieldMap: patch.fieldMap,
+                            observedKeysSet,
+                            schemaFieldsSet,
+                            consumedPortCanonicalSet,
+                        });
                         const baseMap = patch.replaceFieldMap === true ? {} : resolvedFieldMap;
                         const mergedMap = {};
-                        for (const [k, v] of Object.entries({ ...baseMap, ...patch.fieldMap })) {
+                        for (const [k, v] of Object.entries({
+                            ...baseMap,
+                            ...normalizedPatchMap,
+                        })) {
                             if (
                                 !FORBIDDEN_KEYS.has(k) &&
                                 typeof v === 'string' &&
@@ -4140,7 +2816,8 @@ export async function synthesizeBrickBinding(options = {}) {
 
                     if (!tryRes.ok) {
                         throw new Error(
-                            tryRes.error?.message || `Verification failed on ${tier.canonicalTierId}`
+                            tryRes.error?.message ||
+                                `Verification failed on ${tier.canonicalTierId}`
                         );
                     }
 
@@ -4178,6 +2855,23 @@ export async function synthesizeBrickBinding(options = {}) {
         }
 
         if (!tryRes.ok) {
+            if (tryRes.error?.code === 'BINDING_SCHEMA_INVALID') {
+                return errorEnvelope(
+                    'BINDING_SCHEMA_INVALID',
+                    tryRes.error.message || 'Synthesized binding failed blueprint.bindingSchema validation',
+                    {
+                        brickId: bundle.brickId,
+                        targetStack,
+                        resolvedFieldMap,
+                        binding: resolvedBinding,
+                        repairAttemptsUsed,
+                        cascadeAttempts,
+                        ...(isPlainObject(tryRes.error.details) ? tryRes.error.details : {}),
+                    },
+                    tool
+                );
+            }
+
             return errorEnvelope(
                 'BINDING_VERIFICATION_FAILED',
                 `Failed to verify synthesized binding against local sample: ${tryRes.error?.message || 'sandbox verification failed'}`,
@@ -4194,6 +2888,26 @@ export async function synthesizeBrickBinding(options = {}) {
             );
         }
 
+        if (ontology.timeSeriesContract) {
+            const tsSampleAfterVerify = stripHeaderRowForTimeSeriesCheck(
+                adaptedSample,
+                Boolean(resolvedBinding.skipHeaderRow)
+            );
+            const tsPostCompat = checkOntologyCompatibility({
+                bundle,
+                targetStack,
+                sampleData: tsSampleAfterVerify,
+            });
+            if (!tsPostCompat.ok) {
+                return errorEnvelope(
+                    tsPostCompat.error.code,
+                    tsPostCompat.error.message,
+                    tsPostCompat.error.details ?? null,
+                    tool
+                );
+            }
+        }
+
         localVerification = {
             verified: true,
             attempts: repairAttemptsUsed + 1,
@@ -4205,25 +2919,58 @@ export async function synthesizeBrickBinding(options = {}) {
         };
     }
 
-    const adapterSource =
+    if (rawBindingSchema !== undefined && rawBindingSchema !== null) {
+        const bindSchemaRes = validateSchema(rawBindingSchema, resolvedBinding, {
+            stripUnknown: false,
+            tool,
+        });
+        if (!bindSchemaRes.ok) {
+            return errorEnvelope(
+                'BINDING_SCHEMA_INVALID',
+                `Synthesized binding failed blueprint.bindingSchema validation: ${bindSchemaRes.error.message}`,
+                bindSchemaRes.error.details ?? null,
+                tool
+            );
+        }
+    }
+
+    const localToCanonicalFieldMap = buildLocalToCanonicalFieldMap(resolvedFieldMap);
+
+    const rawAdapterSource =
         targetStack === 'python-fastapi'
             ? renderPythonFastApiAdapterSource({
                   brickId: bundle.brickId,
                   sourceHash: bundle.lineage.sourceHash,
                   fieldMap: resolvedFieldMap,
+                  localToCanonicalFieldMap,
                   bindingConfig: resolvedBinding,
-                  schemaProperties: schemaInfo.itemProperties,
-                  additionalProperties: schemaInfo.additionalProperties,
+                  schemaInfo,
               })
             : renderJsOrTsAdapterSource({
                   brickId: bundle.brickId,
                   sourceHash: bundle.lineage.sourceHash,
                   targetStack,
+                  exportName: bundle.blueprint?.exportName || 'default',
+                  brickLanguage: bundle.blueprint?.language || 'js',
                   fieldMap: resolvedFieldMap,
+                  localToCanonicalFieldMap,
                   bindingConfig: resolvedBinding,
-                  schemaProperties: schemaInfo.itemProperties,
-                  additionalProperties: schemaInfo.additionalProperties,
+                  schemaInfo,
               });
+
+    const adapterSource = scrubSensitiveText(rawAdapterSource, {
+        redactEmails: true,
+        redactPaths: true,
+        redactPrivateNetwork: true,
+    });
+    const pythonAdapterSource =
+        targetStack === 'python-fastapi'
+            ? scrubSensitiveText(rawAdapterSource, {
+                  redactEmails: true,
+                  redactPaths: true,
+                  redactPrivateNetwork: true,
+              })
+            : null;
 
     return okEnvelope(
         tool,
@@ -4235,8 +2982,9 @@ export async function synthesizeBrickBinding(options = {}) {
             bridgeMode,
             adapterFileName,
             adapterSource,
-            pythonAdapterSource: targetStack === 'python-fastapi' ? adapterSource : null,
+            pythonAdapterSource,
             resolvedFieldMap,
+            localToCanonicalFieldMap,
             binding: resolvedBinding,
             localVerification,
             cascadeTierUsed,

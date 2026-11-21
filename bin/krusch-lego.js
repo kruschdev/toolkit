@@ -177,7 +177,9 @@ function parseCliArgs(argv = []) {
         asOf: '',
         sample: '',
         authTokens: [],
-        corsOrigins: []
+        corsOrigins: [],
+        unknownFlags: [],
+        missingValueFlags: []
     };
 
     const stringFlagMap = {
@@ -204,6 +206,22 @@ function parseCliArgs(argv = []) {
         '--sample': 'sample'
     };
 
+    const consumeNextArgValue = (flagToken, idx) => {
+        if (idx + 1 >= argv.length) {
+            flags.missingValueFlags.push(flagToken);
+            return { nextIdx: idx, value: '' };
+        }
+        const nextRaw = String(argv[idx + 1] ?? '');
+        if (
+            nextRaw.startsWith('--') ||
+            (nextRaw.startsWith('-') && nextRaw.length > 1 && !/^-\d/.test(nextRaw) && !nextRaw.startsWith('-{') && !nextRaw.startsWith('-['))
+        ) {
+            flags.missingValueFlags.push(flagToken);
+            return { nextIdx: idx, value: '' };
+        }
+        return { nextIdx: idx + 1, value: nextRaw.trim() };
+    };
+
     for (let i = 0; i < argv.length; i++) {
         const token = String(argv[i] ?? '');
         if (!token.startsWith('-')) {
@@ -222,51 +240,100 @@ function parseCliArgs(argv = []) {
         } else if (token === '--help' || token === '-h') {
             flags.help = true;
         } else if (token === '--runtime') {
-            flags.runtime = String(argv[++i] ?? '').trim();
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            flags.runtime = c.value;
         } else if (token.startsWith('--runtime=')) {
             flags.runtime = token.slice('--runtime='.length).trim();
         } else if (token === '--name') {
-            flags.name = String(argv[++i] ?? '').trim();
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            flags.name = c.value;
         } else if (token.startsWith('--name=')) {
             flags.name = token.slice('--name='.length).trim();
         } else if (token === '--port') {
-            flags.port = Number(argv[++i]);
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            if (c.value) flags.port = Number(c.value);
         } else if (token.startsWith('--port=')) {
             flags.port = Number(token.slice('--port='.length));
         } else if (token === '--min-projects') {
-            flags.minProjects = Number(argv[++i]);
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            if (c.value) flags.minProjects = Number(c.value);
         } else if (token.startsWith('--min-projects=')) {
             flags.minProjects = Number(token.slice('--min-projects='.length));
         } else if (token === '--expires-days') {
-            flags.expiresDays = Number(argv[++i]);
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            if (c.value) flags.expiresDays = Number(c.value);
         } else if (token.startsWith('--expires-days=')) {
             flags.expiresDays = Number(token.slice('--expires-days='.length));
         } else if (token === '--auth-token') {
-            const tok = String(argv[++i] ?? '').trim();
-            if (tok) flags.authTokens.push(tok);
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            if (c.value) flags.authTokens.push(c.value);
         } else if (token.startsWith('--auth-token=')) {
             const tok = token.slice('--auth-token='.length).trim();
             if (tok) flags.authTokens.push(tok);
         } else if (token === '--cors-origin') {
-            const orig = String(argv[++i] ?? '').trim();
-            if (orig) flags.corsOrigins.push(orig);
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            if (c.value) flags.corsOrigins.push(c.value);
         } else if (token.startsWith('--cors-origin=')) {
             const orig = token.slice('--cors-origin='.length).trim();
             if (orig) flags.corsOrigins.push(orig);
         } else if (Object.hasOwn(stringFlagMap, token)) {
-            flags[stringFlagMap[token]] = String(argv[++i] ?? '').trim();
+            const c = consumeNextArgValue(token, i);
+            i = c.nextIdx;
+            flags[stringFlagMap[token]] = c.value;
         } else {
             const eqIdx = token.indexOf('=');
             if (eqIdx > 0) {
                 const prefix = token.slice(0, eqIdx);
                 if (Object.hasOwn(stringFlagMap, prefix)) {
                     flags[stringFlagMap[prefix]] = token.slice(eqIdx + 1).trim();
+                    continue;
                 }
             }
+            flags.unknownFlags.push(token);
         }
     }
 
     return { positionals, flags };
+}
+
+function readJsonFileOrInline(rawValue, { allowInline = false, label = 'JSON input' } = {}) {
+    const clean = typeof rawValue === 'string' ? rawValue.trim() : '';
+    if (!clean) {
+        return { ok: false, code: 'MISSING_JSON_INPUT', message: `${label} is required` };
+    }
+    const candidateAbs = path.resolve(clean);
+    let stat = null;
+    try {
+        stat = fs.statSync(candidateAbs);
+    } catch {
+        stat = null;
+    }
+    if (stat) {
+        if (!stat.isFile()) {
+            return { ok: false, code: 'INVALID_FILE_PATH', message: `${label} path is not a regular file: ${candidateAbs}` };
+        }
+        try {
+            const text = fs.readFileSync(candidateAbs, 'utf8');
+            return { ok: true, value: JSON.parse(text) };
+        } catch (err) {
+            return { ok: false, code: 'INVALID_JSON', message: `Failed to parse ${label} file "${candidateAbs}": ${err.message}` };
+        }
+    }
+    if (allowInline && (clean.startsWith('{') || clean.startsWith('[') || clean.startsWith('"') || clean === 'null' || clean === 'true' || clean === 'false' || /^-?\d/.test(clean))) {
+        try {
+            return { ok: true, value: JSON.parse(clean) };
+        } catch (err) {
+            return { ok: false, code: 'INVALID_JSON', message: `Failed to parse inline ${label}: ${err.message}` };
+        }
+    }
+    return { ok: false, code: 'ENOENT', message: `${label} file not found: ${candidateAbs}` };
 }
 
 function collectAuditFiles(targetPath) {
@@ -409,6 +476,26 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         });
         emitResponse(payload, flags.json, helpLines, writeOut, writeErr);
         return { exitCode: 0, payload };
+    }
+
+    if (flags.missingValueFlags.length > 0) {
+        const payload = errOut(
+            'MISSING_FLAG_VALUE',
+            `Missing argument value for flag(s): ${flags.missingValueFlags.join(', ')}`,
+            { flags: flags.missingValueFlags }
+        );
+        emitResponse(payload, flags.json, [], writeOut, writeErr);
+        return { exitCode: 1, payload };
+    }
+
+    if (flags.unknownFlags.length > 0) {
+        const payload = errOut(
+            'UNKNOWN_FLAG',
+            `Unknown CLI flag(s): ${flags.unknownFlags.join(', ')}`,
+            { flags: flags.unknownFlags }
+        );
+        emitResponse(payload, flags.json, [], writeOut, writeErr);
+        return { exitCode: 1, payload };
     }
 
     if (command === 'list') {
@@ -755,6 +842,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             } finally {
                 store.close();
             }
+            if (published && !published.ok) {
+                const payload = errOut(
+                    published.error?.code || 'PUBLISH_FAILED',
+                    published.error?.message || 'Failed to publish sealed brick into --db store',
+                    published.error?.details ?? null
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
         }
         const payload = okOut(sealRes.summary, {
             ...sealRes.data,
@@ -781,13 +877,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const bundleAbs = path.resolve(bundlePathRaw);
-        if (!fs.existsSync(bundleAbs)) {
-            const payload = errOut('ENOENT', `Bundle file not found: ${bundleAbs}`);
+        const bundleParsed = readJsonFileOrInline(bundlePathRaw, { allowInline: false, label: 'Bundle' });
+        if (!bundleParsed.ok) {
+            const payload = errOut(bundleParsed.code, bundleParsed.message);
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const bundle = JSON.parse(fs.readFileSync(bundleAbs, 'utf8'));
+        const bundle = bundleParsed.value;
         const trustedPublicKeyPem = flags.pubKey ? fs.readFileSync(path.resolve(flags.pubKey), 'utf8') : null;
         const verifyRes = verifyBrickBundle(bundle, { trustedPublicKeyPem });
         if (!verifyRes.ok) {
@@ -820,15 +916,30 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const bundle = JSON.parse(fs.readFileSync(path.resolve(bundlePathRaw), 'utf8'));
-        const sampleInput = fs.existsSync(path.resolve(flags.input))
-            ? JSON.parse(fs.readFileSync(path.resolve(flags.input), 'utf8'))
-            : JSON.parse(flags.input);
-        const binding = flags.binding
-            ? fs.existsSync(path.resolve(flags.binding))
-                ? JSON.parse(fs.readFileSync(path.resolve(flags.binding), 'utf8'))
-                : JSON.parse(flags.binding)
-            : {};
+        const bundleParsed = readJsonFileOrInline(bundlePathRaw, { allowInline: false, label: 'Bundle' });
+        if (!bundleParsed.ok) {
+            const payload = errOut(bundleParsed.code, bundleParsed.message);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        const inputParsed = readJsonFileOrInline(flags.input, { allowInline: true, label: '--input' });
+        if (!inputParsed.ok) {
+            const payload = errOut(inputParsed.code, inputParsed.message);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        let binding = {};
+        if (flags.binding) {
+            const bindingParsed = readJsonFileOrInline(flags.binding, { allowInline: true, label: '--binding' });
+            if (!bindingParsed.ok) {
+                const payload = errOut(bindingParsed.code, bindingParsed.message);
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            binding = bindingParsed.value;
+        }
+        const bundle = bundleParsed.value;
+        const sampleInput = inputParsed.value;
         const tryRes = await tryBrickLocally({ bundle, binding, sampleInput });
         if (!tryRes.ok) {
             const payload = errOut(
@@ -860,21 +971,46 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const bundle = JSON.parse(fs.readFileSync(path.resolve(bundlePathRaw), 'utf8'));
+        const bundleParsed = readJsonFileOrInline(bundlePathRaw, { allowInline: false, label: 'Bundle' });
+        if (!bundleParsed.ok) {
+            const payload = errOut(bundleParsed.code, bundleParsed.message);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        const bundle = bundleParsed.value;
         const bindingSource =
             flags.binding && fs.existsSync(path.resolve(flags.binding))
                 ? fs.readFileSync(path.resolve(flags.binding), 'utf8')
                 : null;
         let localSample = undefined;
         if (flags.sample) {
-            try {
-                localSample = fs.existsSync(path.resolve(flags.sample))
-                    ? JSON.parse(fs.readFileSync(path.resolve(flags.sample), 'utf8'))
-                    : JSON.parse(flags.sample);
-            } catch (err) {
-                const payload = errOut('INVALID_SAMPLE_JSON', `Failed to parse --sample JSON: ${err.message}`);
+            const sampleParsed = readJsonFileOrInline(flags.sample, { allowInline: true, label: '--sample' });
+            if (!sampleParsed.ok) {
+                const payload = errOut('INVALID_SAMPLE_JSON', sampleParsed.message);
                 emitResponse(payload, flags.json, [], writeOut, writeErr);
                 return { exitCode: 1, payload };
+            }
+            localSample = sampleParsed.value;
+        }
+        if (flags.db && flags.by) {
+            const preStore = createBrickExchangeStore({ dbPath: path.resolve(flags.db) });
+            try {
+                const preVis = preStore.getVisibleBrick({
+                    viewerId: flags.by,
+                    brickId: bundle.brickId,
+                    sourceHash: bundle.lineage?.sourceHash || null
+                });
+                if (!preVis.ok) {
+                    const payload = errOut(
+                        preVis.error?.code || 'ACCESS_DENIED',
+                        preVis.error?.message || 'Brick access denied in --db store',
+                        preVis.error?.details ?? null
+                    );
+                    emitResponse(payload, flags.json, [], writeOut, writeErr);
+                    return { exitCode: 1, payload };
+                }
+            } finally {
+                preStore.close();
             }
         }
         const adoptRes = await adoptBrickIntoRepo({
@@ -904,10 +1040,20 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                     brickId: bundle.brickId,
                     sourceHash: bundle.lineage.sourceHash,
                     grantId: flags.grant || null,
+                    bindingHash: adoptRes.data.bindingHash || '',
                     localChecksPassed: true
                 });
             } finally {
                 store.close();
+            }
+            if (ledgerRecord && !ledgerRecord.ok) {
+                const payload = errOut(
+                    ledgerRecord.error?.code || 'RECORD_ADOPTION_FAILED',
+                    ledgerRecord.error?.message || 'Failed to record adoption in --db store',
+                    ledgerRecord.error?.details ?? null
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
             }
         }
         const payload = okOut(adoptRes.summary, {
@@ -1086,7 +1232,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             corsOrigins,
             authTokens
         });
-        attachGracefulShutdown(server, { onShutdown: () => store.close() });
+        attachGracefulShutdown(server, [() => store.close()]);
         await new Promise((resolve) => server.listen(listenPort, '127.0.0.1', resolve));
         const addr = server.address();
         const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
@@ -1141,7 +1287,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (command === 'fanout') {
         const tasksJsonPath = positionals[1] || '';
         const repoDir = positionals[2] || process.cwd();
-        if (!tasksJsonPath || !fs.existsSync(path.resolve(tasksJsonPath))) {
+        if (!tasksJsonPath) {
             const payload = errOut(
                 'MISSING_ARGS',
                 'Usage: krusch-lego fanout <tasksJsonPath> [repoDir] [--json]'
@@ -1149,7 +1295,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const parsed = JSON.parse(fs.readFileSync(path.resolve(tasksJsonPath), 'utf8'));
+        const tasksParsed = readJsonFileOrInline(tasksJsonPath, { allowInline: false, label: 'Tasks JSON' });
+        if (!tasksParsed.ok) {
+            const payload = errOut(tasksParsed.code, tasksParsed.message);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        const parsed = tasksParsed.value;
         const tasks = Array.isArray(parsed) ? parsed : parsed.tasks || [];
         const protectedFiles = Array.isArray(parsed?.protectedFiles) ? parsed.protectedFiles : [];
         const res = planAgentFanOut({
@@ -1199,19 +1351,31 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
         if (sub === 'check') {
             const bundlePathRaw = positionals[2] || '';
-            if (!bundlePathRaw || !fs.existsSync(path.resolve(bundlePathRaw))) {
+            if (!bundlePathRaw) {
                 const payload = errOut(
                     'MISSING_BUNDLE',
-                    'Usage: krusch-lego ontology check <bundlePath> [--stack <stackSlug>] [--channel <channelId>] [--sample <jsonPath>] [--json]'
+                    'Usage: krusch-lego ontology check <bundlePath> [--stack <stackSlug>] [--channel <channelId>] [--sample <jsonPathOrInline>] [--json]'
                 );
                 emitResponse(payload, flags.json, [], writeOut, writeErr);
                 return { exitCode: 1, payload };
             }
-            const bundle = JSON.parse(fs.readFileSync(path.resolve(bundlePathRaw), 'utf8'));
-            const sampleData =
-                flags.sample && fs.existsSync(path.resolve(flags.sample))
-                    ? JSON.parse(fs.readFileSync(path.resolve(flags.sample), 'utf8'))
-                    : undefined;
+            const bundleParsed = readJsonFileOrInline(bundlePathRaw, { allowInline: false, label: 'Bundle' });
+            if (!bundleParsed.ok) {
+                const payload = errOut(bundleParsed.code, bundleParsed.message);
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            let sampleData = undefined;
+            if (flags.sample) {
+                const sampleParsed = readJsonFileOrInline(flags.sample, { allowInline: true, label: '--sample' });
+                if (!sampleParsed.ok) {
+                    const payload = errOut(sampleParsed.code, sampleParsed.message);
+                    emitResponse(payload, flags.json, [], writeOut, writeErr);
+                    return { exitCode: 1, payload };
+                }
+                sampleData = sampleParsed.value;
+            }
+            const bundle = bundleParsed.value;
             const res = checkOntologyCompatibility({
                 bundle,
                 targetStack: flags.stack || 'node-esm',
@@ -1270,20 +1434,32 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
         if (sub === 'bind') {
             const bundlePathRaw = positionals[2] || '';
-            if (!bundlePathRaw || !fs.existsSync(path.resolve(bundlePathRaw))) {
+            if (!bundlePathRaw) {
                 const payload = errOut(
                     'MISSING_BUNDLE',
-                    'Usage: krusch-lego ontology bind <bundlePath> [--stack <stackSlug>] [--sample <jsonPath>] [--out <adapterPath>] [--json]'
+                    'Usage: krusch-lego ontology bind <bundlePath> [--stack <stackSlug>] [--sample <jsonPathOrInline>] [--out <adapterPath>] [--json]'
                 );
                 emitResponse(payload, flags.json, [], writeOut, writeErr);
                 return { exitCode: 1, payload };
             }
-            const bundle = JSON.parse(fs.readFileSync(path.resolve(bundlePathRaw), 'utf8'));
-            const samplePath = flags.sample || flags.input || '';
-            const localSample =
-                samplePath && fs.existsSync(path.resolve(samplePath))
-                    ? JSON.parse(fs.readFileSync(path.resolve(samplePath), 'utf8'))
-                    : undefined;
+            const bundleParsed = readJsonFileOrInline(bundlePathRaw, { allowInline: false, label: 'Bundle' });
+            if (!bundleParsed.ok) {
+                const payload = errOut(bundleParsed.code, bundleParsed.message);
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            const sampleRaw = flags.sample || flags.input || '';
+            let localSample = undefined;
+            if (sampleRaw) {
+                const sampleParsed = readJsonFileOrInline(sampleRaw, { allowInline: true, label: '--sample' });
+                if (!sampleParsed.ok) {
+                    const payload = errOut(sampleParsed.code, sampleParsed.message);
+                    emitResponse(payload, flags.json, [], writeOut, writeErr);
+                    return { exitCode: 1, payload };
+                }
+                localSample = sampleParsed.value;
+            }
+            const bundle = bundleParsed.value;
             const res = await synthesizeBrickBinding({
                 bundle,
                 targetStack: flags.stack || 'node-esm',

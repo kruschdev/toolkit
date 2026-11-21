@@ -155,8 +155,14 @@ export async function sealBrick(options = {}) {
     } = options;
 
     let effectiveBlueprint = blueprint;
-    if (ontology && typeof ontology === 'object' && blueprint && typeof blueprint === 'object') {
-        const normRes = normalizeBrickOntologyMetadata(ontology, { source, blueprint });
+    const rawOntologyInput =
+        ontology && typeof ontology === 'object'
+            ? { ...(blueprint?.ontology && typeof blueprint.ontology === 'object' ? blueprint.ontology : {}), ...ontology }
+            : blueprint?.ontology && typeof blueprint.ontology === 'object'
+              ? blueprint.ontology
+              : null;
+    if (rawOntologyInput && blueprint && typeof blueprint === 'object') {
+        const normRes = normalizeBrickOntologyMetadata(rawOntologyInput, { source, blueprint });
         if (!normRes.ok) {
             return normRes;
         }

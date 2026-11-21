@@ -994,13 +994,13 @@ test('9. Security & Ontology Hardening Regressions (SEC-02, SEC-04, SEC-06, ARCH
     assert.equal(injectedVerify.ok, false);
     assert.equal(injectedVerify.error.code, 'TAMPERED_ONTOLOGY');
 
-    // extractRawOntologyFromBundle ignores unsigned top-level bundle.ontology on sealed bundles
+    // SEC-08: checkOntologyCompatibility verifies sealed bundles fail-closed on tampered top-level bundle.ontology
     const compatShadowCheck = checkOntologyCompatibility({
         bundle: topMutatedBundle,
         targetStack: 'cloudflare-edge',
     });
-    assert.equal(compatShadowCheck.ok, true);
-    assert.deepEqual(compatShadowCheck.data.ontology.producesPorts, ['audit_record']);
+    assert.equal(compatShadowCheck.ok, false);
+    assert.equal(compatShadowCheck.error.code, 'TAMPERED_ONTOLOGY');
 
     // 2. ARCH-01: Unscoped opaque port isolation ('channel_id' cannot bridge without explicit <ns>:<port>)
     assert.equal(arePortsCompatible('channel_id', 'channel_id'), false);
@@ -1261,4 +1261,226 @@ test('9. Security & Ontology Hardening Regressions (SEC-02, SEC-04, SEC-06, ARCH
     assert.equal(inboxCli.exitCode, 0);
     const expectedPrefix = directSealWithOnt.data.bundle.lineage.sourceHash.slice(0, 8);
     assert.ok(inboxLines.some((l) => l.includes(`@${expectedPrefix}`) && l.includes('[scoped-grant]')));
+});
+
+test('Wave 10.1 Hardening: SEC-01 port-bridge RCE block, SEC-02 lexer desync, SEC-04 metadataHash/stripped ontology, SEC-06/07 hub/store ACLs, BUG-01/02 Python+3-Chair, BUG-05/06 ledger/CLI', async (t) => {
+    const {
+        executeInBrickSandbox,
+        verifyBrickBundle,
+        sealBrick,
+        createBrickExchangeStore,
+        createBrickExchangeServer,
+    } = await import('./brick-exchange.js');
+    const { THREE_CHAIR_BANDIT_TIERS } = await import('./cascade.js');
+    const { runCli } = await import('./bin/krusch-lego.js');
+    const os = await import('node:os');
+
+    // 1. SEC-01: Host-realm Function escape via TextEncoder.constructor & capability-port constructor fails closed
+    const rceTextEncoder = await executeInBrickSandbox({
+        source: 'export default (x, b) => ({ pid: TextEncoder.constructor("return process")().pid, echo: b.ping(x) });',
+        input: 7,
+        binding: { ping: (v) => v + 1 },
+    });
+    assert.equal(rceTextEncoder.ok, false);
+
+    const rcePortFn = await executeInBrickSandbox({
+        source: 'export default (x, b) => b.ping["con" + "structor"]("return process")().pid;',
+        input: 7,
+        binding: { ping: (v) => v + 1 },
+    });
+    assert.equal(rcePortFn.ok, false);
+
+    // Valid capability-port function still executes cleanly inside the isolated child worker
+    const cleanPortExec = await executeInBrickSandbox({
+        source: 'export default (x, b) => ({ doubled: b.mul(x.n) });',
+        input: { n: 21 },
+        binding: { mul: (v) => v * 2 },
+    });
+    assert.equal(cleanPortExec.ok, true);
+    assert.deepEqual(cleanPortExec.data.output, { doubled: 42 });
+
+    // 2. SEC-02 & SEC-08: Control-header regex comment desync & escaped specifiers cannot hide host I/O
+    const sneakyCode = 'export default (x) => { if (true) /\\/*/.test(""); const e = process.env; /* */ return x; };';
+    assert.equal(isWebStandardPureSource(sneakyCode).pure, false);
+    assert.equal(isWebStandardPureSource('import fs from "\\u006eode:fs"; export default (x) => x;').pure, false);
+    assert.equal(
+        normalizeBrickOntologyMetadata(
+            { stacks: ['cloudflare-edge'] },
+            { source: 'export default (s) => Buffer.from(s).toString("hex");' }
+        ).ok,
+        false
+    );
+
+    // 3. SEC-04: Mutating capabilities/brickClass fails verifyBrickBundle via lineage.metadataHash
+    const sealedBundle = await buildSealedTelemetryBrick();
+    assert.equal(typeof sealedBundle.lineage.metadataHash, 'string');
+
+    const mutatedCaps = JSON.parse(JSON.stringify(sealedBundle));
+    mutatedCaps.capabilities.push('@krusch/toolkit/webhooks');
+    assert.equal(verifyBrickBundle(mutatedCaps).ok, false);
+
+    // 4. BUG-01 & BUG-02: THREE_CHAIR_BANDIT_TIERS preserves complexityScore (0.6 -> 2nd Chair -> 1st Chair) & Python binding verifies + coerces int/isfinite
+    const ledgerSeal = await sealBrick({
+        orgId: 'org-alpha',
+        authorId: 'alice',
+        blueprint: {
+            id: 'minor-unit-ledger',
+            inputSchema: {
+                type: 'object',
+                required: ['gross', 'currency'],
+                properties: {
+                    gross: { type: 'integer' },
+                    currency: { type: 'string' },
+                },
+            },
+            outputSchema: { type: 'object' },
+            ontology: {
+                consumesPorts: ['ledger_event'],
+                producesPorts: ['audit_record'],
+                moeProfile: 'financial-integer-ledger',
+            },
+        },
+        source: 'export default (x) => { if (!x || !Number.isInteger(x.gross) || !x.currency) throw new Error("bad"); return { ok: true, gross: x.gross }; };',
+        positiveChecks: [{ name: 'ok', input: { gross: -250, currency: 'USD' }, expectedOutput: { ok: true, gross: -250 } }],
+        faultChecks: [{ name: 'bad', input: { gross: 1.5, currency: 'USD' }, expectThrow: true }],
+    });
+    assert.equal(ledgerSeal.ok, true);
+
+    // SEC-04: Stripping top-level bundle.ontology from an ontology-attested brick fails closed with TAMPERED_ONTOLOGY
+    const strippedOnt = JSON.parse(JSON.stringify(ledgerSeal.data.bundle));
+    delete strippedOnt.ontology;
+    assert.equal(verifyBrickBundle(strippedOnt).ok, false);
+
+    const seenThreeChair = [];
+    const pyRepairRes = await synthesizeBrickBinding({
+        bundle: ledgerSeal.data.bundle,
+        targetStack: 'python-fastapi',
+        tiers: THREE_CHAIR_BANDIT_TIERS,
+        localSample: { weird_cents_col: -500, weird_ccy_col: 'USD' },
+        repairFn: async ({ tierId, model }) => {
+            seenThreeChair.push({ tierId, model });
+            return {
+                fieldMap: { gross: 'weird_cents_col', currency: 'weird_ccy_col' },
+            };
+        },
+    });
+    assert.equal(pyRepairRes.ok, true);
+    assert.equal(seenThreeChair.length, 1);
+    assert.equal(seenThreeChair[0].model, 'qwen3-coder-30b-moe:latest');
+    assert.equal(pyRepairRes.data.localVerification.verified, true);
+
+    // 5. SEC-06, SEC-07, BUG-05 & BUG-06: Store BRICK_ORG_CONFLICT, idempotent revoke, lone surrogate guard, Hub falsy token + nowMs strip, and CLI validation
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'brick-w101-'));
+    let server = null;
+    let store = null;
+    t.after(async () => {
+        if (server) await new Promise((resolve) => server.close(resolve));
+        if (store) store.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    let fakeNow = Date.parse('2026-11-21T12:00:00Z');
+    store = createBrickExchangeStore({
+        dbPath: path.join(tmpRoot, 'w101.db'),
+        nowFn: () => fakeNow,
+    });
+    store.upsertOrg({ id: 'org-alpha', name: 'Alpha', participating: true, peers: ['org-beta'], publishers: ['alice'], exporters: ['alice'] });
+    store.upsertOrg({ id: 'org-beta', name: 'Beta', participating: true, peers: ['org-alpha'], receivers: ['bob'] });
+    store.upsertOrg({ id: 'org-gamma', name: 'Gamma', participating: true, publishers: ['mallory'] });
+    store.upsertMember({ id: 'alice', name: 'Alice', orgId: 'org-alpha', publisher: true, exporter: true, eligible: true });
+    store.upsertMember({ id: 'bob', name: 'Bob', orgId: 'org-beta', eligible: true, receiveMode: 'federated' });
+    store.upsertMember({ id: 'mallory', name: 'Mallory', orgId: 'org-gamma', publisher: true, eligible: true });
+
+    assert.equal(store.publishSealedBrick(ledgerSeal.data.bundle, { actorId: 'alice' }).ok, true);
+
+    // SEC-06: Mallory sealing identical brickId under org-gamma cannot overwrite org-alpha's brick
+    const malloryCopy = await sealBrick({
+        orgId: 'org-gamma',
+        authorId: 'mallory',
+        blueprint: ledgerSeal.data.bundle.blueprint,
+        source: ledgerSeal.data.bundle.source,
+        positiveChecks: [{ name: 'ok', input: { gross: 100, currency: 'USD' }, expectedOutput: { ok: true, gross: 100 } }],
+        faultChecks: [{ name: 'bad', input: null, expectThrow: true }],
+    });
+    assert.equal(malloryCopy.ok, true);
+    const conflictPub = store.publishSealedBrick(malloryCopy.data.bundle, { actorId: 'mallory' });
+    assert.equal(conflictPub.ok, false);
+    assert.equal(conflictPub.error.code, 'BRICK_ORG_CONFLICT');
+
+    // BUG-05: Lone UTF-16 surrogate in bindingHash rejected with 0 phantom rows
+    const badUnicodeAdopt = await store.recordAdoption({
+        userId: 'alice',
+        brickId: 'minor-unit-ledger',
+        bindingHash: 'bad_\ud800_hash',
+    });
+    assert.equal(badUnicodeAdopt.ok, false);
+    assert.equal(store.listAdoptions().length, 0);
+
+    // Issue grant expiring at +60s, advance clock past expiry, verify HTTP POST /api/ontology/compose strips forged past nowMs
+    const shortGrant = store.issueGrant({
+        issuerId: 'alice',
+        brickId: 'minor-unit-ledger',
+        scope: 'federated',
+        recipients: ['bob'],
+        expiresAt: new Date(fakeNow + 60_000).toISOString(),
+    });
+    assert.equal(shortGrant.ok, true);
+
+    fakeNow += 120_000; // Grant is now expired!
+
+    server = createBrickExchangeServer({
+        store,
+        allowedWorkspaceRoot: tmpRoot,
+        authTokens: {
+            'tok-bob': 'bob',
+            'tok-disabled': false,
+        },
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const hubUrl = `http://127.0.0.1:${port}`;
+
+    // SEC-07: Disabled falsy token cannot authenticate or impersonate X-Brick-Viewer
+    const disabledTokRes = await fetch(`${hubUrl}/api/grants`, {
+        headers: { Authorization: 'Bearer tok-disabled', 'X-Brick-Viewer': 'alice' },
+    });
+    assert.equal(disabledTokRes.status, 401);
+
+    // SEC-07: Forged past nowMs in HTTP body is stripped -> expired grant returns 0 bricks
+    const forgedNowCompose = await (
+        await fetch(`${hubUrl}/api/ontology/compose`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-bob' },
+            body: JSON.stringify({
+                targetStack: 'node-esm',
+                nowMs: Date.parse('2026-11-21T12:00:10Z'),
+            }),
+        })
+    ).json();
+    assert.equal(forgedNowCompose.ok, true);
+    assert.equal(forgedNowCompose.data.directMatches.length, 0);
+
+    // BUG-05: Idempotent revokeGrant appends only 1 audit event across 2 calls
+    const rev1 = store.revokeGrant({ actorId: 'alice', grantId: shortGrant.data.grant.id });
+    assert.equal(rev1.ok, true);
+    const rev2 = store.revokeGrant({ actorId: 'alice', grantId: shortGrant.data.grant.id });
+    assert.equal(rev2.ok, true);
+    assert.equal(rev2.data.grant.revokedAt, rev1.data.grant.revokedAt);
+    assert.equal(store.verifyLedger().ok, true);
+
+    // BUG-06 & BUG-07: CLI rejects unknown flags and missing --sample files with exitCode 1
+    const unknownFlagCli = await runCli(['ontology', 'inspect', '--bogus-flag'], {
+        stdout: () => {},
+        stderr: () => {},
+    });
+    assert.equal(unknownFlagCli.exitCode, 1);
+    assert.equal(unknownFlagCli.payload.error.code, 'UNKNOWN_FLAG');
+
+    const bundlePath = path.join(tmpRoot, 'ledger.bundle.json');
+    fs.writeFileSync(bundlePath, JSON.stringify(ledgerSeal.data.bundle), 'utf8');
+    const missingSampleCli = await runCli(
+        ['ontology', 'check', bundlePath, '--sample', path.join(tmpRoot, 'does-not-exist.json')],
+        { stdout: () => {}, stderr: () => {} }
+    );
+    assert.equal(missingSampleCli.exitCode, 1);
 });

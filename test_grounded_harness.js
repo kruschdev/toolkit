@@ -434,4 +434,128 @@ describe('@krusch/toolkit/grounded-harness — Scale-Aware & Low-Tool-Call Harne
     compiledBilling.parameters.required.push('mutated_field');
     assert.deepEqual(catalog[9].inputSchema.required, ['customerId']);
   });
+
+  test('createGroundedHarnessLoop reconciles UNKNOWN_COMMIT across fault-injected Lost-ACK vs. Lost-Request & intervening mutations', () => {
+    const remoteState = {
+      inv_ack: { paid: false, writes: 0 },
+      inv_req: { paid: false, writes: 0 }
+    };
+
+    const loop = createGroundedHarnessLoop({
+      model: 'gemini-4-argon',
+      fileDigests: { 'ledger.json': 'sha_v1' }
+    });
+
+    // 1. Pre-read caches { paid: false }
+    const r0 = loop.interceptToolCall('get_invoice', { id: 'inv_ack' }, { isMutating: false });
+    assert.equal(r0.data.allowed, true);
+    loop.recordToolOutcome(r0.data.callSignature, {
+      ok: true,
+      preview: JSON.stringify(remoteState.inv_ack),
+      isMutating: false
+    });
+
+    // 2. Lost-ACK: remote write succeeds, response times out -> UNKNOWN_COMMIT
+    const wAck = loop.interceptToolCall('pay_invoice', { id: 'inv_ack', cents: 5000 }, { isMutating: true });
+    assert.equal(wAck.data.allowed, true);
+    remoteState.inv_ack = { paid: true, writes: 1 };
+    const wAckOut = loop.recordToolOutcome(wAck.data.callSignature, {
+      timedOut: true,
+      stdout: 'sending payment...',
+      isMutating: true
+    });
+    assert.equal(wAckOut.data.status, 'UNKNOWN_COMMIT');
+    assert.equal(wAckOut.data.unknownCommit, true);
+
+    // 3. Blind retry held before reconciliation read (zero double-write)
+    const blindAck = loop.interceptToolCall('pay_invoice', { cents: 5000, id: 'inv_ack' }, { isMutating: true });
+    assert.equal(blindAck.data.allowed, false);
+    assert.equal(blindAck.data.decision, 'HOLD_UNKNOWN_COMMIT');
+    assert.equal(blindAck.data.code, 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION');
+    assert.equal(remoteState.inv_ack.writes, 1);
+
+    // 4. Inconclusive read keeps UNKNOWN_COMMIT held; ALREADY_APPLIED promotes to COMMITTED
+    const rInc = loop.interceptToolCall('get_gateway_health', {}, { isMutating: false });
+    assert.equal(rInc.data.allowed, true);
+    loop.recordToolOutcome(rInc.data.callSignature, {
+      ok: true,
+      reconciledOutcome: 'INCONCLUSIVE',
+      preview: 'ambiguous',
+      isMutating: false
+    });
+    const stillHeld = loop.interceptToolCall('pay_invoice', { id: 'inv_ack', cents: 5000 }, { isMutating: true });
+    assert.equal(stillHeld.data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    const rAck = loop.interceptToolCall('get_invoice', { id: 'inv_ack' }, { isMutating: false });
+    assert.equal(rAck.data.allowed, true);
+    loop.recordToolOutcome(rAck.data.callSignature, {
+      ok: true,
+      reconciledOutcome: 'ALREADY_APPLIED',
+      preview: JSON.stringify(remoteState.inv_ack),
+      isMutating: false
+    });
+    const blockedLateRetry = loop.interceptToolCall('pay_invoice', { id: 'inv_ack', cents: 5000 }, { isMutating: true });
+    assert.equal(blockedLateRetry.data.decision, 'BLOCK_DUPLICATE_WRITE');
+
+    // 5. Lost-Request: request drops before reaching server -> UNKNOWN_COMMIT -> hold -> read { paid: false } -> single retry unlocked
+    const wReq = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true });
+    assert.equal(wReq.data.allowed, true);
+    const wReqOut = loop.recordToolOutcome(wReq.data.callSignature, {
+      unknownCommit: true,
+      preview: 'ECONNRESET',
+      isMutating: true
+    });
+    assert.equal(wReqOut.data.status, 'UNKNOWN_COMMIT');
+    assert.equal(wReqOut.data.unknownCommit, true);
+
+    const blindReq = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true });
+    assert.equal(blindReq.data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Eventual-consistency replica read cannot establish NOT_APPLIED -> stays held
+    const rReplica = loop.interceptToolCall('get_invoice_replica', { id: 'inv_req' }, { isMutating: false });
+    assert.equal(rReplica.data.allowed, true);
+    loop.recordToolOutcome(rReplica.data.callSignature, {
+      ok: true,
+      reconciledOutcome: 'NOT_APPLIED',
+      readConsistency: 'eventual',
+      preview: JSON.stringify(remoteState.inv_req),
+      isMutating: false
+    });
+    const stillHeldReplica = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true });
+    assert.equal(stillHeldReplica.data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Linearizable primary read establishes NOT_APPLIED -> unlocks single retry
+    const rReq = loop.interceptToolCall('get_invoice', { id: 'inv_req' }, { isMutating: false });
+    assert.equal(rReq.data.allowed, true);
+    loop.recordToolOutcome(rReq.data.callSignature, {
+      ok: true,
+      reconciledOutcome: 'NOT_APPLIED',
+      readConsistency: 'linearizable',
+      preview: JSON.stringify(remoteState.inv_req),
+      isMutating: false
+    });
+
+    const retryReq = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true, blockSpinLoop: true });
+    assert.equal(retryReq.data.allowed, true);
+    remoteState.inv_req = { paid: true, writes: 1 };
+    loop.recordToolOutcome(retryReq.data.callSignature, { ok: true, isMutating: true });
+
+    // 6. Duplicate after commit blocked, then unlocked after a different committed mutation
+    const dupReq = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true });
+    assert.equal(dupReq.data.decision, 'BLOCK_DUPLICATE_WRITE');
+
+    const diffMut = loop.interceptToolCall('set_note', { note: 'reconciled' }, { isMutating: true });
+    assert.equal(diffMut.data.allowed, true);
+    loop.recordToolOutcome(diffMut.data.callSignature, { ok: true, isMutating: true });
+
+    const afterDiffMut = loop.interceptToolCall('pay_invoice', { id: 'inv_req', cents: 9000 }, { isMutating: true });
+    assert.equal(afterDiffMut.data.allowed, true);
+    loop.recordToolOutcome(afterDiffMut.data.callSignature, { ok: true, isMutating: true });
+
+    const stats = loop.getStats();
+    assert.equal(stats.unknownCommits, 2);
+    assert.equal(stats.unknownCommitHolds, 4);
+    assert.equal(stats.duplicateWritesBlocked, 2);
+    assert.equal(stats.committedMutations, 4);
+  });
 });
