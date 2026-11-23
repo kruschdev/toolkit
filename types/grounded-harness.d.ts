@@ -476,8 +476,104 @@ export interface RunAsyncWithPartialStdoutSuccess {
     [key: string]: unknown;
 }
 
+export interface MutationStallState {
+    stalledStreak: number;
+    bestPassedCases: number | null;
+    mutationsSinceLastEval: number;
+    stalledHolds: number;
+}
+
+export interface EvaluateMutationStallGuardOptions {
+    priorState?: Partial<MutationStallState> | null;
+    isMutating?: boolean;
+    passedCases?: number;
+    totalCases?: number;
+    verificationPassed?: boolean;
+    maxStalledMutations?: number;
+}
+
+export interface MutationStallGuardResult {
+    stalled: boolean;
+    stalledStreak: number;
+    bestPassedCases: number | null;
+    mutationsSinceLastEval: number;
+    maxStalledMutations: number;
+    reason: 'STALLED_MUTATION_LOOP' | null;
+    correctivePrompt: string | null;
+    nextState: MutationStallState;
+}
+
+export type SourceDriftStatus = 'MODIFIED_UPSTREAM' | 'DELETED_UPSTREAM';
+
+export interface DriftedSourceFile {
+    path: string;
+    expectedSha256: string;
+    actualSha256: string | null;
+    status: SourceDriftStatus;
+}
+
+export interface EvaluateSourceFingerprintDriftOptions {
+    baselineDigests?: Record<string, string | null | undefined>;
+    currentDigests?: Record<string, string | null | undefined> | null;
+    workspaceDir?: string | null;
+    sessionMutatedPaths?: Iterable<string>;
+}
+
+export interface SourceFingerprintDriftResult {
+    drifted: boolean;
+    driftedFiles: DriftedSourceFile[];
+    checkedCount: number;
+    reason: 'STALE_GROUNDING_DRIFT' | null;
+    correctivePrompt: string | null;
+}
+
+export type InfallibleAssertionLanguage = 'rust' | 'javascript';
+
+export type InfallibleAssertionKind =
+    | 'unimplemented!'
+    | 'todo!'
+    | 'unwrap'
+    | 'expect'
+    | 'panic!'
+    | 'process.exit';
+
+export interface InfallibleAssertionFinding {
+    line: number;
+    column: number;
+    kind: InfallibleAssertionKind;
+    snippet: string;
+    filePath: string;
+    fix: string;
+}
+
+export interface AuditInfallibleAssertionsOptions {
+    code?: string;
+    filePath?: string;
+    language?: string;
+    requireFallibleContract?: boolean;
+}
+
+export interface InfallibleAssertionsAuditResult {
+    passed: boolean;
+    language: InfallibleAssertionLanguage;
+    fallibleContractDetected: boolean;
+    findings: InfallibleAssertionFinding[];
+    reason: 'UNEXPLAINED_INFALLIBLE_ASSERTION' | null;
+    correctivePrompt: string | null;
+}
+
+export interface AuditedFileInput {
+    code?: string;
+    content?: string;
+    filePath?: string;
+    path?: string;
+    language?: string;
+    requireFallibleContract?: boolean;
+}
+
 export interface GroundedHarnessLoopOptions extends ResolveScaleProfileOptions {
     maxDuplicateWrites?: number;
+    maxStalledMutations?: number;
     verificationCommand?: string | null;
     maxVerifyRetries?: number;
     maxDefectRetries?: number;
@@ -590,6 +686,7 @@ export type InterceptDecision =
     | 'SECRET_LEAK_BLOCKED'
     | 'BLOCK_DUPLICATE_WRITE'
     | 'HOLD_UNKNOWN_COMMIT'
+    | 'HOLD_STALLED_MUTATION'
     | 'SOFT_HOLD_PLACEHOLDER_OR_DATE'
     | 'BLOCK_SPIN_LOOP'
     | 'MEMOIZED_PRIOR_READ'
@@ -604,6 +701,7 @@ export interface InterceptIssue {
 export interface InterceptToolOptions {
     isMutating?: boolean;
     maxDuplicateWrites?: number;
+    allowStalledMutation?: boolean;
     blockSpinLoop?: boolean;
     allowPlaceholders?: boolean;
     allowSecretScanBypass?: boolean;
@@ -619,6 +717,8 @@ export interface InterceptToolCallData {
     ruleId: string | null;
     reason: string;
     correctivePrompt?: string | null;
+    stalledStreak?: number;
+    bestPassedCases?: number | null;
     callSignature: string;
     toolName: string;
     isMutating: boolean;
@@ -636,6 +736,10 @@ export interface RecordToolOutcomeOptions {
     isMutating?: boolean;
     pendingDiffsDelta?: number;
     verificationPassed?: boolean;
+    passedCases?: number;
+    totalCases?: number;
+    resetMutationStall?: boolean;
+    targetPath?: string;
     timedOut?: boolean;
     unknownCommit?: boolean;
     reconciledOutcome?: 'ALREADY_APPLIED' | 'NOT_APPLIED' | 'INCONCLUSIVE';
@@ -667,6 +771,8 @@ export interface RecordToolOutcomeData {
     committedMutations: number;
     pendingDiffsCount: number;
     latestVerificationPassed: boolean;
+    stalledStreak?: number;
+    bestPassedCases?: number | null;
 }
 
 export type VerifyStopAction =
@@ -674,6 +780,8 @@ export type VerifyStopAction =
     | 'CONTINUE_NORMAL'
     | 'FORCE_VERIFY'
     | 'ABORT_UNVERIFIED'
+    | 'FORCE_REVERIFY_STALE_SOURCE'
+    | 'REJECT_UNEXPLAINED_PANIC'
     | 'RESCUE_SERIALIZED_TOOL_CALL'
     | 'REJECT_OUTPUT_DEFECT'
     | 'RESCUE_UNCOMMITTED_DRAFT';
@@ -700,6 +808,10 @@ export interface VerifyStopTurnState {
     latestVerificationPassed?: boolean;
     verificationCommand?: string | null;
     maxVerifyRetries?: number;
+    currentFileDigests?: Record<string, string | null | undefined> | null;
+    workspaceDir?: string | null;
+    sessionMutatedPaths?: Iterable<string>;
+    auditedFiles?: ReadonlyArray<AuditedFileInput>;
     isPolicyAbstention?: boolean;
     policyAbstention?: boolean;
     hasUncommittedDraft?: boolean;
@@ -711,6 +823,8 @@ export interface VerifyStopData {
     action: VerifyStopAction;
     defectCode?: OutputDefectCode | null;
     defects?: OutputDefect[];
+    driftedFiles?: DriftedSourceFile[];
+    infallibleFindings?: InfallibleAssertionFinding[];
     reason: string;
     correctivePrompt: string | null;
     rescuedToolCalls: RescuedToolCall[];
@@ -733,6 +847,9 @@ export interface GroundedHarnessStats {
     duplicateWritesBlocked: number;
     unknownCommits: number;
     unknownCommitHolds: number;
+    stalledMutationHolds: number;
+    staleGroundingBlocks: number;
+    infallibleAuditBlocks: number;
     policyFloorBlocks: number;
     secretLeaksBlocked: number;
     softHoldsTriggered: number;
@@ -854,6 +971,18 @@ export declare function runAsyncWithPartialStdout<
     runnerFn: (ctx: AsyncPartialStdoutContext) => TResult | Promise<TResult>,
     options?: RunAsyncWithPartialStdoutOptions
 ): Promise<TimeoutWithPartialStdoutResult | (RunAsyncWithPartialStdoutSuccess & Partial<TResult>)>;
+
+export declare function evaluateMutationStallGuard(
+    options?: EvaluateMutationStallGuardOptions
+): MutationStallGuardResult;
+
+export declare function evaluateSourceFingerprintDrift(
+    options?: EvaluateSourceFingerprintDriftOptions
+): SourceFingerprintDriftResult;
+
+export declare function auditInfallibleAssertions(
+    options?: AuditInfallibleAssertionsOptions
+): InfallibleAssertionsAuditResult;
 
 export declare function createGroundedHarnessLoop(
     options?: GroundedHarnessLoopOptions

@@ -404,6 +404,7 @@ export function createEasiClient(options = {}) {
     let stderrRing = '';
     let mcpHttpSessionId = null;
     const pendingStdio = new Map();
+    const callIdsExhaustedSessions = new Set();
 
     function syncStdioRefState(proc = stdioProc) {
         if (!proc || options.unrefProcess === false) return;
@@ -690,7 +691,9 @@ export function createEasiClient(options = {}) {
         enforcePolicyFloor(toolName, rawArgs, callOptions);
 
         const toolArgs = { ...(rawArgs || {}) };
-        if (autoCallId && toolArgs.session && !toolArgs.call_id && MUTATING_EASI_TOOLS.has(toolName)) {
+        if (toolArgs.session && callIdsExhaustedSessions.has(toolArgs.session)) {
+            delete toolArgs.call_id;
+        } else if (autoCallId && toolArgs.session && !toolArgs.call_id && MUTATING_EASI_TOOLS.has(toolName)) {
             toolArgs.call_id = nextEasiCallId(`${callIdPrefix}_${toolName}`);
         }
 
@@ -780,6 +783,19 @@ export function createEasiClient(options = {}) {
                 { ...rawArgs, call_id: nextEasiCallId('retry') },
                 { ...callOptions, _retriedWaylandGeometry: true }
             );
+        }
+
+        if (
+            (!out || !out.ok) &&
+            !callOptions._retriedWithoutCallId &&
+            toolArgs.session &&
+            toolArgs.call_id &&
+            /used \d+ call ids/i.test(String(out?.error || out?.text || ''))
+        ) {
+            callIdsExhaustedSessions.add(toolArgs.session);
+            const retryArgs = { ...rawArgs };
+            delete retryArgs.call_id;
+            return call(toolName, retryArgs, { ...callOptions, _retriedWithoutCallId: true });
         }
 
         const shouldThrow = callOptions.throwOnError !== undefined ? Boolean(callOptions.throwOnError) : throwOnError;

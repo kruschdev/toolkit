@@ -156,7 +156,12 @@ export {
     DEFAULT_THREE_FAMILY_REFEREE_POOL,
     runThreeFamilyRefereeAudit,
     synthesizeExecutableContract,
-    evaluateDualTrackRefinement
+    evaluateDualTrackRefinement,
+    normalizeCommittedValue,
+    extractCommittedAnswerByRule,
+    extractCommittedAnswer,
+    gradeRolloutWithTruthSplit,
+    summarizeHackingRates
 } from './spec-verifier.js';
 
 // Knowledge Invalidation & Artifact-Anchored Verification EA-Graph
@@ -859,6 +864,9 @@ export {
     detectDatasetSchemaHazards,
     formatTimeoutWithPartialStdout,
     runAsyncWithPartialStdout,
+    evaluateMutationStallGuard,
+    evaluateSourceFingerprintDrift,
+    auditInfallibleAssertions,
     createGroundedHarnessLoop
 } from './grounded-harness.js';
 export type {
@@ -906,6 +914,19 @@ export type {
     AsyncPartialStdoutContext,
     RunAsyncWithPartialStdoutOptions,
     RunAsyncWithPartialStdoutSuccess,
+    MutationStallState,
+    EvaluateMutationStallGuardOptions,
+    MutationStallGuardResult,
+    SourceDriftStatus,
+    DriftedSourceFile,
+    EvaluateSourceFingerprintDriftOptions,
+    SourceFingerprintDriftResult,
+    InfallibleAssertionLanguage,
+    InfallibleAssertionKind,
+    InfallibleAssertionFinding,
+    AuditInfallibleAssertionsOptions,
+    InfallibleAssertionsAuditResult,
+    AuditedFileInput,
     GroundedHarnessLoopOptions,
     CompilePromptOptions,
     CompilePromptData,

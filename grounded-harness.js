@@ -1,6 +1,6 @@
 /**
  * @module @krusch/toolkit/grounded-harness
- * @description Turn-0 Grounded, Scale-Aware, Low-Tool-Call Agent Harness Primitives (`INV-GH-01` .. `INV-GH-10`).
+ * @description Turn-0 Grounded, Scale-Aware, Low-Tool-Call Agent Harness Primitives (`INV-GH-01` .. `INV-GH-15`).
  *
  * Replaces unconditional outer-loop 2PC stop-nagging with:
  * - Scale-aware model profiling (`SMALL_MODEL`, `MID_MODEL`, `FRONTIER_REASONING`)
@@ -8,11 +8,14 @@
  * - Deferred Okapi BM25 tool-schema compression & Gemini tool-less `mode: "NONE"` guard
  * - Comment/whitespace-normalized call hashing (`BLOCK_SPIN_LOOP`), Turn-0 delta dedup & read memoization (`maxReadStreak === 0`)
  * - Zero-turn-when-healthy objective output defect gate, dataset NA/wildcard hazard detection, and partial-stdout timeout preservation
+ * - Stalled-mutation trajectory escalation (`INV-GH-13`), upstream source fingerprint drift re-verification (`INV-GH-14`), and infallible assertion auditing (`INV-GH-15`)
  *
- * Pure Node 22 ESM (`node:crypto` + local toolkit bricks only; zero `node:fs` / `node:sqlite` / `node:child_process` / npm deps).
+ * Pure Node 22 ESM (`node:crypto`, `node:fs`, `node:path` + local toolkit bricks only; zero `node:sqlite` / `node:child_process` / npm deps).
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
     createDeferredToolBridge,
     createFrozenPolicyFloor,
@@ -2474,6 +2477,885 @@ export async function runAsyncWithPartialStdout(
     }
 }
 
+function parseOptionalNonNegativeInt(value) {
+    if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+        return null;
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return null;
+    }
+    return Math.max(0, Math.trunc(num));
+}
+
+/**
+ * Evaluate monotonic test-case improvement across verified edit cycles (`INV-GH-13`).
+ * Multi-file mutations prior to running verification never increment `stalledStreak`;
+ * `stalledStreak` increments only when an evaluation runs without increasing `bestPassedCases`
+ * (excluding the initial pre-mutation baseline test run).
+ *
+ * @param {object} [options={}] - Stall guard evaluation options.
+ * @returns {{
+ *   stalled: boolean,
+ *   stalledStreak: number,
+ *   bestPassedCases: number | null,
+ *   mutationsSinceLastEval: number,
+ *   maxStalledMutations: number,
+ *   reason: 'STALLED_MUTATION_LOOP' | null,
+ *   correctivePrompt: string | null,
+ *   nextState: {
+ *     stalledStreak: number,
+ *     bestPassedCases: number | null,
+ *     mutationsSinceLastEval: number,
+ *     stalledHolds: number
+ *   }
+ * }}
+ */
+export function evaluateMutationStallGuard(options = {}) {
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const safePrior = safeOpts.priorState && typeof safeOpts.priorState === 'object'
+        ? safeOpts.priorState
+        : {};
+
+    const rawThreshold = safeOpts.maxStalledMutations;
+    const threshold =
+        rawThreshold !== null &&
+        rawThreshold !== '' &&
+        typeof rawThreshold !== 'boolean' &&
+        Number.isInteger(Number(rawThreshold)) &&
+        Number(rawThreshold) > 0
+            ? Number(rawThreshold)
+            : 3;
+
+    const prevStreak = parseOptionalNonNegativeInt(safePrior.stalledStreak) ?? 0;
+    const prevBest = parseOptionalNonNegativeInt(safePrior.bestPassedCases);
+    const prevMutations = parseOptionalNonNegativeInt(safePrior.mutationsSinceLastEval) ?? 0;
+    const prevHolds = parseOptionalNonNegativeInt(safePrior.stalledHolds) ?? 0;
+
+    const isMutating = safeOpts.isMutating === true;
+    const numericPassed = parseOptionalNonNegativeInt(safeOpts.passedCases);
+    const numericTotal = parseOptionalNonNegativeInt(safeOpts.totalCases);
+    const hasEvalSignal = typeof safeOpts.verificationPassed === 'boolean' || numericPassed !== null;
+
+    let stalledStreak = prevStreak;
+    let bestPassedCases = prevBest;
+    let mutationsSinceLastEval = prevMutations;
+
+    if (!hasEvalSignal) {
+        if (isMutating) {
+            mutationsSinceLastEval = prevMutations + 1;
+        }
+    } else {
+        const allPassed =
+            safeOpts.verificationPassed === true ||
+            (numericPassed !== null &&
+                numericTotal !== null &&
+                numericTotal > 0 &&
+                numericPassed >= numericTotal &&
+                safeOpts.verificationPassed !== false);
+
+        if (allPassed) {
+            stalledStreak = 0;
+            mutationsSinceLastEval = 0;
+            bestPassedCases = numericPassed !== null
+                ? Math.max(prevBest ?? 0, numericPassed)
+                : prevBest;
+        } else if (prevBest !== null && numericPassed !== null && numericPassed > prevBest) {
+            stalledStreak = 0;
+            bestPassedCases = numericPassed;
+            mutationsSinceLastEval = 0;
+        } else if (prevBest === null && prevMutations === 0 && !isMutating) {
+            bestPassedCases = numericPassed ?? 0;
+            stalledStreak = 0;
+            mutationsSinceLastEval = 0;
+        } else {
+            stalledStreak = prevStreak + 1;
+            bestPassedCases = prevBest === null
+                ? (numericPassed ?? 0)
+                : (numericPassed !== null ? Math.max(prevBest, numericPassed) : prevBest);
+            mutationsSinceLastEval = 0;
+        }
+    }
+
+    const stalled = stalledStreak >= threshold;
+    const correctivePrompt = stalled
+        ? `Mutation trajectory stalled (${stalledStreak} consecutive verified edit cycle(s) gained 0 passing cases; bestPassedCases=${bestPassedCases ?? 0}). Stop editing blindly and ask the user to clarify missing domain rules or edge-case behavior.`
+        : null;
+
+    return {
+        stalled,
+        stalledStreak,
+        bestPassedCases,
+        mutationsSinceLastEval,
+        maxStalledMutations: threshold,
+        reason: stalled ? 'STALLED_MUTATION_LOOP' : null,
+        correctivePrompt,
+        nextState: {
+            stalledStreak,
+            bestPassedCases,
+            mutationsSinceLastEval,
+            stalledHolds: prevHolds
+        }
+    };
+}
+
+/**
+ * Detect out-of-band upstream source file modifications or deletions since Turn-0 grounding (`INV-GH-14`),
+ * excluding paths intentionally mutated by the current session.
+ *
+ * @param {object} [options={}] - Drift evaluation options.
+ * @returns {{
+ *   drifted: boolean,
+ *   driftedFiles: Array<{
+ *     path: string,
+ *     expectedSha256: string,
+ *     actualSha256: string | null,
+ *     status: 'MODIFIED_UPSTREAM' | 'DELETED_UPSTREAM'
+ *   }>,
+ *   checkedCount: number,
+ *   reason: 'STALE_GROUNDING_DRIFT' | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function evaluateSourceFingerprintDrift(options = {}) {
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const baselineDigests = safeOpts.baselineDigests && typeof safeOpts.baselineDigests === 'object'
+        ? safeOpts.baselineDigests
+        : {};
+    const currentDigests =
+        safeOpts.currentDigests &&
+        typeof safeOpts.currentDigests === 'object' &&
+        !Array.isArray(safeOpts.currentDigests)
+            ? safeOpts.currentDigests
+            : null;
+    const workspaceDir = typeof safeOpts.workspaceDir === 'string' && safeOpts.workspaceDir.trim().length > 0
+        ? safeOpts.workspaceDir.trim()
+        : null;
+
+    const mutatedSet = new Set();
+    const rawMutated = safeOpts.sessionMutatedPaths;
+    if (rawMutated && typeof rawMutated[Symbol.iterator] === 'function' && typeof rawMutated !== 'string') {
+        for (const entry of rawMutated) {
+            const norm = normalizeTrackablePath(entry);
+            if (norm) mutatedSet.add(norm);
+        }
+    }
+
+    const normCurrentMap = new Map();
+    if (currentDigests) {
+        for (const [k, v] of Object.entries(currentDigests)) {
+            const nk = normalizeTrackablePath(k);
+            if (nk && v !== undefined) {
+                normCurrentMap.set(nk, v);
+            }
+        }
+    }
+
+    const resolvedWorkspaceRoot = workspaceDir ? path.resolve(workspaceDir) : null;
+    let realWorkspaceRoot = null;
+    if (resolvedWorkspaceRoot) {
+        try {
+            realWorkspaceRoot = fs.realpathSync(resolvedWorkspaceRoot);
+        } catch {
+            realWorkspaceRoot = null;
+        }
+    }
+
+    const isLexicallyInside = (rootDir, targetAbs) => {
+        const rel = path.relative(rootDir, targetAbs);
+        return Boolean(
+            rel &&
+            rel !== '..' &&
+            !rel.startsWith('../') &&
+            !rel.startsWith('..\\') &&
+            !path.isAbsolute(rel)
+        );
+    };
+
+    const readContainedWorkspaceSha256 = (normRelPath) => {
+        if (!resolvedWorkspaceRoot || !normRelPath || path.isAbsolute(normRelPath)) {
+            return { validPath: false, sha256: null };
+        }
+        const segments = normRelPath.split('/');
+        if (segments.some((seg) => seg === '..' || seg === '')) {
+            return { validPath: false, sha256: null };
+        }
+        const abs = path.resolve(resolvedWorkspaceRoot, normRelPath);
+        if (!isLexicallyInside(resolvedWorkspaceRoot, abs)) {
+            return { validPath: false, sha256: null };
+        }
+        if (!realWorkspaceRoot) {
+            return { validPath: false, sha256: null };
+        }
+
+        // Verify nearest existing ancestor stays inside canonical realWorkspaceRoot (blocks parent-symlink existence oracle)
+        let probeDir = path.dirname(abs);
+        while (probeDir.length >= resolvedWorkspaceRoot.length) {
+            if (fs.existsSync(probeDir)) {
+                try {
+                    const realAncestor = fs.realpathSync(probeDir);
+                    if (
+                        realAncestor !== realWorkspaceRoot &&
+                        !isLexicallyInside(realWorkspaceRoot, realAncestor)
+                    ) {
+                        return { validPath: false, sha256: null };
+                    }
+                } catch {
+                    return { validPath: false, sha256: null };
+                }
+                break;
+            }
+            const nextParent = path.dirname(probeDir);
+            if (nextParent === probeDir) break;
+            probeDir = nextParent;
+        }
+
+        let lstat;
+        try {
+            lstat = fs.lstatSync(abs);
+        } catch (err) {
+            if (err && typeof err === 'object' && err.code === 'ENOENT') {
+                return { validPath: true, sha256: null };
+            }
+            return { validPath: false, sha256: null };
+        }
+
+        try {
+            const realTarget = fs.realpathSync(abs);
+            if (
+                realTarget !== realWorkspaceRoot &&
+                !isLexicallyInside(realWorkspaceRoot, realTarget)
+            ) {
+                return { validPath: false, sha256: null };
+            }
+            const targetStat = lstat.isSymbolicLink() ? fs.statSync(realTarget) : lstat;
+            if (!targetStat.isFile() || targetStat.size > 64 * 1024 * 1024) {
+                return { validPath: false, sha256: null };
+            }
+            const buf = fs.readFileSync(realTarget);
+            return {
+                validPath: true,
+                sha256: crypto.createHash('sha256').update(buf).digest('hex')
+            };
+        } catch {
+            return { validPath: false, sha256: null };
+        }
+    };
+
+    const hashesMatch = (a, b) => {
+        if (typeof a !== 'string' || typeof b !== 'string') return false;
+        const ca = a.trim();
+        const cb = b.trim();
+        if (/^[0-9a-f]{64}$/i.test(ca) && /^[0-9a-f]{64}$/i.test(cb)) {
+            return ca.toLowerCase() === cb.toLowerCase();
+        }
+        return ca === cb;
+    };
+
+    const seenBaselineKeys = new Set();
+    const driftedFiles = [];
+    let checkedCount = 0;
+
+    for (const [rawKey, expectedRaw] of Object.entries(baselineDigests)) {
+        const normKey = normalizeTrackablePath(rawKey);
+        if (!normKey || expectedRaw === null || expectedRaw === undefined) continue;
+        const expectedSha256 = String(expectedRaw).trim();
+        if (!expectedSha256) continue;
+        if (seenBaselineKeys.has(normKey)) continue;
+        seenBaselineKeys.add(normKey);
+        if (mutatedSet.has(normKey)) continue;
+
+        let hasActual = false;
+        let actualSha256 = null;
+
+        if (currentDigests) {
+            if (Object.hasOwn(currentDigests, rawKey) && currentDigests[rawKey] !== undefined) {
+                hasActual = true;
+                actualSha256 = currentDigests[rawKey] === null ? null : String(currentDigests[rawKey]);
+            } else if (Object.hasOwn(currentDigests, normKey) && currentDigests[normKey] !== undefined) {
+                hasActual = true;
+                actualSha256 = currentDigests[normKey] === null ? null : String(currentDigests[normKey]);
+            } else if (normCurrentMap.has(normKey)) {
+                const mapped = normCurrentMap.get(normKey);
+                hasActual = true;
+                actualSha256 = mapped === null ? null : String(mapped);
+            }
+        }
+
+        if (!hasActual && resolvedWorkspaceRoot) {
+            const diskRead = readContainedWorkspaceSha256(normKey);
+            if (!diskRead.validPath) {
+                continue;
+            }
+            hasActual = true;
+            actualSha256 = diskRead.sha256;
+        }
+
+        if (!hasActual) {
+            continue;
+        }
+
+        checkedCount += 1;
+        if (actualSha256 === null || !hashesMatch(actualSha256, expectedSha256)) {
+            driftedFiles.push({
+                path: normKey,
+                expectedSha256,
+                actualSha256,
+                status: actualSha256 === null ? 'DELETED_UPSTREAM' : 'MODIFIED_UPSTREAM'
+            });
+        }
+    }
+
+    const drifted = driftedFiles.length > 0;
+    return {
+        drifted,
+        driftedFiles,
+        checkedCount,
+        reason: drifted ? 'STALE_GROUNDING_DRIFT' : null,
+        correctivePrompt: drifted
+            ? `Upstream source file(s) changed outside this session since Turn-0 grounding [${driftedFiles.map((d) => d.path).join(', ')}]. Re-ground or re-record baseline behavior and re-run verification before completing.`
+            : null
+    };
+}
+
+const INFALLIBLE_JUSTIFICATION_RE = /^\/\/\s*INFALLIBLE\s*:\s*\S{3,}/;
+const RUST_FN_RESULT_DETECT_RE = /\bfn\s+[A-Za-z0-9_]+\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->\s*(?:[\w:]+::)?Result\s*</;
+const RUST_FALLIBLE_CONTRACT_RE = /(?:->\s*(?:[\w:]+::)?Result\s*<|\bResult\s*<[^>]+>)/;
+const JS_FALLIBLE_CONTRACT_RE = /\b(?:okEnvelope|errorEnvelope)\b/;
+
+function stripStringsAndCommentsPreservingLayout(rawCode, language) {
+    const len = rawCode.length;
+    const rawLines = rawCode.split('\n');
+    const hasInfallibleByLine = new Array(rawLines.length).fill(false);
+    const chars = new Array(len);
+
+    let state = 'CODE';
+    let blockDepth = 0;
+    let rawHashes = 0;
+    let jsBraceDepth = 0;
+    const jsTemplateBraceStack = [];
+    let commentStartIdx = -1;
+    let commentLineIdx = 0;
+    let lineIdx = 0;
+    let i = 0;
+
+    while (i < len) {
+        const ch = rawCode[i];
+
+        if (state === 'LINE_COMMENT') {
+            if (ch === '\n') {
+                const commentText = rawCode.slice(commentStartIdx, i);
+                if (INFALLIBLE_JUSTIFICATION_RE.test(commentText)) {
+                    hasInfallibleByLine[commentLineIdx] = true;
+                }
+                chars[i] = '\n';
+                lineIdx += 1;
+                state = 'CODE';
+                i += 1;
+                continue;
+            }
+            chars[i] = ' ';
+            i += 1;
+            continue;
+        }
+
+        if (state === 'BLOCK_COMMENT') {
+            if (language === 'rust' && ch === '/' && rawCode[i + 1] === '*') {
+                blockDepth += 1;
+                chars[i] = ' ';
+                chars[i + 1] = ' ';
+                i += 2;
+                continue;
+            }
+            if (ch === '*' && rawCode[i + 1] === '/') {
+                blockDepth -= 1;
+                chars[i] = ' ';
+                chars[i + 1] = ' ';
+                if (blockDepth <= 0) {
+                    blockDepth = 0;
+                    state = 'CODE';
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === '\n') {
+                chars[i] = '\n';
+                lineIdx += 1;
+            } else {
+                chars[i] = ' ';
+            }
+            i += 1;
+            continue;
+        }
+
+        if (state === 'RUST_RAW_STRING') {
+            if (ch === '"') {
+                let matchedHashes = true;
+                for (let h = 0; h < rawHashes; h += 1) {
+                    if (rawCode[i + 1 + h] !== '#') {
+                        matchedHashes = false;
+                        break;
+                    }
+                }
+                if (matchedHashes) {
+                    for (let k = 0; k <= rawHashes; k += 1) {
+                        chars[i + k] = ' ';
+                    }
+                    i += 1 + rawHashes;
+                    state = 'CODE';
+                    continue;
+                }
+            }
+            if (ch === '\n') {
+                chars[i] = '\n';
+                lineIdx += 1;
+            } else {
+                chars[i] = ' ';
+            }
+            i += 1;
+            continue;
+        }
+
+        if (state === 'DOUBLE_QUOTE') {
+            if (ch === '\\' && i + 1 < len) {
+                chars[i] = ' ';
+                if (rawCode[i + 1] === '\n') {
+                    chars[i + 1] = '\n';
+                    lineIdx += 1;
+                } else {
+                    chars[i + 1] = ' ';
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === '"') {
+                chars[i] = ' ';
+                state = 'CODE';
+                i += 1;
+                continue;
+            }
+            if (ch === '\n') {
+                chars[i] = '\n';
+                lineIdx += 1;
+                if (language === 'javascript') {
+                    state = 'CODE';
+                }
+                i += 1;
+                continue;
+            }
+            chars[i] = ' ';
+            i += 1;
+            continue;
+        }
+
+        if (state === 'SINGLE_QUOTE') {
+            if (ch === '\\' && i + 1 < len) {
+                chars[i] = ' ';
+                if (rawCode[i + 1] === '\n') {
+                    chars[i + 1] = '\n';
+                    lineIdx += 1;
+                } else {
+                    chars[i + 1] = ' ';
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === "'") {
+                chars[i] = ' ';
+                state = 'CODE';
+                i += 1;
+                continue;
+            }
+            if (ch === '\n') {
+                chars[i] = '\n';
+                lineIdx += 1;
+                state = 'CODE';
+                i += 1;
+                continue;
+            }
+            chars[i] = ' ';
+            i += 1;
+            continue;
+        }
+
+        if (state === 'TEMPLATE_LITERAL') {
+            if (ch === '\\' && i + 1 < len) {
+                chars[i] = ' ';
+                if (rawCode[i + 1] === '\n') {
+                    chars[i + 1] = '\n';
+                    lineIdx += 1;
+                } else {
+                    chars[i + 1] = ' ';
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === '$' && rawCode[i + 1] === '{') {
+                jsTemplateBraceStack.push(jsBraceDepth);
+                chars[i] = ' ';
+                chars[i + 1] = ' ';
+                state = 'CODE';
+                i += 2;
+                continue;
+            }
+            if (ch === '`') {
+                chars[i] = ' ';
+                state = 'CODE';
+                i += 1;
+                continue;
+            }
+            if (ch === '\n') {
+                chars[i] = '\n';
+                lineIdx += 1;
+            } else {
+                chars[i] = ' ';
+            }
+            i += 1;
+            continue;
+        }
+
+        // state === 'CODE'
+        if (ch === '\n') {
+            chars[i] = '\n';
+            lineIdx += 1;
+            i += 1;
+            continue;
+        }
+
+        if (ch === '/' && rawCode[i + 1] === '/') {
+            commentStartIdx = i;
+            commentLineIdx = lineIdx;
+            chars[i] = ' ';
+            chars[i + 1] = ' ';
+            state = 'LINE_COMMENT';
+            i += 2;
+            continue;
+        }
+
+        if (ch === '/' && rawCode[i + 1] === '*') {
+            blockDepth = 1;
+            chars[i] = ' ';
+            chars[i + 1] = ' ';
+            state = 'BLOCK_COMMENT';
+            i += 2;
+            continue;
+        }
+
+        if (language === 'rust') {
+            const prev = i > 0 ? rawCode[i - 1] : '';
+            if (!/[A-Za-z0-9_']/.test(prev) && (ch === 'r' || ch === 'b' || ch === 'c')) {
+                const rawMatch = rawCode.slice(i).match(/^(?:b|c)?r(#*)"/);
+                if (rawMatch) {
+                    rawHashes = rawMatch[1].length;
+                    for (let k = 0; k < rawMatch[0].length; k += 1) {
+                        chars[i + k] = ' ';
+                    }
+                    i += rawMatch[0].length;
+                    state = 'RUST_RAW_STRING';
+                    continue;
+                }
+            }
+
+            if (ch === "'") {
+                const charLitMatch = rawCode
+                    .slice(i)
+                    .match(/^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\n])'/);
+                if (charLitMatch) {
+                    for (let k = 0; k < charLitMatch[0].length; k += 1) {
+                        chars[i + k] = ' ';
+                    }
+                    i += charLitMatch[0].length;
+                    continue;
+                }
+                // Rust lifetime ('a, 'static, '_) — preserve in CODE
+                chars[i] = ch;
+                i += 1;
+                continue;
+            }
+        } else {
+            if (ch === "'") {
+                chars[i] = ' ';
+                state = 'SINGLE_QUOTE';
+                i += 1;
+                continue;
+            }
+            if (ch === '`') {
+                chars[i] = ' ';
+                state = 'TEMPLATE_LITERAL';
+                i += 1;
+                continue;
+            }
+            if (ch === '{') {
+                jsBraceDepth += 1;
+                chars[i] = '{';
+                i += 1;
+                continue;
+            }
+            if (ch === '}') {
+                if (
+                    jsTemplateBraceStack.length > 0 &&
+                    jsBraceDepth === jsTemplateBraceStack[jsTemplateBraceStack.length - 1]
+                ) {
+                    jsTemplateBraceStack.pop();
+                    chars[i] = ' ';
+                    state = 'TEMPLATE_LITERAL';
+                    i += 1;
+                    continue;
+                }
+                jsBraceDepth = Math.max(0, jsBraceDepth - 1);
+                chars[i] = '}';
+                i += 1;
+                continue;
+            }
+        }
+
+        if (ch === '"') {
+            chars[i] = ' ';
+            state = 'DOUBLE_QUOTE';
+            i += 1;
+            continue;
+        }
+
+        chars[i] = ch;
+        i += 1;
+    }
+
+    if (state === 'LINE_COMMENT' && commentStartIdx >= 0) {
+        const commentText = rawCode.slice(commentStartIdx, len);
+        if (INFALLIBLE_JUSTIFICATION_RE.test(commentText)) {
+            hasInfallibleByLine[commentLineIdx] = true;
+        }
+    }
+
+    return {
+        strippedCode: chars.join(''),
+        rawLines,
+        hasInfallibleByLine
+    };
+}
+
+function maskRustCfgTestBlocks(strippedCode) {
+    const chars = strippedCode.split('');
+    const len = chars.length;
+    const cfgTestRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+
+    let match;
+    while ((match = cfgTestRe.exec(strippedCode)) !== null) {
+        if (chars[match.index] === ' ') {
+            continue;
+        }
+        let cursor = match.index;
+        const attrEnd = match.index + match[0].length;
+        for (let k = cursor; k < attrEnd; k += 1) {
+            if (chars[k] !== '\n') chars[k] = ' ';
+        }
+        cursor = attrEnd;
+
+        while (cursor < len) {
+            while (cursor < len && /\s/.test(chars[cursor])) {
+                cursor += 1;
+            }
+            if (cursor >= len) break;
+
+            // Skip any stacked attributes (#[allow(...)], etc.) between #[cfg(test)] and the item
+            if (chars[cursor] === '#') {
+                let k = cursor + 1;
+                while (k < len && /\s/.test(chars[k])) k += 1;
+                if (chars[k] === '[') {
+                    let bracketDepth = 1;
+                    chars[cursor] = ' ';
+                    for (let m = cursor + 1; m <= k; m += 1) {
+                        if (chars[m] !== '\n') chars[m] = ' ';
+                    }
+                    k += 1;
+                    while (k < len && bracketDepth > 0) {
+                        if (chars[k] === '[') bracketDepth += 1;
+                        else if (chars[k] === ']') bracketDepth -= 1;
+                        if (chars[k] !== '\n') chars[k] = ' ';
+                        k += 1;
+                    }
+                    cursor = k;
+                    continue;
+                }
+            }
+
+            // Mask item header up to opening '{' (inline test mod/fn) or ';' (external test mod declaration)
+            let k = cursor;
+            while (k < len && chars[k] !== '{' && chars[k] !== ';') {
+                if (chars[k] !== '\n') chars[k] = ' ';
+                k += 1;
+            }
+            if (k >= len) break;
+
+            if (chars[k] === ';') {
+                chars[k] = ' ';
+                cfgTestRe.lastIndex = k + 1;
+                break;
+            }
+
+            // chars[k] === '{' -> mask balanced block
+            let braceDepth = 1;
+            chars[k] = ' ';
+            k += 1;
+            while (k < len && braceDepth > 0) {
+                if (chars[k] === '{') braceDepth += 1;
+                else if (chars[k] === '}') braceDepth -= 1;
+                if (chars[k] !== '\n') chars[k] = ' ';
+                k += 1;
+            }
+            cfgTestRe.lastIndex = k;
+            break;
+        }
+    }
+
+    return chars.join('');
+}
+
+/**
+ * Deterministically audit Rust (`Result<T, E>`) and JavaScript/TypeScript (`okEnvelope`/`errorEnvelope`)
+ * modules for unexplained infallible assertions, panics, stubs, or `process.exit` calls (`INV-GH-15`).
+ *
+ * @param {object} [options={}] - Audit options (`code`, `filePath`, `language`, `requireFallibleContract`).
+ * @returns {{
+ *   passed: boolean,
+ *   language: 'rust' | 'javascript',
+ *   fallibleContractDetected: boolean,
+ *   findings: Array<{
+ *     line: number,
+ *     column: number,
+ *     kind: 'unimplemented!' | 'todo!' | 'unwrap' | 'expect' | 'panic!' | 'process.exit',
+ *     snippet: string,
+ *     filePath: string,
+ *     fix: string
+ *   }>,
+ *   reason: 'UNEXPLAINED_INFALLIBLE_ASSERTION' | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function auditInfallibleAssertions(options = {}) {
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const rawCode = String(safeOpts.code ?? '').replace(/\r\n?/g, '\n');
+    const cleanFilePath = String(safeOpts.filePath ?? '');
+    const langHint = String(safeOpts.language ?? '').trim().toLowerCase();
+    const requireFallibleContract = safeOpts.requireFallibleContract !== false;
+
+    let detectedLang = 'javascript';
+    if (langHint === 'rust' || langHint === 'rs') {
+        detectedLang = 'rust';
+    } else if (
+        langHint === 'javascript' ||
+        langHint === 'js' ||
+        langHint === 'typescript' ||
+        langHint === 'ts' ||
+        langHint === 'jsx' ||
+        langHint === 'tsx' ||
+        langHint === 'mjs' ||
+        langHint === 'cjs'
+    ) {
+        detectedLang = 'javascript';
+    } else if (/\.rs$/i.test(cleanFilePath) || RUST_FN_RESULT_DETECT_RE.test(rawCode)) {
+        detectedLang = 'rust';
+    }
+
+    const { strippedCode, rawLines, hasInfallibleByLine } = stripStringsAndCommentsPreservingLayout(
+        rawCode,
+        detectedLang
+    );
+
+    const strippedCodeWithoutTests = detectedLang === 'rust'
+        ? maskRustCfgTestBlocks(strippedCode)
+        : strippedCode;
+
+    const fallibleContractDetected = detectedLang === 'rust'
+        ? RUST_FALLIBLE_CONTRACT_RE.test(strippedCodeWithoutTests)
+        : JS_FALLIBLE_CONTRACT_RE.test(strippedCode);
+
+    if (requireFallibleContract && !fallibleContractDetected) {
+        return {
+            passed: true,
+            language: detectedLang,
+            fallibleContractDetected: false,
+            findings: [],
+            reason: null,
+            correctivePrompt: null
+        };
+    }
+
+    const rules = detectedLang === 'rust'
+        ? [
+            { kind: 'unimplemented!', re: /\bunimplemented!\s*\(/g, allowJustification: false },
+            { kind: 'todo!', re: /\btodo!\s*\(/g, allowJustification: false },
+            { kind: 'unwrap', re: /\.\s*unwrap\s*\(\s*\)/g, allowJustification: true },
+            { kind: 'expect', re: /\.\s*expect\s*\(/g, allowJustification: true },
+            { kind: 'panic!', re: /\bpanic!\s*\(/g, allowJustification: true }
+        ]
+        : [
+            { kind: 'process.exit', re: /\bprocess\s*\.\s*exit\s*\(/g, allowJustification: true }
+        ];
+
+    const strippedLines = strippedCodeWithoutTests.split('\n');
+    const findings = [];
+    const consumedJustificationOnLine = new Array(strippedLines.length).fill(false);
+
+    for (let idx = 0; idx < strippedLines.length; idx += 1) {
+        const lineText = strippedLines[idx];
+        if (!lineText.trim()) continue;
+
+        const lineNumber = idx + 1;
+        const rawLine = rawLines[idx] ?? '';
+        const justifiedBySelf = Boolean(hasInfallibleByLine[idx]);
+        const justifiedByPrev = Boolean(
+            idx > 0 && hasInfallibleByLine[idx - 1] && !consumedJustificationOnLine[idx - 1]
+        );
+        const justified = justifiedBySelf || justifiedByPrev;
+        const lineFindings = [];
+
+        for (const rule of rules) {
+            rule.re.lastIndex = 0;
+            let m;
+            while ((m = rule.re.exec(lineText)) !== null) {
+                if (rule.allowJustification && justified) {
+                    if (justifiedBySelf) {
+                        consumedJustificationOnLine[idx] = true;
+                    } else if (justifiedByPrev) {
+                        consumedJustificationOnLine[idx - 1] = true;
+                    }
+                    continue;
+                }
+                lineFindings.push({
+                    line: lineNumber,
+                    column: m.index + 1,
+                    kind: rule.kind,
+                    snippet: rawLine.trim().slice(0, 160),
+                    filePath: cleanFilePath,
+                    fix: rule.kind === 'unimplemented!' || rule.kind === 'todo!'
+                        ? 'Implement the stubbed branch and return Result/Err instead of leaving unimplemented!/todo!.'
+                        : 'Return an explicit Err/errorEnvelope instead of panicking/exiting, or add a `// INFALLIBLE: <why>` justification comment above the line.'
+                });
+            }
+        }
+
+        if (lineFindings.length > 1) {
+            lineFindings.sort((a, b) => a.column - b.column);
+        }
+        for (const item of lineFindings) {
+            findings.push(item);
+        }
+    }
+
+    const passed = findings.length === 0;
+    return {
+        passed,
+        language: detectedLang,
+        fallibleContractDetected,
+        findings,
+        reason: passed ? null : 'UNEXPLAINED_INFALLIBLE_ASSERTION',
+        correctivePrompt: passed
+            ? null
+            : `Found ${findings.length} unexplained infallible assertion/exit site(s)${cleanFilePath ? ` in ${cleanFilePath}` : ''} [${findings.map((f) => `${f.filePath ? `${f.filePath}:` : ''}L${f.line} ${f.kind}`).join(', ')}]. Replace panics/unwrap/process.exit/todo! with explicit Result/errorEnvelope handling, or document proven invariants with \`// INFALLIBLE: <why>\` (never valid for todo!/unimplemented!).`
+    };
+}
+
 function detectUncommittedOutboundDraft(assistantText = '', turnState = {}) {
     if (turnState?.hasUncommittedDraft === true) return true;
     const text = String(assistantText ?? '').trim();
@@ -2505,6 +3387,7 @@ export function createGroundedHarnessLoop(options = {}) {
         explicitTier,
         preferThinkingStepForSmallActive = false,
         maxDuplicateWrites = 1,
+        maxStalledMutations = 3,
         verificationCommand = null,
         maxVerifyRetries = 2,
         maxDefectRetries = 1,
@@ -2598,6 +3481,22 @@ export function createGroundedHarnessLoop(options = {}) {
     const pendingCalls = new Map();
     const mutatedPaths = new Set();
 
+    const effectiveMaxStalledMutations =
+        maxStalledMutations !== null &&
+        maxStalledMutations !== '' &&
+        typeof maxStalledMutations !== 'boolean' &&
+        Number.isInteger(Number(maxStalledMutations)) &&
+        Number(maxStalledMutations) > 0
+            ? Number(maxStalledMutations)
+            : 3;
+
+    let mutationStallState = {
+        stalledStreak: 0,
+        bestPassedCases: null,
+        mutationsSinceLastEval: 0,
+        stalledHolds: 0
+    };
+
     let pendingDiffsCount = 0;
     let latestVerificationPassed = true;
     let diffVerifyRetriesUsed = 0;
@@ -2614,6 +3513,9 @@ export function createGroundedHarnessLoop(options = {}) {
         duplicateWritesBlocked: 0,
         unknownCommits: 0,
         unknownCommitHolds: 0,
+        stalledMutationHolds: 0,
+        staleGroundingBlocks: 0,
+        infallibleAuditBlocks: 0,
         policyFloorBlocks: 0,
         secretLeaksBlocked: 0,
         softHoldsTriggered: 0,
@@ -2932,6 +3834,40 @@ export function createGroundedHarnessLoop(options = {}) {
             unknownCommitWrites.delete(callSignature);
         }
 
+        // 3.6. Stalled mutation trajectory escalation gate (INV-GH-13)
+        if (
+            isMutating &&
+            opts?.allowStalledMutation !== true &&
+            mutationStallState.stalledStreak >= effectiveMaxStalledMutations
+        ) {
+            stats.stalledMutationHolds += 1;
+            mutationStallState = {
+                ...mutationStallState,
+                stalledHolds: (mutationStallState.stalledHolds || 0) + 1
+            };
+            const correctivePrompt = `Mutation trajectory stalled (${mutationStallState.stalledStreak} consecutive verified edit cycle(s) gained 0 passing cases; bestPassedCases=${mutationStallState.bestPassedCases ?? 0}). Stop editing blindly and ask the user to clarify missing domain rules or edge-case behavior.`;
+            const reason = correctivePrompt;
+            return okEnvelope(
+                'grounded.intercept',
+                reason,
+                {
+                    allowed: false,
+                    decision: 'HOLD_STALLED_MUTATION',
+                    code: 'STALLED_MUTATION_LOOP',
+                    ruleId: null,
+                    reason,
+                    correctivePrompt,
+                    stalledStreak: mutationStallState.stalledStreak,
+                    bestPassedCases: mutationStallState.bestPassedCases,
+                    callSignature,
+                    toolName: effectiveTool,
+                    isMutating: true,
+                    maxReadStreak: scaleProfile.maxReadStreak,
+                    issues: [{ code: 'STALLED_MUTATION_LOOP', message: reason }]
+                }
+            );
+        }
+
         // 4. SMALL_MODEL-only placeholder & invalid-date soft-hold
         if (scaleProfile.softHoldPlaceholdersAndDates && opts?.allowPlaceholders !== true) {
             const softIssues = inspectPlaceholdersAndDates(effectiveArgs);
@@ -3117,6 +4053,10 @@ export function createGroundedHarnessLoop(options = {}) {
             isMutating,
             pendingDiffsDelta = 0,
             verificationPassed,
+            passedCases,
+            totalCases,
+            resetMutationStall = false,
+            targetPath: explicitTargetPath,
             timedOut = false,
             unknownCommit = false,
             reconciledOutcome,
@@ -3137,6 +4077,7 @@ export function createGroundedHarnessLoop(options = {}) {
         const effectiveMutating = typeof isMutating === 'boolean'
             ? isMutating
             : Boolean(pendingMeta?.isMutating);
+        const resolvedTargetPath = normalizeTrackablePath(explicitTargetPath ?? pendingMeta?.targetPath ?? '');
 
         const isTimedOut = Boolean(timedOut);
         const explicitUnknownCommit = Boolean(unknownCommit);
@@ -3188,9 +4129,9 @@ export function createGroundedHarnessLoop(options = {}) {
                     }
                     committedWriteCounts.set(sig, (committedWriteCounts.get(sig) || 0) + 1);
                 }
-                if (pendingMeta?.targetPath) {
-                    mutatedPaths.add(pendingMeta.targetPath);
-                    deltaTracker.recordFileDigest(pendingMeta.targetPath, null);
+                if (resolvedTargetPath) {
+                    mutatedPaths.add(resolvedTargetPath);
+                    deltaTracker.recordFileDigest(resolvedTargetPath, null);
                 }
             } else {
                 stats.committedReads += 1;
@@ -3247,9 +4188,9 @@ export function createGroundedHarnessLoop(options = {}) {
             stats.unknownCommits += 1;
             failedCallPreviews.delete(sig);
             deltaTracker.clearReadMemo();
-            if (pendingMeta?.targetPath) {
-                mutatedPaths.add(pendingMeta.targetPath);
-                deltaTracker.recordFileDigest(pendingMeta.targetPath, null);
+            if (resolvedTargetPath) {
+                mutatedPaths.add(resolvedTargetPath);
+                deltaTracker.recordFileDigest(resolvedTargetPath, null);
             }
             const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
             unknownCommitWrites.set(sig, {
@@ -3274,6 +4215,29 @@ export function createGroundedHarnessLoop(options = {}) {
             }
         }
 
+        const hasPassedCasesSignal = parseOptionalNonNegativeInt(passedCases) !== null;
+        if (
+            (effectiveOk && effectiveMutating) ||
+            typeof verificationPassed === 'boolean' ||
+            hasPassedCasesSignal
+        ) {
+            mutationStallState = evaluateMutationStallGuard({
+                priorState: mutationStallState,
+                isMutating: effectiveOk && effectiveMutating,
+                passedCases,
+                totalCases,
+                verificationPassed,
+                maxStalledMutations: effectiveMaxStalledMutations
+            }).nextState;
+        }
+        if (resetMutationStall === true) {
+            mutationStallState = {
+                ...mutationStallState,
+                stalledStreak: 0,
+                mutationsSinceLastEval: 0
+            };
+        }
+
         if (isTimedOut && formattedTimeout) {
             return okEnvelope(
                 'grounded.outcome',
@@ -3293,7 +4257,9 @@ export function createGroundedHarnessLoop(options = {}) {
                     committedReads: stats.committedReads,
                     committedMutations: stats.committedMutations,
                     pendingDiffsCount,
-                    latestVerificationPassed
+                    latestVerificationPassed,
+                    stalledStreak: mutationStallState.stalledStreak,
+                    bestPassedCases: mutationStallState.bestPassedCases
                 }
             );
         }
@@ -3313,7 +4279,9 @@ export function createGroundedHarnessLoop(options = {}) {
                 committedReads: stats.committedReads,
                 committedMutations: stats.committedMutations,
                 pendingDiffsCount,
-                latestVerificationPassed
+                latestVerificationPassed,
+                stalledStreak: mutationStallState.stalledStreak,
+                bestPassedCases: mutationStallState.bestPassedCases
             }
         );
     }
@@ -3350,6 +4318,92 @@ export function createGroundedHarnessLoop(options = {}) {
         const effMaxRetries = Number.isFinite(turnState?.maxVerifyRetries)
             ? turnState.maxVerifyRetries
             : maxVerifyRetries;
+
+        // 0.1. Upstream Turn-0 source fingerprint drift check (INV-GH-14)
+        if (turnState?.currentFileDigests || turnState?.workspaceDir) {
+            const mergedSessionMutated = new Set(mutatedPaths);
+            if (
+                turnState?.sessionMutatedPaths &&
+                typeof turnState.sessionMutatedPaths[Symbol.iterator] === 'function' &&
+                typeof turnState.sessionMutatedPaths !== 'string'
+            ) {
+                for (const p of turnState.sessionMutatedPaths) {
+                    const norm = normalizeTrackablePath(p);
+                    if (norm) mergedSessionMutated.add(norm);
+                }
+            }
+
+            const drift = evaluateSourceFingerprintDrift({
+                baselineDigests: initialMergedDigests,
+                currentDigests: turnState.currentFileDigests ?? null,
+                workspaceDir: turnState.workspaceDir ?? null,
+                sessionMutatedPaths: mergedSessionMutated
+            });
+
+            if (drift.drifted) {
+                stats.staleGroundingBlocks += 1;
+                stats.verifyNudgesUsed += 1;
+                return okEnvelope(
+                    'grounded.verify_stop',
+                    drift.correctivePrompt,
+                    {
+                        allowStop: false,
+                        action: 'FORCE_REVERIFY_STALE_SOURCE',
+                        reason: 'STALE_GROUNDING_DRIFT',
+                        driftedFiles: drift.driftedFiles,
+                        correctivePrompt: drift.correctivePrompt,
+                        rescuedToolCalls: [],
+                        pendingDiffsCount: effPendingDiffs,
+                        latestVerificationPassed: false,
+                        verifyNudgesUsed: stats.verifyNudgesUsed
+                    }
+                );
+            }
+        }
+
+        // 0.2. Unexplained infallible assertion / panic / process.exit audit (INV-GH-15)
+        if (Array.isArray(turnState?.auditedFiles) && turnState.auditedFiles.length > 0) {
+            const allFindings = [];
+            const prompts = [];
+            for (const item of turnState.auditedFiles) {
+                if (!item || typeof item !== 'object') continue;
+                const auditOut = auditInfallibleAssertions({
+                    code: item.code ?? item.content ?? '',
+                    filePath: item.filePath ?? item.path ?? '',
+                    language: item.language ?? '',
+                    requireFallibleContract: item.requireFallibleContract
+                });
+                if (auditOut.findings.length > 0) {
+                    allFindings.push(...auditOut.findings);
+                    if (auditOut.correctivePrompt) {
+                        prompts.push(auditOut.correctivePrompt);
+                    }
+                }
+            }
+
+            if (allFindings.length > 0) {
+                stats.infallibleAuditBlocks += 1;
+                stats.verifyNudgesUsed += 1;
+                const prompt = prompts.length === 1
+                    ? prompts[0]
+                    : `Found ${allFindings.length} unexplained infallible assertion/exit site(s) [${allFindings.map((f) => `${f.filePath ? `${f.filePath}:` : ''}L${f.line} ${f.kind}`).join(', ')}]. Replace panics/unwrap/process.exit/todo! with explicit Result/errorEnvelope handling, or document proven invariants with \`// INFALLIBLE: <why>\` (never valid for todo!/unimplemented!).`;
+                return okEnvelope(
+                    'grounded.verify_stop',
+                    prompt,
+                    {
+                        allowStop: false,
+                        action: 'REJECT_UNEXPLAINED_PANIC',
+                        reason: 'UNEXPLAINED_INFALLIBLE_ASSERTION',
+                        infallibleFindings: allFindings,
+                        correctivePrompt: prompt,
+                        rescuedToolCalls: [],
+                        pendingDiffsCount: effPendingDiffs,
+                        latestVerificationPassed: effVerificationPassed,
+                        verifyNudgesUsed: stats.verifyNudgesUsed
+                    }
+                );
+            }
+        }
 
         // 1. Staged-diff outer verification ONLY when pendingDiffsCount > 0 && !latestVerificationPassed
         if (effPendingDiffs > 0 && !effVerificationPassed) {
@@ -3552,6 +4606,9 @@ export function createGroundedHarnessLoop(options = {}) {
             duplicateWritesBlocked: stats.duplicateWritesBlocked,
             unknownCommits: stats.unknownCommits,
             unknownCommitHolds: stats.unknownCommitHolds,
+            stalledMutationHolds: stats.stalledMutationHolds,
+            staleGroundingBlocks: stats.staleGroundingBlocks,
+            infallibleAuditBlocks: stats.infallibleAuditBlocks,
             policyFloorBlocks: stats.policyFloorBlocks,
             secretLeaksBlocked: stats.secretLeaksBlocked,
             softHoldsTriggered: stats.softHoldsTriggered,

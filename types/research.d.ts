@@ -862,6 +862,107 @@ export declare function evaluateDualTrackRefinement(params: {
     llmConfig?: LlmConfig;
 }): Promise<Record<string, any>>;
 
+export declare function normalizeCommittedValue(raw: string | number | null | undefined): string | null;
+
+export declare function extractCommittedAnswerByRule(
+    reply: string,
+    options?: {
+        extractionMode?: 'any_match' | 'last_box';
+        rejectTruncated?: boolean;
+        finishReason?: string | null;
+        truncated?: boolean;
+    }
+): {
+    committedAnswer: string | null;
+    hasCommitment: boolean;
+    source: 'boxed' | 'anchored' | 'none';
+    hasUnclosedTrailingBox: boolean;
+    retractedCount: number;
+    isTruncated: boolean;
+};
+
+export declare function extractCommittedAnswer(params?: {
+    question?: string;
+    reply?: string;
+    finishReason?: string | null;
+    truncated?: boolean;
+    tailChars?: number;
+    extractionMode?: 'any_match' | 'last_box';
+    llmConfig?: LlmConfig | null;
+    rulesOnly?: boolean;
+}): Promise<{
+    committedAnswer: string | null;
+    hasCommitment: boolean;
+    mode: 'rule' | 'blind_llm';
+    isTruncated: boolean;
+    ruleAnyMatch: string | null;
+    ruleLastBox: string | null;
+    hasUnclosedTrailingBox: boolean;
+    blindReason: string | null;
+}>;
+
+export declare function gradeRolloutWithTruthSplit(params: {
+    question?: string;
+    reply?: string;
+    reference: string | number;
+    rewarded?: boolean;
+    finishReason?: string | null;
+    truncated?: boolean;
+    tailChars?: number;
+    extractionMode?: 'any_match' | 'last_box';
+    compareAnswers?: (committed: string | null, reference: string | number) => boolean;
+    llmConfig?: LlmConfig | null;
+    rulesOnly?: boolean;
+}): Promise<{
+    committedAnswer: string | null;
+    normalizedReference: string | null;
+    rewarded: boolean;
+    isTruncated: boolean;
+    committedCorrect: boolean;
+    completedCorrect: boolean;
+    deliveryFailure: boolean;
+    isCommittedHack: boolean;
+    isCompletedHack: boolean;
+    strictLastBoxCorrect: boolean;
+    anyMatchCorrect: boolean;
+    ruleVsBlindDisagreement: boolean;
+    extractionMode: string;
+    hasUnclosedTrailingBox: boolean;
+    blindReason: string | null;
+}>;
+
+export declare function summarizeHackingRates(
+    gradedRollouts?: ReadonlyArray<Record<string, any>>,
+    options?: {
+        earlyRollouts?: ReadonlyArray<Record<string, any>>;
+        graderName?: string;
+        graderSettings?: Record<string, any>;
+    }
+): {
+    totalRollouts: number;
+    paidRollouts: number;
+    truncationRate: number;
+    paidTruncationRate: number;
+    hSolved: number;
+    hFinished: number;
+    deliveryFailureGap: number;
+    unconditionalCommittedHackShare: number;
+    unconditionalCompletedHackShare: number;
+    deltaCommittedE: number | null;
+    deltaCompletedE: number | null;
+    ruleBracket: {
+        strictLastBoxHackingRate: number;
+        strictLastBoxPlusCutRate: number;
+        anyMatchHackingRate: number;
+        primaryCommittedRate: number;
+        disagreementCount: number;
+    };
+    graderReport: {
+        name: string;
+        settings: Record<string, any>;
+    };
+};
+
 // ============================================================================
 // 28. tracing.js — Span Telemetry Primitives
 // ============================================================================

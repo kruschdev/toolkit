@@ -1,5 +1,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   SCALE_TIERS,
   GEMINI_TOOL_RETRIEVAL_MODELS,
@@ -20,6 +24,9 @@ import {
   detectDatasetSchemaHazards,
   formatTimeoutWithPartialStdout,
   runAsyncWithPartialStdout,
+  evaluateMutationStallGuard,
+  evaluateSourceFingerprintDrift,
+  auditInfallibleAssertions,
   createGroundedHarnessLoop
 } from './grounded-harness.js';
 import * as rootBarrel from './index.js';
@@ -557,5 +564,414 @@ describe('@krusch/toolkit/grounded-harness — Scale-Aware & Low-Tool-Call Harne
     assert.equal(stats.unknownCommitHolds, 4);
     assert.equal(stats.duplicateWritesBlocked, 2);
     assert.equal(stats.committedMutations, 4);
+  });
+
+  test('INV-GH-13 evaluateMutationStallGuard tracks monotonic case progress without penalizing multi-file edits', () => {
+    // 1. Pre-mutation baseline run records bestPassedCases=2 with stalledStreak=0
+    const baseline = evaluateMutationStallGuard({
+      priorState: {},
+      isMutating: false,
+      passedCases: 2,
+      totalCases: 6,
+      verificationPassed: false,
+      maxStalledMutations: 3
+    });
+    assert.equal(baseline.stalled, false);
+    assert.equal(baseline.stalledStreak, 0);
+    assert.equal(baseline.bestPassedCases, 2);
+    assert.equal(baseline.mutationsSinceLastEval, 0);
+
+    // 2. Multi-file edits before running verification never increment stalledStreak
+    let state = baseline.nextState;
+    for (let i = 1; i <= 4; i += 1) {
+      const editStep = evaluateMutationStallGuard({
+        priorState: state,
+        isMutating: true,
+        maxStalledMutations: 3
+      });
+      assert.equal(editStep.stalled, false);
+      assert.equal(editStep.stalledStreak, 0);
+      assert.equal(editStep.mutationsSinceLastEval, i);
+      state = editStep.nextState;
+    }
+
+    // 3. Verification with 0 new passing cases increments stalledStreak to 1
+    const stall1 = evaluateMutationStallGuard({
+      priorState: state,
+      isMutating: false,
+      passedCases: 2,
+      totalCases: 6,
+      verificationPassed: false,
+      maxStalledMutations: 3
+    });
+    assert.equal(stall1.stalledStreak, 1);
+    assert.equal(stall1.mutationsSinceLastEval, 0);
+    assert.equal(stall1.stalled, false);
+
+    // 4. Strict improvement (2 -> 4 passing cases) resets stalledStreak to 0
+    const editBeforeImprove = evaluateMutationStallGuard({
+      priorState: stall1.nextState,
+      isMutating: true
+    });
+    const improved = evaluateMutationStallGuard({
+      priorState: editBeforeImprove.nextState,
+      passedCases: 4,
+      totalCases: 6,
+      verificationPassed: false
+    });
+    assert.equal(improved.stalledStreak, 0);
+    assert.equal(improved.bestPassedCases, 4);
+    assert.equal(improved.stalled, false);
+
+    // 5. Three consecutive non-improving verified edit cycles trigger STALLED_MUTATION_LOOP
+    let cur = improved.nextState;
+    let lastEval = null;
+    for (const cases of [4, 3, 4]) {
+      cur = evaluateMutationStallGuard({ priorState: cur, isMutating: true }).nextState;
+      lastEval = evaluateMutationStallGuard({
+        priorState: cur,
+        passedCases: cases,
+        totalCases: 6,
+        verificationPassed: false,
+        maxStalledMutations: 3
+      });
+      cur = lastEval.nextState;
+      if (cases === 3) {
+        // Regression preserves high-water bestPassedCases=4
+        assert.equal(lastEval.bestPassedCases, 4);
+      }
+    }
+    assert.equal(lastEval.stalled, true);
+    assert.equal(lastEval.stalledStreak, 3);
+    assert.equal(lastEval.reason, 'STALLED_MUTATION_LOOP');
+    assert.match(lastEval.correctivePrompt, /bestPassedCases=4/);
+
+    // 6. Full pass resets stalledStreak to 0
+    const allPass = evaluateMutationStallGuard({
+      priorState: lastEval.nextState,
+      passedCases: 6,
+      totalCases: 6,
+      verificationPassed: true
+    });
+    assert.equal(allPass.stalled, false);
+    assert.equal(allPass.stalledStreak, 0);
+    assert.equal(allPass.bestPassedCases, 6);
+  });
+
+  test('INV-GH-14 evaluateSourceFingerprintDrift detects upstream modifications/deletions while exempting session mutations and escaping paths', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-drift-'));
+    try {
+      const keepPath = path.join(tmpDir, 'src', 'keep.js');
+      const modPath = path.join(tmpDir, 'src', 'upstream.js');
+      const delPath = path.join(tmpDir, 'src', 'removed.js');
+      const sessPath = path.join(tmpDir, 'src', 'session_edited.js');
+      fs.mkdirSync(path.dirname(keepPath), { recursive: true });
+
+      const sha = (txt) => crypto.createHash('sha256').update(txt).digest('hex');
+      fs.writeFileSync(keepPath, 'export const KEEP = 1;\n');
+      fs.writeFileSync(modPath, 'export const V = 1;\n');
+      fs.writeFileSync(delPath, 'export const OLD = true;\n');
+      fs.writeFileSync(sessPath, 'export const S = 1;\n');
+
+      const baselineDigests = {
+        './src/keep.js': sha('export const KEEP = 1;\n'),
+        'src\\upstream.js': sha('export const V = 1;\n'),
+        'src/removed.js': sha('export const OLD = true;\n'),
+        'src/session_edited.js': sha('export const S = 1;\n'),
+        '../outside_escape.js': 'deadbeef'
+      };
+
+      // Clean check before upstream changes
+      const clean = evaluateSourceFingerprintDrift({
+        baselineDigests,
+        workspaceDir: tmpDir,
+        sessionMutatedPaths: new Set(['src/session_edited.js'])
+      });
+      assert.equal(clean.drifted, false);
+      assert.equal(clean.checkedCount, 3);
+      assert.equal(clean.reason, null);
+
+      // Mutate session_edited.js (exempt) + upstream.js (flagged) + delete removed.js (flagged)
+      fs.writeFileSync(sessPath, 'export const S = 999;\n');
+      fs.writeFileSync(modPath, 'export const V = 2;\n');
+      fs.unlinkSync(delPath);
+
+      const drifted = evaluateSourceFingerprintDrift({
+        baselineDigests,
+        workspaceDir: tmpDir,
+        sessionMutatedPaths: ['./src/session_edited.js']
+      });
+      assert.equal(drifted.drifted, true);
+      assert.equal(drifted.checkedCount, 3);
+      assert.equal(drifted.reason, 'STALE_GROUNDING_DRIFT');
+      assert.equal(drifted.driftedFiles.length, 2);
+      assert.deepEqual(
+        drifted.driftedFiles.map((f) => ({ path: f.path, status: f.status })),
+        [
+          { path: 'src/upstream.js', status: 'MODIFIED_UPSTREAM' },
+          { path: 'src/removed.js', status: 'DELETED_UPSTREAM' }
+        ]
+      );
+      assert.match(drifted.correctivePrompt, /src\/upstream\.js, src\/removed\.js/);
+
+      // In-memory currentDigests map works without workspaceDir
+      const memDrift = evaluateSourceFingerprintDrift({
+        baselineDigests: { 'a.rs': 'h1', 'b.rs': 'h2' },
+        currentDigests: { 'a.rs': 'h1', 'b.rs': null }
+      });
+      assert.equal(memDrift.drifted, true);
+      assert.equal(memDrift.driftedFiles[0].status, 'DELETED_UPSTREAM');
+
+      // SEC-02: Blocks leaf symlinks and parent-dir symlinks escaping workspaceDir while allowing valid '..foo' filenames
+      const extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-sec02-ext-'));
+      try {
+        const extSecret = path.join(extDir, 'secret.txt');
+        fs.writeFileSync(extSecret, 'secret-payload\n');
+        fs.symlinkSync(extSecret, path.join(tmpDir, 'leaf_escape.txt'));
+        fs.symlinkSync(extDir, path.join(tmpDir, 'dir_escape'));
+        const dotDotFoo = path.join(tmpDir, '..foo.js');
+        fs.writeFileSync(dotDotFoo, 'export const DOT = 1;\n');
+
+        const secCheck = evaluateSourceFingerprintDrift({
+          baselineDigests: {
+            'leaf_escape.txt': '0'.repeat(64),
+            'dir_escape/secret.txt': '0'.repeat(64),
+            'dir_escape/missing_oracle.txt': '0'.repeat(64),
+            '..foo.js': sha('export const DOT = 1;\n').toUpperCase()
+          },
+          workspaceDir: tmpDir
+        });
+        assert.equal(secCheck.checkedCount, 1);
+        assert.equal(secCheck.drifted, false);
+      } finally {
+        fs.rmSync(extDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('INV-GH-15 auditInfallibleAssertions catches Rust unwrap/expect/panic!/todo!/unimplemented! and JS process.exit while honoring // INFALLIBLE: and #[cfg(test)]', () => {
+    const rustSource = [
+      "pub fn parse_header<'a>(raw: &'a str) -> Result<&'a str, String> {",
+      '    let literal = r#"fake .unwrap() and todo!("ignored")"#;',
+      '    // INFALLIBLE: split_once verified non-empty prefix above',
+      '    let clean = Some(raw).unwrap();',
+      '    letinline = Some(clean).expect("ok"); // INFALLIBLE: clean is bound right above',
+      '    let bad_unwrap = Some(literal).unwrap();',
+      '    // INFALLIBLE: justification never excuses todo! stubs',
+      '    todo!("finish edge case")',
+      '}',
+      '',
+      '#[cfg(test)]',
+      '#[allow(clippy::unwrap_used)]',
+      'mod tests {',
+      '    #[test]',
+      '    fn unit_test_allows_unwrap() {',
+      '        let x: Option<i32> = Some(1);',
+      '        assert_eq!(x.unwrap(), 1);',
+      '        panic!("test panic allowed");',
+      '    }',
+      '}',
+      '',
+      '#[cfg(test)]',
+      'mod external_tests;',
+      '',
+      'pub fn post_decl(flag: bool) -> Result<i32, String> {',
+      '    if !flag { unimplemented!() }',
+      '    Ok(1)',
+      '}'
+    ].join('\n');
+
+    const rustAudit = auditInfallibleAssertions({
+      code: rustSource,
+      filePath: 'src/parser.rs'
+    });
+    assert.equal(rustAudit.language, 'rust');
+    assert.equal(rustAudit.fallibleContractDetected, true);
+    assert.equal(rustAudit.passed, false);
+    assert.equal(rustAudit.reason, 'UNEXPLAINED_INFALLIBLE_ASSERTION');
+    assert.deepEqual(
+      rustAudit.findings.map((f) => ({ line: f.line, kind: f.kind })),
+      [
+        { line: 6, kind: 'unwrap' },
+        { line: 8, kind: 'todo!' },
+        { line: 26, kind: 'unimplemented!' }
+      ]
+    );
+
+    // JS fallible envelope module catches unexplained process.exit and rejects string-spoofed comments
+    const jsSource = [
+      "import { okEnvelope, errorEnvelope } from './http.js';",
+      'export function handleReq(input) {',
+      '  const msg = "never call process.exit(1) here";',
+      '  // INFALLIBLE: fatal bootstrap invariant check',
+      '  if (input === "BOOTSTRAP_FATAL") process.exit(2);',
+      '  const spoof = "// INFALLIBLE: fake inside string"; process.exit(1);',
+      '  const tmpl = `interpolated: ${input ? "ok" : process.exit(3)}`;',
+      '  return okEnvelope("svc", msg + tmpl, {});',
+      '}'
+    ].join('\n');
+
+    const jsAudit = auditInfallibleAssertions({
+      code: jsSource,
+      filePath: 'src/handler.js'
+    });
+    assert.equal(jsAudit.language, 'javascript');
+    assert.equal(jsAudit.fallibleContractDetected, true);
+    assert.equal(jsAudit.passed, false);
+    assert.deepEqual(
+      jsAudit.findings.map((f) => ({ line: f.line, kind: f.kind })),
+      [
+        { line: 6, kind: 'process.exit' },
+        { line: 7, kind: 'process.exit' }
+      ]
+    );
+
+    // Non-fallible CLI script is exempt by default unless requireFallibleContract === false
+    const cliCode = 'if (!process.argv[2]) process.exit(1);\n';
+    assert.equal(auditInfallibleAssertions({ code: cliCode, filePath: 'bin/cli.js' }).passed, true);
+    assert.equal(
+      auditInfallibleAssertions({ code: cliCode, filePath: 'bin/cli.js', requireFallibleContract: false }).passed,
+      false
+    );
+  });
+
+  test('createGroundedHarnessLoop integrates INV-GH-13..15 across interceptToolCall, recordToolOutcome, verifyStop, and getStats', () => {
+    const loop = createGroundedHarnessLoop({
+      model: 'gemini-4-argon',
+      maxStalledMutations: 2,
+      fileDigests: {
+        'src/engine.rs': 'sha_base_engine',
+        'src/shared.rs': 'sha_base_shared'
+      }
+    });
+
+    // Baseline test run: 1/4 passing
+    const t0 = loop.interceptToolCall('bash', { command: 'cargo test' }, { isMutating: false });
+    loop.recordToolOutcome(t0.data.callSignature, {
+      ok: false,
+      isMutating: false,
+      passedCases: 1,
+      totalCases: 4,
+      verificationPassed: false
+    });
+
+    // Cycle 1: edit src/engine.rs -> test still 1/4 (stalledStreak = 1)
+    const e1 = loop.interceptToolCall('write_file', { path: 'src/engine.rs', content: 'v1' }, { isMutating: true });
+    assert.equal(e1.data.allowed, true);
+    loop.recordToolOutcome(e1.data.callSignature, { ok: true, isMutating: true, pendingDiffsDelta: 1 });
+
+    const t1 = loop.interceptToolCall('bash', { command: 'cargo test -- --nocapture' }, { isMutating: false });
+    const o1 = loop.recordToolOutcome(t1.data.callSignature, {
+      ok: false,
+      isMutating: false,
+      passedCases: 1,
+      totalCases: 4,
+      verificationPassed: false
+    });
+    assert.equal(o1.data.stalledStreak, 1);
+
+    // Cycle 2: edit src/engine.rs -> test still 1/4 (stalledStreak = 2 >= maxStalledMutations)
+    const e2 = loop.interceptToolCall('write_file', { path: 'src/engine.rs', content: 'v2' }, { isMutating: true });
+    assert.equal(e2.data.allowed, true);
+    loop.recordToolOutcome(e2.data.callSignature, { ok: true, isMutating: true });
+
+    const t2 = loop.interceptToolCall('bash', { command: 'cargo test -q' }, { isMutating: false });
+    const o2 = loop.recordToolOutcome(t2.data.callSignature, {
+      ok: false,
+      isMutating: false,
+      passedCases: 1,
+      totalCases: 4,
+      verificationPassed: false
+    });
+    assert.equal(o2.data.stalledStreak, 2);
+
+    // Next blind mutation is held with HOLD_STALLED_MUTATION while read calls remain allowed
+    const heldMut = loop.interceptToolCall('write_file', { path: 'src/engine.rs', content: 'v3' }, { isMutating: true });
+    assert.equal(heldMut.data.allowed, false);
+    assert.equal(heldMut.data.decision, 'HOLD_STALLED_MUTATION');
+    assert.equal(heldMut.data.code, 'STALLED_MUTATION_LOOP');
+    assert.equal(heldMut.data.stalledStreak, 2);
+    assert.equal(heldMut.data.bestPassedCases, 1);
+
+    const readAllowed = loop.interceptToolCall('read_file', { path: 'docs/spec.md' }, { isMutating: false });
+    assert.equal(readAllowed.data.allowed, true);
+    // Reset stall after user clarifies requirements, then verify passes 4/4
+    loop.recordToolOutcome(readAllowed.data.callSignature, {
+      ok: true,
+      isMutating: false,
+      resetMutationStall: true
+    });
+
+    const e3 = loop.interceptToolCall('write_file', { path: 'src/engine.rs', content: 'v3_clarified' }, { isMutating: true });
+    assert.equal(e3.data.allowed, true);
+    loop.recordToolOutcome(e3.data.callSignature, { ok: true, isMutating: true });
+    loop.recordToolOutcome('cargo_test_pass', {
+      ok: true,
+      isMutating: false,
+      passedCases: 4,
+      totalCases: 4,
+      verificationPassed: true,
+      pendingDiffsDelta: -1
+    });
+
+    // verifyStop catches upstream drift on src/shared.rs while ignoring session-mutated src/engine.rs
+    const stopStale = loop.verifyStop({
+      stopRequested: true,
+      assistantText: 'Implemented engine.',
+      currentFileDigests: {
+        'src/engine.rs': 'sha_session_v3',
+        'src/shared.rs': 'sha_upstream_changed'
+      }
+    });
+    assert.equal(stopStale.data.allowStop, false);
+    assert.equal(stopStale.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+    assert.equal(stopStale.data.reason, 'STALE_GROUNDING_DRIFT');
+    assert.equal(stopStale.data.driftedFiles.length, 1);
+    assert.equal(stopStale.data.driftedFiles[0].path, 'src/shared.rs');
+
+    // verifyStop catches unexplained .unwrap() in auditedFiles
+    const stopPanic = loop.verifyStop({
+      stopRequested: true,
+      assistantText: 'Implemented engine.',
+      currentFileDigests: {
+        'src/engine.rs': 'sha_session_v3',
+        'src/shared.rs': 'sha_base_shared'
+      },
+      auditedFiles: [
+        {
+          filePath: 'src/engine.rs',
+          code: 'pub fn run(x: Option<i32>) -> Result<i32, String> {\n    Ok(x.unwrap())\n}\n'
+        }
+      ]
+    });
+    assert.equal(stopPanic.data.allowStop, false);
+    assert.equal(stopPanic.data.action, 'REJECT_UNEXPLAINED_PANIC');
+    assert.equal(stopPanic.data.reason, 'UNEXPLAINED_INFALLIBLE_ASSERTION');
+    assert.equal(stopPanic.data.infallibleFindings.length, 1);
+
+    // Clean stop once panic is replaced with Result handling
+    const stopClean = loop.verifyStop({
+      stopRequested: true,
+      assistantText: 'Implemented engine cleanly.',
+      currentFileDigests: {
+        'src/engine.rs': 'sha_session_v3',
+        'src/shared.rs': 'sha_base_shared'
+      },
+      auditedFiles: [
+        {
+          filePath: 'src/engine.rs',
+          code: 'pub fn run(x: Option<i32>) -> Result<i32, String> {\n    x.ok_or_else(|| "missing".to_string())\n}\n'
+        }
+      ]
+    });
+    assert.equal(stopClean.data.allowStop, true);
+    assert.equal(stopClean.data.action, 'ALLOW_STOP');
+
+    const finalStats = loop.getStats();
+    assert.equal(finalStats.stalledMutationHolds, 1);
+    assert.equal(finalStats.staleGroundingBlocks, 1);
+    assert.equal(finalStats.infallibleAuditBlocks, 1);
   });
 });
