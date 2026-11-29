@@ -1599,10 +1599,11 @@ def _render_grouped_recall_blocks(
         scope = str(fact.get("scope") or "default")
         provider = str(fact.get("provider") or "default")
         blocks.setdefault((scope, provider), []).append(str(fact.get("text") or ""))
-    rendered_parts = [
-        f"{_format_recall_heading(scope, provider, labels)}\n{quote_untrusted_block('\n'.join(rows), fence_label)}"
-        for (scope, provider), rows in blocks.items()
-    ]
+    rendered_parts: list[str] = []
+    for (scope, provider), rows in blocks.items():
+        heading = _format_recall_heading(scope, provider, labels)
+        body = quote_untrusted_block("\n".join(rows), fence_label)
+        rendered_parts.append(f"{heading}\n{body}")
     return "\n\n".join(rendered_parts)
 
 
