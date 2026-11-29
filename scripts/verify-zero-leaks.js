@@ -99,7 +99,7 @@ function hasDisallowedOrgHandleUsage(line) {
         .replace(/Copyright\s*\(c\)\s*\d{4}\s*kruschdev\b/gi, '')
         .replace(/name\s*=\s*["']kruschdev["']/gi, '')
         .replace(/©\s*`?kruschdev`?/gi, '')
-        .replace(/`kruschdev\/[A-Za-z0-9_.-]+`/gi, '');
+        .replace(/[`'"]kruschdev\/[A-Za-z0-9_.-]+[`'"]/gi, '');
     return /\bkruschdev\b/i.test(scrubbed);
 }
 
