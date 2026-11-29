@@ -140,3 +140,132 @@ export interface DefineReadinessMcpToolOptions {
 export declare function defineReadinessMcpTool(
     options?: DefineReadinessMcpToolOptions
 ): McpToolDefinition;
+
+export declare const DEFAULT_CORE_TOOL_BUDGET: number;
+
+export declare const DEFAULT_ENABLE_PACK_TOOL: string;
+
+export interface McpToolPackInput {
+    id?: string;
+    slug?: string;
+    purpose?: string;
+    aliases?: ReadonlyArray<string>;
+    tools: ReadonlyArray<McpToolInput>;
+}
+
+export interface NormalizedMcpToolPack {
+    id: string;
+    slug: string;
+    purpose: string;
+    aliases: string[];
+    tools: McpToolDefinition[];
+}
+
+export interface PackChangeEvent {
+    action: 'enable' | 'disable';
+    pack: string;
+    tools: string[];
+}
+
+export interface CreatePackAwareMcpRegistryOptions {
+    coreTools?: ReadonlyArray<McpToolInput>;
+    packs?: ReadonlyArray<McpToolPackInput>;
+    initialPacks?: 'none' | 'all' | ReadonlyArray<string>;
+    maxCoreTools?: number;
+    enablePackToolName?: string;
+    enforceBudget?: boolean;
+    onToolsChanged?: ((event: PackChangeEvent) => void) | null;
+}
+
+export interface EnablePackSuccessResult {
+    ok: true;
+    pack: string;
+    newlyEnabled: boolean;
+    alreadyEnabled: boolean;
+    toolsAdded: string[];
+    packTools: string[];
+    activeToolCount: number;
+    listChanged: boolean;
+}
+
+export interface UnknownPackResult {
+    ok: false;
+    error: 'UNKNOWN_PACK';
+    requested: string;
+    suggestions: string[];
+    availablePacks: string[];
+    message: string;
+    listChanged: false;
+}
+
+export type EnablePackResult = EnablePackSuccessResult | UnknownPackResult;
+
+export interface DisablePackSuccessResult {
+    ok: true;
+    pack: string;
+    newlyDisabled: boolean;
+    activeToolCount: number;
+    listChanged: boolean;
+}
+
+export type DisablePackResult = DisablePackSuccessResult | UnknownPackResult;
+
+export interface CoreToolBudgetReport {
+    ok: boolean;
+    coreCount: number;
+    controlToolIncluded: boolean;
+    totalDefaultCount: number;
+    maxCoreTools: number;
+    packCount: number;
+    totalRegisteredTools: number;
+    violations: string[];
+}
+
+export interface PackAwareMcpRegistryState {
+    maxCoreTools: number;
+    coreTools: string[];
+    enablePackToolName: string | null;
+    enabledPacks: string[];
+    availablePacks: string[];
+    activeTools: string[];
+}
+
+export interface PackAwareMcpRegistry {
+    maxCoreTools: number;
+    enablePackToolName: string | null;
+    coreTools: McpToolDefinition[];
+    packs: NormalizedMcpToolPack[];
+    listTools: () => McpToolDefinition[];
+    resolvePack: (nameOrAlias: string) => NormalizedMcpToolPack | null;
+    enablePack: (nameOrAlias: string) => EnablePackResult;
+    disablePack: (nameOrAlias: string) => DisablePackResult;
+    handleControlTool: (args?: Record<string, unknown>) => {
+        listChanged: boolean;
+        result: McpToolResult;
+    };
+    isToolActive: (toolName: string) => boolean;
+    getToolDefinition: (toolName: string) => McpToolDefinition | null;
+    getPackForTool: (toolName: string) => string | null;
+    assertCoreToolBudget: () => CoreToolBudgetReport;
+    getState: () => PackAwareMcpRegistryState;
+}
+
+export interface PackAwareMcpServerHandle {
+    server: any;
+    registry: PackAwareMcpRegistry;
+    listTools: () => Promise<{ tools: McpToolDefinition[] }>;
+    callTool: (request: {
+        params?: { name?: string; arguments?: Record<string, unknown> };
+    }) => Promise<McpToolResult>;
+}
+
+export declare function createPackAwareMcpRegistry(
+    options?: CreatePackAwareMcpRegistryOptions
+): PackAwareMcpRegistry;
+
+export declare function registerPackAwareMcpHandlers(
+    server: any,
+    registry: PackAwareMcpRegistry,
+    toolHandler: McpToolHandler,
+    options?: RegisterMcpHandlersOptions
+): PackAwareMcpServerHandle;

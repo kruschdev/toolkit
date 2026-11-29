@@ -6,7 +6,8 @@
  * Zero external native dependencies for cross-node fleet portability.
  */
 
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
 
 /**
  * Find matching closing brace for a block starting at startIdx in content.
@@ -941,4 +942,944 @@ export function extractSymbolsAndImports(content, filePath) {
         console.warn(`[ast-chunker] Failed parsing symbols for ${filePath}: ${err.message}`);
         return { symbols: [], imports: [] };
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shrink-Only Import-Layer & Runtime Cycle Ratchet
+// Harvested from permitzip/mutinybim (Apache-2.0) `import-layers.test.ts`
+// ---------------------------------------------------------------------------
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete',
+    'await', 'yield', 'else', 'do', 'new', 'instanceof',
+]);
+
+/**
+ * Scan JS/TS or Python source into a 1:1 offset-aligned masked buffer where:
+ * - Comments are replaced with spaces (preserving newlines).
+ * - String literal interiors (including Python triple-quoted docstrings and JS
+ *   template static chunks) are blanked to spaces (preserving outer quotes & newlines),
+ *   while JS template `${...}` expressions remain unmasked code.
+ * - JS regex literal bodies `/.../` are blanked so embedded quotes or `//`/`/*`
+ *   cannot corrupt lexer state.
+ *
+ * @param {string} source
+ * @param {{ language?: 'js' | 'ts' | 'python' }} [options]
+ * @returns {string}
+ */
+function maskSourcePreserveOffsets(source, { language = 'ts' } = {}) {
+    const n = source.length;
+    const out = new Array(n);
+
+    if (language === 'python') {
+        let i = 0;
+        while (i < n) {
+            const ch = source[i];
+            if (ch === '#') {
+                while (i < n && source[i] !== '\n') {
+                    out[i] = ' ';
+                    i += 1;
+                }
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                // Detect Python f-string prefix (`f`, `F`, `rf`, `fr`, etc.) for PEP 701 multiline `{...}` expressions
+                let prefIdx = i - 1;
+                while (prefIdx >= 0 && /[a-zA-Z]/.test(source[prefIdx])) prefIdx -= 1;
+                const prefixStr = prefIdx < 0 || !/[\w$]/.test(source[prefIdx])
+                    ? source.slice(prefIdx + 1, i).toLowerCase()
+                    : '';
+                const isFString = /^[rbu]*f[rbu]*$/.test(prefixStr);
+                const triple = source[i + 1] === ch && source[i + 2] === ch;
+                if (triple) {
+                    out[i] = ch;
+                    out[i + 1] = ch;
+                    out[i + 2] = ch;
+                    i += 3;
+                    while (i < n) {
+                        if (source[i] === '\\' && i + 1 < n) {
+                            out[i] = ' ';
+                            out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                            i += 2;
+                            continue;
+                        }
+                        if (source[i] === ch && source[i + 1] === ch && source[i + 2] === ch) {
+                            out[i] = ch;
+                            out[i + 1] = ch;
+                            out[i + 2] = ch;
+                            i += 3;
+                            break;
+                        }
+                        out[i] = source[i] === '\n' ? '\n' : ' ';
+                        i += 1;
+                    }
+                    continue;
+                }
+                out[i] = ch;
+                i += 1;
+                let exprBraceDepth = 0;
+                while (i < n) {
+                    if (source[i] === '\\' && i + 1 < n) {
+                        out[i] = ' ';
+                        out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                        i += 2;
+                        continue;
+                    }
+                    if (isFString) {
+                        if (source[i] === '{' && source[i + 1] === '{') {
+                            out[i] = ' ';
+                            out[i + 1] = ' ';
+                            i += 2;
+                            continue;
+                        }
+                        if (source[i] === '}' && source[i + 1] === '}' && exprBraceDepth === 0) {
+                            out[i] = ' ';
+                            out[i + 1] = ' ';
+                            i += 2;
+                            continue;
+                        }
+                        if (source[i] === '{') {
+                            exprBraceDepth += 1;
+                            out[i] = ' ';
+                            i += 1;
+                            continue;
+                        }
+                        if (source[i] === '}' && exprBraceDepth > 0) {
+                            exprBraceDepth -= 1;
+                            out[i] = ' ';
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if (source[i] === ch && exprBraceDepth === 0) {
+                        out[i] = ch;
+                        i += 1;
+                        break;
+                    }
+                    if (source[i] === '\n') {
+                        out[i] = '\n';
+                        i += 1;
+                        if (exprBraceDepth === 0) break;
+                        continue;
+                    }
+                    out[i] = ' ';
+                    i += 1;
+                }
+                continue;
+            }
+            out[i] = ch;
+            i += 1;
+        }
+        return out.join('');
+    }
+
+    // JS/TS lexer with comments, strings, regex literals, and nested template `${...}` tracking
+    let i = 0;
+    let prevToken = 'expr'; // 'expr' => `/` begins regex; 'value' => `/` is division
+    const templateBraceDepths = [];
+
+    while (i < n) {
+        const ch = source[i];
+        const next = source[i + 1];
+
+        // Line comment
+        if (ch === '/' && next === '/') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < n && source[i] !== '\n') {
+                out[i] = ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment
+        if (ch === '/' && next === '*') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < n) {
+                if (source[i] === '*' && source[i + 1] === '/') {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    break;
+                }
+                out[i] = source[i] === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        // Single or double-quoted string (resets on unescaped newline)
+        if (ch === '"' || ch === "'") {
+            out[i] = ch;
+            i += 1;
+            while (i < n) {
+                if (source[i] === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (source[i] === ch) {
+                    out[i] = ch;
+                    i += 1;
+                    break;
+                }
+                if (source[i] === '\n') {
+                    out[i] = '\n';
+                    i += 1;
+                    break;
+                }
+                out[i] = ' ';
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        // Template literal start
+        if (ch === '`') {
+            out[i] = '`';
+            i += 1;
+            while (i < n) {
+                if (source[i] === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (source[i] === '`') {
+                    out[i] = '`';
+                    i += 1;
+                    prevToken = 'value';
+                    break;
+                }
+                if (source[i] === '$' && source[i + 1] === '{') {
+                    out[i] = '$';
+                    out[i + 1] = '{';
+                    i += 2;
+                    templateBraceDepths.push(0);
+                    prevToken = 'expr';
+                    break;
+                }
+                out[i] = source[i] === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        // Closing brace of a template `${...}` expression resumes template chunk
+        if (ch === '}' && templateBraceDepths.length > 0) {
+            const top = templateBraceDepths[templateBraceDepths.length - 1];
+            if (top === 0) {
+                templateBraceDepths.pop();
+                out[i] = '}';
+                i += 1;
+                while (i < n) {
+                    if (source[i] === '\\' && i + 1 < n) {
+                        out[i] = ' ';
+                        out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                        i += 2;
+                        continue;
+                    }
+                    if (source[i] === '`') {
+                        out[i] = '`';
+                        i += 1;
+                        prevToken = 'value';
+                        break;
+                    }
+                    if (source[i] === '$' && source[i + 1] === '{') {
+                        out[i] = '$';
+                        out[i + 1] = '{';
+                        i += 2;
+                        templateBraceDepths.push(0);
+                        prevToken = 'expr';
+                        break;
+                    }
+                    out[i] = source[i] === '\n' ? '\n' : ' ';
+                    i += 1;
+                }
+                continue;
+            }
+            templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
+            out[i] = '}';
+            i += 1;
+            prevToken = 'expr';
+            continue;
+        }
+
+        if (ch === '{' && templateBraceDepths.length > 0) {
+            templateBraceDepths[templateBraceDepths.length - 1] += 1;
+            out[i] = '{';
+            i += 1;
+            prevToken = 'expr';
+            continue;
+        }
+
+        // Regex literal when in expression position
+        if (ch === '/' && prevToken === 'expr') {
+            out[i] = '/';
+            i += 1;
+            let inCharClass = false;
+            while (i < n) {
+                const rc = source[i];
+                if (rc === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (rc === '\n') {
+                    out[i] = '\n';
+                    i += 1;
+                    break;
+                }
+                if (rc === '[') {
+                    inCharClass = true;
+                    out[i] = ' ';
+                    i += 1;
+                    continue;
+                }
+                if (rc === ']' && inCharClass) {
+                    inCharClass = false;
+                    out[i] = ' ';
+                    i += 1;
+                    continue;
+                }
+                if (rc === '/' && !inCharClass) {
+                    out[i] = '/';
+                    i += 1;
+                    while (i < n && /[a-z]/i.test(source[i])) {
+                        out[i] = source[i];
+                        i += 1;
+                    }
+                    break;
+                }
+                out[i] = ' ';
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        // Identifier / keyword
+        if (/[A-Za-z_$]/.test(ch)) {
+            const start = i;
+            while (i < n && /[\w$]/.test(source[i])) {
+                out[i] = source[i];
+                i += 1;
+            }
+            const word = source.slice(start, i);
+            prevToken = REGEX_PREFIX_KEYWORDS.has(word) ? 'expr' : 'value';
+            continue;
+        }
+
+        // Number
+        if (/[0-9]/.test(ch)) {
+            while (i < n && /[0-9a-fA-FxXoObBn._]/.test(source[i])) {
+                out[i] = source[i];
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        // Whitespace keeps previous token state
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            out[i] = ch;
+            i += 1;
+            continue;
+        }
+
+        // Punctuators
+        out[i] = ch;
+        i += 1;
+        prevToken = ch === ')' || ch === ']' ? 'value' : 'expr';
+    }
+
+    return out.join('');
+}
+
+function buildNewlineOffsets(source) {
+    const offsets = [0];
+    for (let i = 0; i < source.length; i++) {
+        if (source.charCodeAt(i) === 10) offsets.push(i + 1);
+    }
+    return offsets;
+}
+
+function offsetToLineBinary(newlineOffsets, offset) {
+    if (offset <= 0 || newlineOffsets.length <= 1) return 1;
+    let lo = 0;
+    let hi = newlineOffsets.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (newlineOffsets[mid] <= offset) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return Math.max(1, lo);
+}
+
+function isTypeOnlyImportClause(clause) {
+    const trimmed = String(clause ?? '').replace(/\s+/g, ' ').trim();
+    if (!trimmed) return false;
+    if (/^type(?:\s+\*|\s+\{|\s+[A-Za-z_$])/.test(trimmed)) return true;
+    const braces = trimmed.match(/^\{([\s\S]*)\}$/);
+    if (!braces) return false;
+    const inner = braces[1].trim();
+    if (!inner) return false;
+    const names = inner
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    return names.length > 0 && names.every((item) => /^type\s+/.test(item));
+}
+
+/**
+ * Extract runtime import/re-export specifiers from JS/TS (or Python) source code,
+ * accurately skipping comments, string/docstring/regex bodies, and TypeScript
+ * type-only imports (`import type`, `export type`, `import { type X }`,
+ * `import type X = require(...)`) while retaining mixed imports, `export * from`,
+ * and side-effect imports.
+ *
+ * @param {string} source
+ * @param {{ language?: 'js' | 'ts' | 'python', includeRequire?: boolean }} [options={}]
+ * @returns {Array<{ specifier: string, kind: 'import' | 'export' | 'side-effect' | 'require', isRelative: boolean, line: number }>}
+ */
+export function extractRuntimeImports(source, options = {}) {
+    if (typeof source !== 'string' || source.length === 0) return [];
+    const language = options?.language || 'ts';
+    const newlineOffsets = buildNewlineOffsets(source);
+
+    if (language === 'python') {
+        const masked = maskSourcePreserveOffsets(source, { language: 'python' });
+        const out = [];
+        const seen = new Set();
+        const addPy = (spec, kind, idx) => {
+            const key = `${spec}:${kind}`;
+            if (!spec || seen.has(key)) return;
+            seen.add(key);
+            out.push({
+                specifier: spec,
+                kind,
+                isRelative: spec.startsWith('.'),
+                line: offsetToLineBinary(newlineOffsets, idx),
+            });
+        };
+
+        // Bare-dot relative imports: `from . import foo, bar as b` or parenthesized `from .. import (\n a,\n b\n)`
+        const bareDotRe = /(?:^|;)[ \t]*from[ \t]+(\.+)[ \t]+import[ \t]+(?:\(([\s\S]*?)\)|([^\n;]+))/gm;
+        for (const m of masked.matchAll(bareDotRe)) {
+            const dots = m[1];
+            const namesBody = (m[2] ?? m[3] ?? '').replace(/\\\n/g, ' ');
+            let addedAny = false;
+            for (const part of namesBody.split(',')) {
+                const sym = part.trim().split(/\s+as\s+/)[0].trim();
+                if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym)) {
+                    addPy(`${dots}${sym}`, 'import', m.index ?? 0);
+                    addedAny = true;
+                }
+            }
+            if (!addedAny) addPy(dots, 'import', m.index ?? 0);
+        }
+
+        // Standard `from pkg.mod import ...` or `from .sub import ...`
+        for (const m of masked.matchAll(/(?:^|;)[ \t]*from[ \t]+(\.+[A-Za-z_][A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import\b/gm)) {
+            addPy(m[1], 'import', m.index ?? 0);
+        }
+
+        // `import a, b as c`
+        for (const m of masked.matchAll(/(?:^|;)[ \t]*import[ \t]+([A-Za-z_][A-Za-z0-9_.]*(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?)*)/gm)) {
+            for (const part of m[1].split(',')) {
+                const mod = part.trim().split(/\s+as\s+/)[0].trim();
+                if (mod) addPy(mod, 'import', m.index ?? 0);
+            }
+        }
+        return out.sort((a, b) => a.line - b.line || (a.specifier < b.specifier ? -1 : a.specifier > b.specifier ? 1 : 0));
+    }
+
+    const masked = maskSourcePreserveOffsets(source, { language: 'ts' });
+    const out = [];
+    const seen = new Set();
+    const add = (specifier, kind, idx) => {
+        if (!specifier || seen.has(specifier)) return;
+        seen.add(specifier);
+        out.push({
+            specifier,
+            kind,
+            isRelative: specifier.startsWith('.'),
+            line: offsetToLineBinary(newlineOffsets, idx),
+        });
+    };
+
+    const readSpecFromRaw = (quoteStartOffset, quoteLen) => {
+        if (quoteLen < 2) return '';
+        return source.slice(quoteStartOffset + 1, quoteStartOffset + quoteLen - 1);
+    };
+
+    // Bounded ESM import/export clauses (no cross-statement ASI capture, no O(K^2) ReDoS)
+    const clausePattern =
+        '(?:type\\s+)?(?:\\*(?:\\s+as\\s+[A-Za-z_$][\\w$]*)?|[A-Za-z_$][\\w$]*(?:\\s*,\\s*(?:\\{[^};]{0,4000}\\}|\\*\\s+as\\s+[A-Za-z_$][\\w$]*))?|\\{[^};]{0,4000}\\})';
+    const importExportRe = new RegExp(
+        `(?:^|[;\\n}])\\s*(import|export)\\s+(${clausePattern})\\s*from\\s*(["'][^"'\\n]*["'])`,
+        'g'
+    );
+    for (const m of masked.matchAll(importExportRe)) {
+        const stmt = m[1];
+        const clause = m[2] ?? '';
+        const quoted = m[3] ?? '';
+        if (!isTypeOnlyImportClause(clause)) {
+            const lead = m[0].length - m[0].replace(/^[\s;}]+/, '').length;
+            const quoteOffset = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+            const spec = readSpecFromRaw(quoteOffset, quoted.length);
+            add(spec, stmt === 'export' ? 'export' : 'import', (m.index ?? 0) + lead);
+        }
+    }
+
+    const sideEffectRe = /(?:^|[;\n}])\s*import\s*(["'][^"'\n]*["'])/g;
+    for (const m of masked.matchAll(sideEffectRe)) {
+        const quoted = m[1] ?? '';
+        const lead = m[0].length - m[0].replace(/^[\s;}]+/, '').length;
+        const quoteOffset = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+        const spec = readSpecFromRaw(quoteOffset, quoted.length);
+        add(spec, 'side-effect', (m.index ?? 0) + lead);
+    }
+
+    if (options?.includeRequire !== false) {
+        // Blank out `import type X = require(...)` / `export type X = require(...)` before scanning require()
+        const maskedForReq = masked.replace(
+            /\b(?:import|export)\s+type\s+[A-Za-z_$][\w$]*\s*=\s*require\s*\(\s*["'][^"'\n]*["']\s*\)/g,
+            (seg) => seg.replace(/[^\n]/g, ' ')
+        );
+        const requireRe = /(?<![.\w$])require\s*\(\s*(["'][^"'\n]*["'])\s*\)/g;
+        for (const m of maskedForReq.matchAll(requireRe)) {
+            const quoted = m[1] ?? '';
+            const quoteOffset = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+            const spec = readSpecFromRaw(quoteOffset, quoted.length);
+            add(spec, 'require', m.index ?? 0);
+        }
+    }
+
+    return out.sort((a, b) => a.line - b.line || (a.specifier < b.specifier ? -1 : a.specifier > b.specifier ? 1 : 0));
+}
+
+function normalizeGraphMap(graph) {
+    const map = new Map();
+    if (!graph) return map;
+    const entries = graph instanceof Map ? [...graph.entries()] : Object.entries(graph);
+    for (const [rawFrom, rawTargets] of entries) {
+        const from = String(rawFrom);
+        const targets = [];
+        const seen = new Set();
+        if (rawTargets && typeof rawTargets[Symbol.iterator] === 'function') {
+            for (const t of rawTargets) {
+                const target = String(t);
+                if (!seen.has(target)) {
+                    seen.add(target);
+                    targets.push(target);
+                }
+            }
+        }
+        targets.sort();
+        map.set(from, targets);
+    }
+    return map;
+}
+
+/**
+ * Find all runtime import cycles as deterministic strongly connected components (SCCs)
+ * using iterative Tarjan's algorithm (safe for graphs of arbitrary depth).
+ *
+ * @param {Map<string, Iterable<string>> | Record<string, string[]>} graph
+ * @param {{ includeSelfLoops?: boolean }} [options={}]
+ * @returns {string[][]} Sorted list of sorted cycle groups
+ */
+export function findRuntimeCycleGroups(graph, options = {}) {
+    const includeSelfLoops = options?.includeSelfLoops !== false;
+    const adj = normalizeGraphMap(graph);
+    const nodes = [...adj.keys()].sort();
+
+    let nextIndex = 0;
+    const indexMap = new Map();
+    const lowlink = new Map();
+    const onStack = new Set();
+    const tarjanStack = [];
+    const groups = [];
+
+    for (const startNode of nodes) {
+        if (indexMap.has(startNode)) continue;
+
+        const callStack = [{ node: startNode, neighbors: adj.get(startNode) || [], edgeIdx: 0 }];
+        indexMap.set(startNode, nextIndex);
+        lowlink.set(startNode, nextIndex);
+        nextIndex += 1;
+        tarjanStack.push(startNode);
+        onStack.add(startNode);
+
+        while (callStack.length > 0) {
+            const frame = callStack[callStack.length - 1];
+            if (frame.edgeIdx < frame.neighbors.length) {
+                const next = frame.neighbors[frame.edgeIdx];
+                frame.edgeIdx += 1;
+                if (!adj.has(next)) continue;
+
+                if (!indexMap.has(next)) {
+                    indexMap.set(next, nextIndex);
+                    lowlink.set(next, nextIndex);
+                    nextIndex += 1;
+                    tarjanStack.push(next);
+                    onStack.add(next);
+                    callStack.push({ node: next, neighbors: adj.get(next) || [], edgeIdx: 0 });
+                } else if (onStack.has(next)) {
+                    lowlink.set(frame.node, Math.min(lowlink.get(frame.node), indexMap.get(next)));
+                }
+            } else {
+                callStack.pop();
+                if (callStack.length > 0) {
+                    const parent = callStack[callStack.length - 1];
+                    lowlink.set(parent.node, Math.min(lowlink.get(parent.node), lowlink.get(frame.node)));
+                }
+
+                if (lowlink.get(frame.node) === indexMap.get(frame.node)) {
+                    const component = [];
+                    while (tarjanStack.length > 0) {
+                        const member = tarjanStack.pop();
+                        onStack.delete(member);
+                        component.push(member);
+                        if (member === frame.node) break;
+                    }
+                    component.sort();
+                    if (component.length > 1) {
+                        groups.push(component);
+                    } else if (includeSelfLoops && (adj.get(frame.node) || []).includes(frame.node)) {
+                        groups.push(component);
+                    }
+                }
+            }
+        }
+    }
+
+    groups.sort((a, b) => a[0].localeCompare(b[0]) || a.length - b.length);
+    return groups;
+}
+
+function compileNodeMatcher(matcher) {
+    if (typeof matcher === 'function') return matcher;
+    if (matcher instanceof RegExp) {
+        const stateless = new RegExp(matcher.source, matcher.flags.replace(/[gy]/g, ''));
+        return (node) => stateless.test(node);
+    }
+    if (typeof matcher === 'string') return (node) => node.startsWith(matcher);
+    if (Array.isArray(matcher)) {
+        const sub = matcher.map(compileNodeMatcher);
+        return (node, isRel) => sub.some((fn) => fn(node, isRel));
+    }
+    return () => false;
+}
+
+/**
+ * Evaluate architectural layer rules against a module dependency graph.
+ *
+ * @param {Map<string, Iterable<string>> | Record<string, string[]>} graph
+ * @param {Array<{ id: string, why?: string, from: any, to: any, requireRelative?: boolean, forbidRelative?: boolean, allowSelfEdge?: boolean }>} rules
+ * @param {{ relativeEdges?: ReadonlySet<string> | string[] }} [options={}]
+ * @returns {Record<string, string[]>}
+ */
+export function evaluateLayerRules(graph, rules = [], options = {}) {
+    const adj = normalizeGraphMap(graph);
+    const relSet =
+        options?.relativeEdges instanceof Set
+            ? options.relativeEdges
+            : new Set(Array.isArray(options?.relativeEdges) ? options.relativeEdges : []);
+    const out = Object.create(null);
+
+    for (const rule of rules) {
+        if (!rule || typeof rule.id !== 'string' || !rule.id.trim()) continue;
+        const fromMatch = compileNodeMatcher(rule.from);
+        const toMatch = compileNodeMatcher(rule.to);
+        const found = [];
+
+        for (const [from, targets] of adj.entries()) {
+            if (!fromMatch(from, false)) continue;
+            for (const to of targets) {
+                if (to === from && rule.allowSelfEdge !== true) continue;
+                const edgeKey = `${from} -> ${to}`;
+                const isRelative = relSet.has(edgeKey);
+                if (rule.requireRelative === true && !isRelative) continue;
+                if (rule.forbidRelative === true && isRelative) continue;
+                if (toMatch(to, isRelative)) {
+                    found.push(edgeKey);
+                }
+            }
+        }
+
+        found.sort();
+        out[rule.id] = found;
+    }
+
+    return { ...out };
+}
+
+/**
+ * Evaluate a shrink-only import-layer and runtime-cycle ratchet against a baseline.
+ *
+ * - Any new or grown runtime import cycle fails.
+ * - Any layer violation edge absent from the baseline fails.
+ * - Any baseline cycle group or violation edge that has disappeared, shrunk, or split
+ *   is reported in `stale` so debt only ratchets down.
+ * - When `strictStale: true`, stale baseline debt also causes `ok: false`.
+ *
+ * @param {object} [input={}]
+ * @returns {{ ok: boolean, cycleGroups: string[][], layerViolations: Record<string, string[]>, failures: string[], stale: string[] }}
+ */
+export function evaluateImportRatchet({
+    graph,
+    relativeEdges = new Set(),
+    rules = [],
+    baseline = { runtimeCycleGroups: [], layerViolations: {} },
+    includeSelfLoops = true,
+    strictStale = false,
+} = {}) {
+    const cycleGroups = findRuntimeCycleGroups(graph, { includeSelfLoops });
+    const layerViolations = evaluateLayerRules(graph, rules, { relativeEdges });
+
+    const baselineCycles = Array.isArray(baseline?.runtimeCycleGroups)
+        ? baseline.runtimeCycleGroups.map((g) => (Array.isArray(g) ? [...new Set(g.map(String))].sort() : []))
+        : [];
+    const baselineOrder = baselineCycles
+        .map((b, idx) => ({ idx, b, set: new Set(b) }))
+        .sort((x, y) => x.b.length - y.b.length || x.idx - y.idx);
+    const baselineLayers =
+        baseline?.layerViolations && typeof baseline.layerViolations === 'object'
+            ? baseline.layerViolations
+            : {};
+
+    const failures = [];
+    const stale = [];
+    const matchedGroupsByBaseline = new Map();
+
+    for (const group of cycleGroups) {
+        const hit = baselineOrder.find((entry) => group.every((f) => entry.set.has(f)));
+        if (!hit) {
+            failures.push(`New or grown runtime import cycle (${group.length} files): ${group.join(', ')}`);
+        } else {
+            const arr = matchedGroupsByBaseline.get(hit.idx) || [];
+            arr.push(group);
+            matchedGroupsByBaseline.set(hit.idx, arr);
+        }
+    }
+
+    baselineCycles.forEach((b, i) => {
+        const matched = matchedGroupsByBaseline.get(i);
+        if (!matched || matched.length === 0) {
+            stale.push(
+                `Baseline cycle group ${i} (${b.length} files) is gone: remove it from baseline (${b.join(', ')})`
+            );
+        } else if (matched.length > 1) {
+            stale.push(
+                `Baseline cycle group ${i} split into ${matched.length} smaller cycles (${matched.map((g) => `[${g.join(', ')}]`).join('; ')}): update baseline`
+            );
+        } else if (matched[0].length < b.length) {
+            stale.push(
+                `Baseline cycle group ${i} shrank from ${b.length} to ${matched[0].length} files: tighten baseline`
+            );
+        }
+    });
+
+    for (const rule of rules) {
+        if (!rule || typeof rule.id !== 'string' || !rule.id.trim()) continue;
+        const rawAllowed = Object.hasOwn(baselineLayers, rule.id) && Array.isArray(baselineLayers[rule.id])
+            ? baselineLayers[rule.id]
+            : [];
+        const allowed = new Set(rawAllowed);
+        const now = new Set(layerViolations[rule.id] ?? []);
+        const whySuffix = rule.why ? ` (${rule.why})` : '';
+        for (const edge of [...now].sort()) {
+            if (!allowed.has(edge)) {
+                failures.push(`${rule.id}${whySuffix}: ${edge}`);
+            }
+        }
+        for (const edge of [...allowed].sort()) {
+            if (!now.has(edge)) {
+                stale.push(`${rule.id}: "${edge}" no longer occurs: remove it from baseline`);
+            }
+        }
+    }
+
+    const ok = failures.length === 0 && (!strictStale || stale.length === 0);
+    return {
+        ok,
+        cycleGroups,
+        layerViolations,
+        failures,
+        stale,
+    };
+}
+
+/**
+ * Scan one or more source directories and build a normalized runtime import graph
+ * ready for `findRuntimeCycleGroups`, `evaluateLayerRules`, and `evaluateImportRatchet`.
+ * Enforces `realpath` root containment and symlink-loop protection.
+ *
+ * @param {object} [options={}]
+ * @returns {{ graph: Map<string, string[]>, relativeEdges: Set<string>, files: string[] }}
+ */
+export function scanDirectoryImportGraph({
+    rootDir,
+    dirs = ['.'],
+    extensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'],
+    ignoreDirs = ['node_modules', '__tests__', '__pycache__', 'dist', 'build', '.git', '.next'],
+    includeTests = false,
+    resolvePackage = null,
+} = {}) {
+    if (typeof rootDir !== 'string' || !rootDir.trim()) {
+        throw new Error('[scanDirectoryImportGraph] "rootDir" must be a non-empty path.');
+    }
+    const absRoot = path.resolve(rootDir);
+    const realRoot = fs.existsSync(absRoot) ? fs.realpathSync(absRoot) : absRoot;
+    const isWithinRoot = (realTarget) =>
+        realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`);
+
+    const extSet = new Set(extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`)));
+    const ignoreSet = new Set(ignoreDirs);
+    const files = [];
+    const seenRealFiles = new Set();
+    const visitedRealDirs = new Set();
+
+    function walk(dir) {
+        if (!fs.existsSync(dir)) return;
+        let realDir;
+        try {
+            realDir = fs.realpathSync(dir);
+        } catch {
+            return;
+        }
+        if (!isWithinRoot(realDir) || visitedRealDirs.has(realDir)) return;
+        visitedRealDirs.add(realDir);
+
+        for (const entry of fs.readdirSync(realDir, { withFileTypes: true })) {
+            if (ignoreSet.has(entry.name)) continue;
+            const full = path.join(realDir, entry.name);
+            let realEntry;
+            try {
+                realEntry = fs.realpathSync(full);
+            } catch {
+                continue;
+            }
+            if (!isWithinRoot(realEntry)) continue;
+            let st;
+            try {
+                st = fs.statSync(realEntry);
+            } catch {
+                continue;
+            }
+            if (st.isDirectory()) {
+                walk(realEntry);
+            } else if (st.isFile()) {
+                const lower = entry.name.toLowerCase();
+                if (lower.endsWith('.d.ts')) continue;
+                if (!includeTests && (/\.(test|spec)\.[a-z]+$/i.test(lower) || /^test[_-]/i.test(lower))) continue;
+                if (extSet.has(path.extname(lower)) && !seenRealFiles.has(realEntry)) {
+                    seenRealFiles.add(realEntry);
+                    files.push(realEntry);
+                }
+            }
+        }
+    }
+
+    for (const dir of dirs) {
+        const candidateDir = path.resolve(realRoot, dir);
+        if (!fs.existsSync(candidateDir)) continue;
+        let realCand;
+        try {
+            realCand = fs.realpathSync(candidateDir);
+        } catch {
+            continue;
+        }
+        if (!isWithinRoot(realCand)) {
+            throw new Error(`[scanDirectoryImportGraph] Directory "${dir}" escapes rootDir.`);
+        }
+        walk(realCand);
+    }
+    files.sort();
+
+    const isContainedFile = (candidate) => {
+        try {
+            if (!fs.existsSync(candidate)) return null;
+            const realCand = fs.realpathSync(candidate);
+            if (!isWithinRoot(realCand)) return null;
+            return fs.statSync(realCand).isFile() ? realCand : null;
+        } catch {
+            return null;
+        }
+    };
+
+    const tryResolvePath = (base) => {
+        const direct = isContainedFile(base);
+        if (direct) return direct;
+        const bare = base.replace(/\.(?:js|mjs|cjs|jsx|ts|tsx|py)$/i, '');
+        for (const ext of extSet) {
+            const hit = isContainedFile(`${bare}${ext}`);
+            if (hit) return hit;
+        }
+        for (const ext of extSet) {
+            const idxName = ext === '.py' ? '__init__.py' : `index${ext}`;
+            const hit = isContainedFile(path.join(base, idxName));
+            if (hit) return hit;
+        }
+        return null;
+    };
+
+    const toRel = (absPath) => path.relative(realRoot, absPath).split(path.sep).join('/');
+    const graph = new Map();
+    const relativeEdges = new Set();
+
+    for (const file of files) {
+        const fromRel = toRel(file);
+        const lang = file.toLowerCase().endsWith('.py') ? 'python' : 'ts';
+        const source = fs.readFileSync(file, 'utf8');
+        const imports = extractRuntimeImports(source, { language: lang });
+        const targets = new Set();
+
+        for (const imp of imports) {
+            let resolved = null;
+            if (imp.isRelative) {
+                if (lang === 'python') {
+                    const dots = imp.specifier.length - imp.specifier.replace(/^\.+/, '').length;
+                    const modTail = imp.specifier.slice(dots).replace(/\./g, path.sep);
+                    let anchor = path.dirname(file);
+                    for (let d = 0; d < Math.max(0, dots - 1); d++) {
+                        anchor = path.dirname(anchor);
+                    }
+                    const cand = modTail ? path.join(anchor, modTail) : anchor;
+                    resolved = tryResolvePath(cand);
+                } else {
+                    resolved = tryResolvePath(path.resolve(path.dirname(file), imp.specifier));
+                }
+            } else if (typeof resolvePackage === 'function') {
+                const pkgTarget = resolvePackage(imp.specifier, file, realRoot);
+                if (typeof pkgTarget === 'string' && pkgTarget) {
+                    resolved = tryResolvePath(path.isAbsolute(pkgTarget) ? pkgTarget : path.resolve(realRoot, pkgTarget));
+                }
+            }
+            if (resolved) {
+                const toRelPath = toRel(resolved);
+                targets.add(toRelPath);
+                if (imp.isRelative) {
+                    relativeEdges.add(`${fromRel} -> ${toRelPath}`);
+                }
+            }
+        }
+
+        graph.set(fromRel, [...targets].sort());
+    }
+
+    return {
+        graph,
+        relativeEdges,
+        files: files.map(toRel),
+    };
 }

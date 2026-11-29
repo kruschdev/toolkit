@@ -2242,6 +2242,7 @@ export function rerankWithInformationTheoreticRelevance(query, candidates = [], 
 
         return {
             origIdx: idx,
+            baseScore,
             denseVal: denseVals[idx],
             item: {
                 ...safeCand,
@@ -2264,7 +2265,19 @@ export function rerankWithInformationTheoreticRelevance(query, candidates = [], 
         return a.origIdx - b.origIdx;
     });
 
-    const scored = scoredEntries.map((entry) => entry.item);
-    const topK = parseFiniteNumber(opts.topK, null);
+    const headLimit = parseFiniteNumber(opts.headLimit ?? opts.head_limit, null);
+    let orderedEntries = scoredEntries;
+    if (headLimit !== null && Number.isInteger(headLimit) && headLimit > 0 && headLimit < scoredEntries.length) {
+        const head = scoredEntries.slice(0, headLimit);
+        const tail = scoredEntries.slice(headLimit).sort((a, b) => {
+            if (b.baseScore !== a.baseScore) return b.baseScore - a.baseScore;
+            if (b.denseVal !== a.denseVal) return b.denseVal - a.denseVal;
+            return a.origIdx - b.origIdx;
+        });
+        orderedEntries = [...head, ...tail];
+    }
+
+    const scored = orderedEntries.map((entry) => entry.item);
+    const topK = parseFiniteNumber(opts.topK ?? opts.top_k, null);
     return topK !== null && Number.isInteger(topK) && topK > 0 ? scored.slice(0, topK) : scored;
 }

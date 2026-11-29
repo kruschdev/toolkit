@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 import {
     RSI_MODULES,
     SIM_TRANSFER_MODES,
+    SIM_CONTEXT_MODES,
+    SPLICE_TRIGGER_REASONS,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS,
     computePairedCriterionRegret,
     evaluateSoftHurtGate,
     createRejectionLedger,
-    createModularRsiHarness
+    createSelfImprovementMemory,
+    createModularRsiHarness,
+    tagAllFailRolloutGroups,
+    localizeTrajectorySplicePoint,
+    computeContinuationTaskCorrelation,
+    scoreSpliceOptionContinuations
 } from './index.js';
 
 test('computePairedCriterionRegret separates Regressed, Unsolved Gap, and Mastered Pinned (Proposition 1 binary)', () => {
@@ -295,4 +302,293 @@ test('createModularRsiHarness.evaluateAndApplyRsiPatch gates regressions, blocks
     assert.equal(fullChild.getRejectionLedger().getSummary().activeCount, 1);
     const coldChild = harness.continueHarness({ mode: SIM_TRANSFER_MODES.COLD_START });
     assert.equal(coldChild.getRejectionLedger().getSummary().activeCount, 0);
+});
+
+test('arXiv:2611.28244 Context Folding & Unused-Lesson Deletion: addressable attempt IDs, alias lookup, and idle skill pruning', () => {
+    const sim = createSelfImprovementMemory();
+
+    // P1: opened at round 1, never exercised again -> stale by round 4 (idle = 3 >= maxIdleRounds=3)
+    sim.recordAttempt({
+        round: 1,
+        sample: 0,
+        rootCause: 'Legacy regex escaping quirk',
+        what: 'Escape literal dollar in legacy template',
+        rationale: 'Long verbose rationale about a one-off legacy parser fixture '.repeat(8),
+        files: ['legacy.js'],
+        predicted: ['t_leg'],
+        fixed: ['t_leg'],
+        total: 10
+    });
+
+    // P2: opened at round 1, actively exercised via markLessonUsed at round 3 -> survives at round 4
+    sim.recordAttempt({
+        round: 1,
+        sample: 1,
+        rootCause: 'Env integer fallback on NaN',
+        what: 'Check Number.isNaN(parsed) before returning envInt',
+        rationale: 'Long verbose rationale about environment integer parsing '.repeat(8),
+        files: ['config.js'],
+        predicted: ['t_cfg1', 't_cfg2'],
+        fixed: ['t_cfg1'],
+        missed: ['t_cfg2'],
+        total: 10
+    });
+
+    // P3: opened at round 2, merged into P2 -> alias P3@R2.0 must resolve cleanly via getAttempt
+    sim.recordAttempt({
+        round: 2,
+        sample: 0,
+        rootCause: 'Empty env var falsy coercion',
+        what: 'Ignore whitespace-only env string in envBool',
+        rationale: 'Long verbose rationale about boolean fallback '.repeat(8),
+        files: ['config.js'],
+        predicted: ['t_cfg3'],
+        fixed: ['t_cfg3'],
+        total: 10
+    });
+    sim.mergeProblems('P3', 'P2');
+
+    // Addressable attempt lookup (including via merged alias P3 -> P2)
+    const viaAlias = sim.getAttempt('P3@R2.0');
+    assert.ok(viaAlias);
+    assert.equal(viaAlias.attemptId, 'P2@R2.0');
+    assert.equal(viaAlias.attempt.what, 'Ignore whitespace-only env string in envBool');
+    assert.equal(sim.getAttempt('P99@R1.0'), null);
+
+    // Folded prompt is strictly more compact than full JSON when older verbose rationales collapse into index rows
+    sim.recordAttempt({
+        round: 3,
+        sample: 0,
+        rootCause: 'Balanced JSON trailing-prose scanner',
+        what: 'Track brace depth outside string literals',
+        rationale: 'Active round rationale',
+        files: ['json-parse.js'],
+        predicted: ['t_json'],
+        fixed: ['t_json'],
+        total: 10
+    });
+    const markRes = sim.markLessonUsed('P2', 3);
+    assert.equal(markRes.updated, true);
+    assert.equal(markRes.lastUsedRound, 3);
+
+    const fullCompiled = sim.compileOptimizerPrompt({ contextMode: SIM_CONTEXT_MODES.FULL });
+    const foldedCompiled = sim.compileOptimizerPrompt({
+        contextMode: SIM_CONTEXT_MODES.FOLDED,
+        maxRecentExpanded: 1
+    });
+    const rollingCompiled = sim.compileOptimizerPrompt({
+        contextMode: SIM_CONTEXT_MODES.ROLLING_SUMMARY,
+        recencyWindow: 1
+    });
+
+    assert.ok(foldedCompiled.prompt.length < fullCompiled.prompt.length, 'Folded prompt must compress older attempts');
+    assert.match(foldedCompiled.prompt, /\[P1@R1\.0\]/);
+    assert.match(foldedCompiled.prompt, /\[P2@R1\.1\]/);
+    assert.match(foldedCompiled.prompt, /\[P4@R3\.0\]/);
+    assert.doesNotMatch(rollingCompiled.prompt, /\[P1@R1\.0\]/, 'Rolling summary baseline loses individual attempt addressability');
+
+    // Dry-run skill deletion at round 4 (maxIdleRounds = 3): P1 (last active R1, idle=3) flagged; P2 (used R3) & P4 (R3) kept
+    const dryPrune = sim.pruneUnusedLessons({ currentRound: 4, maxIdleRounds: 3, dryRun: true });
+    assert.deepEqual(dryPrune.prunedIds, ['P1']);
+    assert.deepEqual(dryPrune.retainedIds, ['P2', 'P4']);
+    assert.equal(sim.getSummary().problemCount, 3, 'dryRun must not mutate SIM');
+
+    // Real skill deletion removes P1 while retaining exercised P2 and recent P4
+    const livePrune = sim.pruneUnusedLessons({ currentRound: 4, maxIdleRounds: 3 });
+    assert.deepEqual(livePrune.prunedIds, ['P1']);
+    assert.equal(sim.getProblem('P1'), null);
+    assert.ok(sim.getProblem('P2'));
+    assert.ok(sim.getProblem('P4'));
+
+    // Prototype-key safety (toString / constructor / __proto__)
+    assert.equal(sim.resolveProblemId('toString'), 'toString');
+    assert.equal(sim.getProblem('constructor'), null);
+    assert.equal(sim.getAttempt('toString@R1.0'), null);
+
+    // maxRecentExpanded=0 omits expanded tail cleanly; non-numeric 'bad' falls back to 2 (no NaN leak)
+    const zeroExpanded = sim.compileOptimizerPrompt({
+        contextMode: SIM_CONTEXT_MODES.FOLDED,
+        maxRecentExpanded: 0
+    });
+    assert.doesNotMatch(zeroExpanded.prompt, /### Active Recent Attempts/);
+    const nanSafe = sim.compileOptimizerPrompt({
+        contextMode: SIM_CONTEXT_MODES.FOLDED,
+        maxRecentExpanded: 'not-a-number'
+    });
+    assert.match(nanSafe.prompt, /### Active Recent Attempts \(2\)/);
+
+    // transferTo(FULL_SIM) preserves lessonUsage (lastUsedRound / usageCount) across stage boundaries
+    sim.markLessonUsed('P2', 10);
+    const transferred = sim.transferTo({ mode: SIM_TRANSFER_MODES.FULL_SIM });
+    const postTransferPrune = transferred.pruneUnusedLessons({ currentRound: 11, maxIdleRounds: 3, dryRun: true });
+    assert.equal(postTransferPrune.retainedIds.includes('P2'), true, 'P2 used at R10 must survive R11 after FULL_SIM transfer');
+    assert.equal(postTransferPrune.prunedIds.includes('P4'), true, 'P4 untouched since R3 must prune at R11');
+});
+
+test('SPLICE trajectory failure localization, all-fail rollout grouping, and bounded-option continuation scoring (arXiv:2611.34777)', () => {
+    // 1. All-fail rollout grouping (prototype-safe keys included)
+    const grouped = tagAllFailRolloutGroups([
+        { taskId: 'H05-round2-epsilon', rolloutId: 'r1', oraclePassed: false },
+        { taskId: 'H05-round2-epsilon', rolloutId: 'r2', oraclePassed: false },
+        { taskId: 'H04-deepmerge-proto', rolloutId: 'r1', oraclePassed: true },
+        { taskId: 'H04-deepmerge-proto', rolloutId: 'r2', oraclePassed: false },
+        { taskId: 'constructor', rolloutId: 'r1', oraclePassed: true }
+    ]);
+    assert.deepEqual(grouped.allFailTaskIds, ['H05-round2-epsilon']);
+    assert.deepEqual(grouped.partialTaskIds, ['H04-deepmerge-proto']);
+    assert.deepEqual(grouped.solvedTaskIds, ['constructor']);
+    assert.equal(grouped.summary.allFailCount, 1);
+
+    // 2. VERIFY_FAILURE cuts right before first faulty edit_file while preserving clean discovery prefix & stripping dangling tool_calls
+    const verifyFailTraj = {
+        oraclePassed: false,
+        turns: [
+            {
+                turnNumber: 1,
+                phase: 'PLAN',
+                messagesSnapshotBefore: [{ role: 'user', content: 'Fix round2' }],
+                toolCalls: [{ name: 'read_file', args: { path: 'calculator.js' }, hasError: false }]
+            },
+            {
+                turnNumber: 2,
+                phase: 'PLAN',
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Fix round2' },
+                    { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'read_file', arguments: '{}' } }] },
+                    { role: 'tool', tool_call_id: 'tc1', content: 'export function round2(v) {}' }
+                ],
+                toolCalls: [{ name: 'finish_plan', args: { planSummary: 'done' }, hasError: false }]
+            },
+            {
+                turnNumber: 3,
+                phase: 'IMPLEMENT',
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Fix round2' },
+                    { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'read_file', arguments: '{}' } }] },
+                    { role: 'tool', tool_call_id: 'tc1', content: 'export function round2(v) {}' },
+                    { role: 'assistant', content: '', tool_calls: [{ id: 'tc2', function: { name: 'finish_plan', arguments: '{}' } }] },
+                    { role: 'tool', tool_call_id: 'tc2', content: '{"ok":true}' },
+                    // Dangling unresponded assistant tool_call should be stripped safely
+                    { role: 'assistant', content: '', tool_calls: [{ id: 'dangling', function: { name: 'noop', arguments: '{}' } }] }
+                ],
+                toolCalls: [{ name: 'edit_file', args: { path: 'calculator.js' }, hasError: false }]
+            },
+            {
+                turnNumber: 4,
+                phase: 'VERIFY',
+                toolCalls: [{ name: 'run_command', passed: false, exitCode: 1, errorSummary: 'AssertionError: -1 !== -1.01' }]
+            }
+        ]
+    };
+    const splicedVerify = localizeTrajectorySplicePoint(verifyFailTraj);
+    assert.equal(splicedVerify.spliceFound, true);
+    assert.equal(splicedVerify.reason, SPLICE_TRIGGER_REASONS.VERIFY_FAILURE);
+    assert.equal(splicedVerify.spliceTurnIndex, 2);
+    assert.equal(splicedVerify.errorTurnIndex, 3);
+    assert.equal(splicedVerify.prefixLength, 2);
+    assert.match(splicedVerify.errorSummary, /-1 !== -1\.01/);
+    assert.equal(splicedVerify.seedMessages.length, 5, 'Must preserve read_file/finish_plan prefix and strip dangling assistant tool_calls');
+
+    // 3. TOOL_ERROR cuts immediately at the failed edit_file turn
+    const toolErrTraj = {
+        passed: false,
+        turns: [
+            { turnNumber: 1, toolCalls: [{ name: 'read_file', hasError: false }] },
+            { turnNumber: 2, toolCalls: [{ name: 'edit_file', hasError: true, errorSummary: 'Target string not found' }] }
+        ]
+    };
+    const splicedTool = localizeTrajectorySplicePoint(toolErrTraj);
+    assert.equal(splicedTool.reason, SPLICE_TRIGGER_REASONS.TOOL_ERROR);
+    assert.equal(splicedTool.spliceTurnIndex, 1);
+    assert.equal(splicedTool.faultyTool, 'edit_file');
+
+    // 4. Passing rollout returns NONE
+    assert.equal(localizeTrajectorySplicePoint({ oraclePassed: true, turns: [] }).reason, SPLICE_TRIGGER_REASONS.NONE);
+
+    // 5. Option continuation scoring, return-weighted local targets, and continuation-to-oracle correlation
+    const scored = scoreSpliceOptionContinuations([
+        {
+            optionId: 'opt_1_naive_eps',
+            description: 'Add Number.EPSILON directly before Math.round',
+            continuations: [
+                { continuationPassed: false, oraclePassed: false, turns: 4, promptTokens: 8000 },
+                { continuationPassed: false, oraclePassed: false, turns: 5, promptTokens: 9000 },
+                { continuationPassed: false, oraclePassed: false, turns: 4, promptTokens: 8200 }
+            ]
+        },
+        {
+            optionId: 'opt_2_sign_aware_half_away',
+            description: 'Multiply Math.sign(val) * Math.round((Math.abs(val) + 1e-12) * 100) / 100',
+            continuations: [
+                { continuationPassed: true, oraclePassed: true, turns: 3, promptTokens: 6100 },
+                { continuationPassed: true, oraclePassed: true, turns: 3, promptTokens: 6200 },
+                { continuationPassed: true, oraclePassed: true, turns: 4, promptTokens: 7000 }
+            ]
+        },
+        {
+            optionId: 'opt_3_partial_positive_only',
+            description: 'Use toFixed(2) without negative half-away adjustment',
+            continuations: [
+                { continuationPassed: true, oraclePassed: false, turns: 4, promptTokens: 7100 },
+                { continuationPassed: false, oraclePassed: false, turns: 5, promptTokens: 8100 },
+                { continuationPassed: false, oraclePassed: false, turns: 5, promptTokens: 8300 }
+            ]
+        }
+    ]);
+    assert.equal(scored.bestOptionId, 'opt_2_sign_aware_half_away');
+    assert.equal(scored.graduatedFromAllFail, true);
+    assert.equal(scored.positiveOptionCount, 2);
+    assert.equal(scored.options[1].targetWeight, 0.75);
+    assert.equal(scored.options[2].targetWeight, 0.25);
+    assert.ok(scored.correlation.pearsonR > 0.85, 'Continuation value must strongly correlate with oracle pass rate');
+    assert.ok(scored.correlation.directionalLift > 0.4);
+
+    // Zero-variance correlation safety (never returns NaN)
+    const zeroVar = computeContinuationTaskCorrelation([
+        { continuationValue: 0, taskPassed: 0 },
+        { continuationValue: 0, taskPassed: 0 }
+    ]);
+    assert.equal(zeroVar.pearsonR, null);
+    assert.equal(zeroVar.directionalLift, null);
+
+    // Regression BUG-SPLICE-01..03: benign PLAN list_dir error skipped when later mutation runs;
+    // partial tool_call responses stripped; null continuation elements ignored in denominator
+    const benignProbeTraj = {
+        oraclePassed: false,
+        oracleError: 'AssertionError: expected 1.01',
+        turns: [
+            {
+                turnNumber: 1,
+                phase: 'PLAN',
+                messagesSnapshotBefore: [{ role: 'user', content: 'Fix' }],
+                toolCalls: [{ name: 'list_dir', hasError: true, errorSummary: 'Directory not found: test' }]
+            },
+            {
+                turnNumber: 2,
+                phase: 'PLAN',
+                messagesSnapshotBefore: [{ role: 'user', content: 'Fix' }],
+                toolCalls: [{ name: 'read_file', hasError: false }]
+            },
+            {
+                turnNumber: 3,
+                phase: 'IMPLEMENT',
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Fix' },
+                    { role: 'assistant', content: '', tool_calls: [{ id: 'a1' }, { id: 'a2' }] },
+                    { role: 'tool', tool_call_id: 'a1', content: 'only one tool responded' }
+                ],
+                toolCalls: [{ name: 'edit_file', hasError: false }]
+            }
+        ]
+    };
+    const benignSpliced = localizeTrajectorySplicePoint(benignProbeTraj);
+    assert.equal(benignSpliced.reason, SPLICE_TRIGGER_REASONS.PREMATURE_COMMIT_ORACLE_FAIL);
+    assert.equal(benignSpliced.spliceTurnIndex, 2, 'Must skip benign PLAN list_dir probe and cut at actual mutation turn');
+    assert.equal(benignSpliced.seedMessages.length, 1, 'Must strip incomplete 1-of-2 tool response block');
+
+    const sparseScored = scoreSpliceOptionContinuations([
+        { optionId: 'opt_sparse', continuations: [null, { continuationPassed: true, oraclePassed: true }] }
+    ]);
+    assert.equal(sparseScored.options[0].continuationTotal, 1);
+    assert.equal(sparseScored.options[0].continuationValue, 1);
 });

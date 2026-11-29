@@ -11,6 +11,8 @@ export type SimTransferMode =
     | 'problem_only'
     | 'full_sim';
 
+export type SimContextMode = 'full' | 'folded' | 'rolling_summary';
+
 export declare const RSI_MODULES: {
     readonly AGENT_LOOP: 'AgentLoop';
     readonly TOOL_USE: 'ToolUse';
@@ -26,6 +28,29 @@ export declare const SIM_TRANSFER_MODES: {
     readonly HARNESS_TRANSFER: 'harness_transfer';
     readonly PROBLEM_ONLY: 'problem_only';
     readonly FULL_SIM: 'full_sim';
+};
+
+export declare const SIM_CONTEXT_MODES: {
+    readonly FULL: 'full';
+    readonly FOLDED: 'folded';
+    readonly ROLLING_SUMMARY: 'rolling_summary';
+};
+
+export type SpliceTriggerReason =
+    | 'tool_error'
+    | 'verify_failure'
+    | 'premature_commit_oracle_fail'
+    | 'phase_stall'
+    | 'context_overflow'
+    | 'none';
+
+export declare const SPLICE_TRIGGER_REASONS: {
+    readonly TOOL_ERROR: 'tool_error';
+    readonly VERIFY_FAILURE: 'verify_failure';
+    readonly PREMATURE_COMMIT_ORACLE_FAIL: 'premature_commit_oracle_fail';
+    readonly PHASE_STALL: 'phase_stall';
+    readonly CONTEXT_OVERFLOW: 'context_overflow';
+    readonly NONE: 'none';
 };
 
 export declare const SIM_GUIDANCE_RULES: ReadonlyArray<string>;
@@ -217,6 +242,32 @@ export interface SimJsonRecord {
     problems: SimProblemEntry[];
 }
 
+export interface SimFoldedAttemptSummary {
+    attemptId: string;
+    problemId: string;
+    rootCause: string;
+    round: number;
+    sample: number;
+    files: string[];
+    fixedCount: number;
+    missedCount: number;
+    passed: number;
+    total: number;
+    outcome: string;
+    shortLesson: string;
+    lastUsedRound: number;
+    usageCount: number;
+}
+
+export interface SimPruneLessonsResult {
+    prunedIds: string[];
+    retainedIds: string[];
+    prunedCount: number;
+    retainedCount: number;
+    currentRound: number;
+    maxIdleRounds: number;
+}
+
 export interface SelfImprovementMemory {
     resolveProblemId(idOrAlias: string): string | null;
     recordAttempt(attemptInput: Record<string, any>): {
@@ -231,6 +282,25 @@ export interface SelfImprovementMemory {
         aliases: Record<string, string>;
     };
     getProblem(idOrName: string): SimProblemEntry | null;
+    getAttempt(attemptId: string): {
+        attemptId: string;
+        problemId: string;
+        rootCause: string;
+        attempt: SimAttemptRecord;
+    } | null;
+    listFoldedAttempts(): SimFoldedAttemptSummary[];
+    markLessonUsed(idOrName: string, round?: number): {
+        updated: boolean;
+        problemId: string | null;
+        lastUsedRound: number | null;
+        usageCount: number;
+    };
+    pruneUnusedLessons(options?: {
+        currentRound?: number;
+        maxIdleRounds?: number;
+        protectUnresolved?: boolean;
+        dryRun?: boolean;
+    }): SimPruneLessonsResult;
     transferTo(options?: {
         arm?: string;
         domain?: string;
@@ -251,11 +321,18 @@ export interface SelfImprovementMemory {
         targetDomain?: string | null;
         targetBenchmark?: string | null;
         targetPolicyModel?: string | null;
+        contextMode?: SimContextMode | string;
+        maxRecentExpanded?: number;
+        recencyWindow?: number;
+        pruneMaxIdleRounds?: number | null;
+        currentRound?: number | null;
     }): {
         prompt: string;
+        contextMode: string;
         benchmarkShift: boolean;
         modelShift: boolean;
         summary: Record<string, any>;
+        pruneReport?: SimPruneLessonsResult;
     };
     toJSON(): SimJsonRecord;
 }
@@ -274,4 +351,131 @@ export declare function createModularRsiHarness(
         policyModel?: string | null;
     }
 ): Record<string, any>;
+
+export interface RolloutGroupSummary {
+    taskId: string;
+    rolloutCount: number;
+    passCount: number;
+    failCount: number;
+    passRate: number;
+    isAllFail: boolean;
+    rolloutIds: string[];
+}
+
+export interface AllFailRolloutGroupsResult {
+    groups: RolloutGroupSummary[];
+    allFailTaskIds: string[];
+    solvedTaskIds: string[];
+    partialTaskIds: string[];
+    summary: {
+        totalTasks: number;
+        totalRollouts: number;
+        allFailCount: number;
+        partialCount: number;
+        allPassCount: number;
+    };
+}
+
+export interface TrajectoryTurnInput {
+    turnNumber?: number;
+    phase?: string;
+    error?: string | null;
+    messagesSnapshotBefore?: Array<Record<string, any>>;
+    toolCalls?: Array<{
+        name?: string;
+        args?: Record<string, any>;
+        hasError?: boolean;
+        passed?: boolean;
+        exitCode?: number | null;
+        errorSummary?: string;
+        output?: string;
+        error?: string;
+    }>;
+}
+
+export interface SplicePointLocalizationResult {
+    spliceFound: boolean;
+    reason: SpliceTriggerReason;
+    spliceTurnIndex: number;
+    errorTurnIndex: number;
+    prefixLength: number;
+    faultyTool: string | null;
+    errorSummary: string;
+    seedMessages: Array<Record<string, any>>;
+}
+
+export interface ContinuationTaskCorrelationResult {
+    sampleCount: number;
+    pearsonR: number | null;
+    spearmanRho: number | null;
+    positiveBucketCount: number;
+    zeroBucketCount: number;
+    positiveContinuationTaskRate: number | null;
+    zeroContinuationTaskRate: number | null;
+    directionalLift: number | null;
+}
+
+export interface SpliceOptionContinuationInput {
+    optionId?: string;
+    description?: string;
+    hypothesis?: string;
+    continuations?: Array<{
+        continuationPassed?: boolean;
+        devPassed?: boolean;
+        oraclePassed?: boolean;
+        taskPassed?: boolean;
+        turns?: number;
+        promptTokens?: number;
+        completionTokens?: number;
+    }>;
+}
+
+export interface ScoredSpliceOption {
+    optionId: string;
+    description: string;
+    continuationTotal: number;
+    continuationPassCount: number;
+    continuationValue: number;
+    oraclePassCount: number;
+    oraclePassRate: number;
+    advantage: number;
+    targetWeight: number;
+    meanTurns: number;
+    meanPromptTokens: number;
+}
+
+export interface ScoreSpliceOptionsResult {
+    options: ScoredSpliceOption[];
+    positiveOptionCount: number;
+    bestOptionId: string | null;
+    bestOption: ScoredSpliceOption | null;
+    graduatedFromAllFail: boolean;
+    correlation: ContinuationTaskCorrelationResult;
+}
+
+export declare function tagAllFailRolloutGroups(
+    rollouts?: Array<Record<string, any>>
+): AllFailRolloutGroupsResult;
+
+export declare function localizeTrajectorySplicePoint(
+    trajectory?: {
+        passed?: boolean;
+        oraclePassed?: boolean;
+        oracleError?: string | null;
+        error?: string | null;
+        errorSummary?: string | null;
+        initialMessages?: Array<Record<string, any>>;
+        turns?: TrajectoryTurnInput[];
+    }
+): SplicePointLocalizationResult;
+
+export declare function computeContinuationTaskCorrelation(
+    pairs?: Array<{ continuationValue: number; taskPassed: number | boolean }>
+): ContinuationTaskCorrelationResult;
+
+export declare function scoreSpliceOptionContinuations(
+    optionsInput?: SpliceOptionContinuationInput[],
+    config?: { baselineValue?: number }
+): ScoreSpliceOptionsResult;
+
 

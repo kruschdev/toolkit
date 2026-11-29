@@ -434,5 +434,19 @@ describe('@krusch/toolkit/raw-rag (arXiv:2610.30755)', () => {
         assert.equal(edgeRes[0].id, 'good_sim', 'tie-break uses finite similarity and ignores malformed denseScore');
         assert.notEqual(edgeRes[0].blendedScore, 0.5, 'infoWeight: null must default to 0.40 instead of coercing to 0');
         assert.equal(rerankWithInformationTheoreticRelevance('q', [{ id: 'a', text: 'q' }], null).length, 1);
+
+        // Head-precision + dense-tail preservation: Memanto promotes #crisp_rule into slot 1, while tail preserves high-dense zero-overlap paraphrase ahead of weak lexical distractor
+        const headTail = rerankWithInformationTheoreticRelevance(
+            'Where should I post the pre-green rollout update?',
+            [
+                { id: 'dense_paraphrase', text: 'Send early deployment notes to the release ops room.', baseScore: 0.78, denseScore: 0.85, channelScores: [0.02, 0, 0, 0] },
+                { id: 'crisp_rule', text: crispRule, baseScore: 0.68, denseScore: 0.64, channelScores: [0.015, 0.016, 0.014, 0.015] },
+                { id: 'weak_lex_distractor', text: 'update rollout rollout misc note', baseScore: 0.42, denseScore: 0.25, channelScores: [0, 0.01, 0, 0] }
+            ],
+            { corpusIndex, headLimit: 1 }
+        );
+        assert.equal(headTail[0].id, 'crisp_rule', 'headLimit=1 puts Memanto precision winner at rank #1');
+        assert.equal(headTail[1].id, 'dense_paraphrase', 'tail preserves high-baseScore zero-lexical-overlap dense paraphrase at rank #2');
+        assert.equal(headTail[2].id, 'weak_lex_distractor');
     });
 });

@@ -163,9 +163,15 @@ export {
     computePairedCriterionRegret,
     evaluateSoftHurtGate,
     createRejectionLedger,
+    tagAllFailRolloutGroups,
+    localizeTrajectorySplicePoint,
+    computeContinuationTaskCorrelation,
+    scoreSpliceOptionContinuations,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
+    SIM_CONTEXT_MODES,
+    SPLICE_TRIGGER_REASONS,
     SIM_GUIDANCE_RULES,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS
@@ -284,13 +290,17 @@ export {
 
 // Lego MCP Server & 4-Boolean Annotation Bricks (@krusch/toolkit/mcp)
 export {
+    DEFAULT_CORE_TOOL_BUDGET,
+    DEFAULT_ENABLE_PACK_TOOL,
     defineMcpTool,
     defineReadinessMcpTool,
     okMcpResult,
     errorMcpResult,
     validateToolArgs,
     registerMcpHandlers,
-    createMcpServer
+    createMcpServer,
+    createPackAwareMcpRegistry,
+    registerPackAwareMcpHandlers
 } from './mcp-server.js';
 
 // Lego PostgreSQL + pgvector Pool, Migrations & Cosine Search Bricks (@krusch/toolkit/pg)
@@ -472,8 +482,28 @@ export {
     shellQuoteSingle,
     wrapCommandWithLoadProbe,
     extractLoadSample,
-    formatSandboxLoadAlert
+    formatSandboxLoadAlert,
+    suggestClosestNames,
+    lintAgentScriptPreflight,
+    PERF_TIMING_UNITS,
+    PERF_STRUCTURAL_UNITS,
+    PERF_BUDGET_DEFAULTS,
+    computeNearestRankPercentile,
+    summarizePerfSamples,
+    combinePerfRuns,
+    detectNoisyPerfHost,
+    evaluatePerfRegression,
+    evaluatePerfBudgetGate
 } from './grounded-harness.js';
+
+// Shrink-Only Import-Layer & Runtime Cycle Ratchet (@krusch/toolkit/ast)
+export {
+    extractRuntimeImports,
+    findRuntimeCycleGroups,
+    evaluateLayerRules,
+    evaluateImportRatchet,
+    scanDirectoryImportGraph
+} from './ast.js';
 
 // Wave 7 Atomic Request Idempotency Lock, Payload Fingerprinting & Replay Cache (@krusch/toolkit/idempotency)
 export {

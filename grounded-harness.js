@@ -15,6 +15,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
     createDeferredToolBridge,
@@ -5772,4 +5773,1281 @@ export function formatSandboxLoadAlert(sample, options = {}) {
     const ioPart =
         sample.ioFull60 !== null && sample.ioFull60 !== undefined ? ` io60=${sample.ioFull60}%` : '';
     return `[${label} ${status}] load1=${sample.load1} mem=${sample.memUsedMb}/${sample.memTotalMb}MB (${memPct}%) disk=${sample.diskUsedGb}/${sample.diskTotalGb}GB (${diskPct}%)${ioPart}`;
+}
+
+// ---------------------------------------------------------------------------
+// Pattern 3: Static Agent Script Pre-Flight Linter with Closest-Name Hints
+// Harvested from permitzip/mutinybim (Apache-2.0) `packages/bim-script/src/lint.ts`
+// ---------------------------------------------------------------------------
+
+const SCRIPT_REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete',
+    'await', 'yield', 'else', 'do', 'new', 'instanceof',
+]);
+
+function compareCodeUnits(a, b) {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function toStatelessRegExp(re) {
+    return new RegExp(re.source, re.flags.replace(/[gy]/g, ''));
+}
+
+function toGlobalRegExp(re) {
+    const flags = re.flags.replace(/y/g, '');
+    return new RegExp(re.source, flags.includes('g') ? flags : `${flags}g`);
+}
+
+function computeBoundedEditDistance(a, b, maxDist = 3) {
+    const m = a.length;
+    const n = b.length;
+    if (Math.abs(m - n) > maxDist) return maxDist + 1;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    let prev = new Array(n + 1);
+    let curr = new Array(n + 1);
+    for (let j = 0; j <= n; j++) prev[j] = j;
+    for (let i = 1; i <= m; i++) {
+        curr[0] = i;
+        let rowMin = i;
+        const ca = a.charCodeAt(i - 1);
+        for (let j = 1; j <= n; j++) {
+            const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+            curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            if (curr[j] < rowMin) rowMin = curr[j];
+        }
+        if (rowMin > maxDist) return maxDist + 1;
+        const tmp = prev;
+        prev = curr;
+        curr = tmp;
+    }
+    return prev[n];
+}
+
+/**
+ * Suggest up to `limit` real candidate names closest to a mistyped identifier
+ * (substring containment first, then shared prefix, then bounded Levenshtein distance).
+ * Uses deterministic code-unit sorting for 1:1 JS <-> Python parity.
+ *
+ * @param {string} want
+ * @param {Iterable<string>} candidates
+ * @param {{ limit?: number }} [options={}]
+ * @returns {string[]}
+ */
+export function suggestClosestNames(want, candidates, options = {}) {
+    const limit = Number.isInteger(options?.limit) && options.limit > 0 ? options.limit : 4;
+    const cleanWant = typeof want === 'string' ? want.trim().slice(0, 64) : '';
+    const unique = [];
+    const seen = new Set();
+    if (candidates && typeof candidates[Symbol.iterator] === 'function') {
+        for (const item of candidates) {
+            if (typeof item === 'string' && item.trim() && !seen.has(item)) {
+                seen.add(item);
+                unique.push(item);
+            }
+        }
+    }
+    if (!cleanWant) return unique.slice(0, limit);
+
+    const w = cleanWant.toLowerCase();
+    const within = unique
+        .filter((h) => {
+            const hl = h.toLowerCase();
+            return hl.includes(w) || w.includes(hl);
+        })
+        .sort((a, b) => Math.abs(a.length - cleanWant.length) - Math.abs(b.length - cleanWant.length) || compareCodeUnits(a, b));
+    const withinSet = new Set(within);
+
+    const prefixLen = Math.min(4, w.length);
+    const sameStart = unique
+        .filter((h) => !withinSet.has(h) && w.length >= 2 && h.toLowerCase().slice(0, prefixLen) === w.slice(0, prefixLen))
+        .sort(compareCodeUnits);
+    const taken = new Set([...within, ...sameStart]);
+
+    const fuzzy = unique
+        .filter((h) => !taken.has(h))
+        .map((h) => {
+            const hl = h.toLowerCase();
+            const cap = Math.min(16, Math.max(2, Math.floor(Math.max(w.length, hl.length) * 0.4)));
+            return { name: h, dist: computeBoundedEditDistance(w, hl, cap), cap };
+        })
+        .filter((entry) => entry.dist <= entry.cap)
+        .sort((a, b) => a.dist - b.dist || compareCodeUnits(a.name, b.name))
+        .map((entry) => entry.name);
+
+    return [...within, ...sameStart, ...fuzzy].slice(0, limit);
+}
+
+/**
+ * 1:1 offset-preserving JS/TS lexer that blanks comments, string interiors,
+ * static template literal chunks, and regex literal interiors to spaces while
+ * keeping template `${...}` expressions unmasked so embedded code cannot bypass
+ * static security or kit checks.
+ */
+function maskCommentsAndStringsPreserveLines(source) {
+    const n = source.length;
+    const out = new Array(n);
+    let i = 0;
+    let prevToken = 'expr';
+    const templateBraceDepths = [];
+
+    while (i < n) {
+        const ch = source[i];
+        const next = source[i + 1];
+
+        if (ch === '/' && next === '/') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < n && source[i] !== '\n') {
+                out[i] = ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        if (ch === '/' && next === '*') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < n) {
+                if (source[i] === '*' && source[i + 1] === '/') {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    break;
+                }
+                out[i] = source[i] === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        if (ch === '"' || ch === "'") {
+            out[i] = ch;
+            i += 1;
+            while (i < n) {
+                if (source[i] === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (source[i] === ch) {
+                    out[i] = ch;
+                    i += 1;
+                    break;
+                }
+                if (source[i] === '\n') {
+                    out[i] = '\n';
+                    i += 1;
+                    break;
+                }
+                out[i] = ' ';
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        if (ch === '`') {
+            out[i] = '`';
+            i += 1;
+            while (i < n) {
+                if (source[i] === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (source[i] === '`') {
+                    out[i] = '`';
+                    i += 1;
+                    prevToken = 'value';
+                    break;
+                }
+                if (source[i] === '$' && source[i + 1] === '{') {
+                    out[i] = '$';
+                    out[i + 1] = '{';
+                    i += 2;
+                    templateBraceDepths.push(0);
+                    prevToken = 'expr';
+                    break;
+                }
+                out[i] = source[i] === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            continue;
+        }
+
+        if (ch === '}' && templateBraceDepths.length > 0) {
+            const top = templateBraceDepths[templateBraceDepths.length - 1];
+            if (top === 0) {
+                templateBraceDepths.pop();
+                out[i] = '}';
+                i += 1;
+                while (i < n) {
+                    if (source[i] === '\\' && i + 1 < n) {
+                        out[i] = ' ';
+                        out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                        i += 2;
+                        continue;
+                    }
+                    if (source[i] === '`') {
+                        out[i] = '`';
+                        i += 1;
+                        prevToken = 'value';
+                        break;
+                    }
+                    if (source[i] === '$' && source[i + 1] === '{') {
+                        out[i] = '$';
+                        out[i + 1] = '{';
+                        i += 2;
+                        templateBraceDepths.push(0);
+                        prevToken = 'expr';
+                        break;
+                    }
+                    out[i] = source[i] === '\n' ? '\n' : ' ';
+                    i += 1;
+                }
+                continue;
+            }
+            templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
+            out[i] = '}';
+            i += 1;
+            prevToken = 'expr';
+            continue;
+        }
+
+        if (ch === '{' && templateBraceDepths.length > 0) {
+            templateBraceDepths[templateBraceDepths.length - 1] += 1;
+            out[i] = '{';
+            i += 1;
+            prevToken = 'expr';
+            continue;
+        }
+
+        if (ch === '/' && prevToken === 'expr') {
+            out[i] = '/';
+            i += 1;
+            let inCharClass = false;
+            while (i < n) {
+                const rc = source[i];
+                if (rc === '\\' && i + 1 < n) {
+                    out[i] = ' ';
+                    out[i + 1] = source[i + 1] === '\n' ? '\n' : ' ';
+                    i += 2;
+                    continue;
+                }
+                if (rc === '\n') {
+                    out[i] = '\n';
+                    i += 1;
+                    break;
+                }
+                if (rc === '[') {
+                    inCharClass = true;
+                    out[i] = ' ';
+                    i += 1;
+                    continue;
+                }
+                if (rc === ']' && inCharClass) {
+                    inCharClass = false;
+                    out[i] = ' ';
+                    i += 1;
+                    continue;
+                }
+                if (rc === '/' && !inCharClass) {
+                    out[i] = '/';
+                    i += 1;
+                    while (i < n && /[a-z]/i.test(source[i])) {
+                        out[i] = source[i];
+                        i += 1;
+                    }
+                    break;
+                }
+                out[i] = ' ';
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        if (/[A-Za-z_$]/.test(ch)) {
+            const start = i;
+            while (i < n && /[\w$]/.test(source[i])) {
+                out[i] = source[i];
+                i += 1;
+            }
+            const word = source.slice(start, i);
+            prevToken = SCRIPT_REGEX_PREFIX_KEYWORDS.has(word) ? 'expr' : 'value';
+            continue;
+        }
+
+        if (/[0-9]/.test(ch)) {
+            while (i < n && /[0-9a-fA-FxXoObBn._]/.test(source[i])) {
+                out[i] = source[i];
+                i += 1;
+            }
+            prevToken = 'value';
+            continue;
+        }
+
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            out[i] = ch;
+            i += 1;
+            continue;
+        }
+
+        out[i] = ch;
+        i += 1;
+        prevToken = ch === ')' || ch === ']' ? 'value' : 'expr';
+    }
+    return out.join('');
+}
+
+function buildScriptNewlineOffsets(source) {
+    const offsets = [0];
+    for (let i = 0; i < source.length; i++) {
+        if (source.charCodeAt(i) === 10) offsets.push(i + 1);
+    }
+    return offsets;
+}
+
+function offsetToLine(newlineOffsets, offset) {
+    if (offset <= 0 || newlineOffsets.length <= 1) return 1;
+    let lo = 0;
+    let hi = newlineOffsets.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (newlineOffsets[mid] <= offset) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return Math.max(1, lo);
+}
+
+function escapeScriptRegExpLiteral(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const JS_ARRAY_PROTO_METHODS = new Set([
+    'at', 'concat', 'copyWithin', 'entries', 'every', 'fill', 'filter', 'find',
+    'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'forEach',
+    'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'length', 'map',
+    'pop', 'push', 'reduce', 'reduceRight', 'reverse', 'shift', 'slice',
+    'some', 'sort', 'splice', 'toLocaleString', 'toReversed', 'toSorted',
+    'toSpliced', 'toString', 'unshift', 'values', 'with',
+]);
+
+function scriptDeclaresOwnBinding(maskedCode, name) {
+    const escaped = escapeScriptRegExpLiteral(name);
+    const patterns = [
+        new RegExp(`\\b(?:const|let|var|function|class)\\s+${escaped}\\b`),
+        new RegExp(`\\b(?:const|let|var)\\s+[^;\\n]*,\\s*${escaped}\\b`),
+        new RegExp(`\\b(?:const|let|var)\\s*[\\[{][^;\\n]*\\b${escaped}\\b`),
+        new RegExp(`\\bcatch\\s*\\(\\s*${escaped}\\b`),
+        new RegExp(`\\b${escaped}\\s*=>`),
+        new RegExp(`(?:\\bfunction\\s*[A-Za-z_$]*\\s*|\\basync\\s+)?\\([^)\\n]*\\b${escaped}\\b[^)\\n]*\\)\\s*(?:=>|\\{)`),
+    ];
+    return patterns.some((re) => re.test(maskedCode));
+}
+
+const DEFAULT_SCRIPT_FORBIDDEN_PATTERNS = Object.freeze([
+    Object.freeze({ id: 'eval', pattern: /(?<![.\w$])eval\b/g, message: 'Dynamic eval() is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'function-ctor', pattern: /(?<![.\w$])Function\b/g, message: 'Function() constructor is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'constructor-escape', pattern: /(?:\.constructor\b|\bconstructor\s*[:=}\]])/g, message: '.constructor reflection is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'reflect-construct', pattern: /\bReflect\.construct\b/g, message: 'Reflect.construct() is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'global-escape', pattern: /(?<![.\w$])(?:globalThis|window|global|self)\b/g, message: 'Global object access (globalThis/window/global/self) is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'process-global', pattern: /(?<![.\w$])process\b/g, message: 'Direct process access is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'network-fetch', pattern: /(?<![.\w$])(?:fetch|XMLHttpRequest|WebSocket)\b/g, message: 'Network I/O is forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'timers', pattern: /(?<![.\w$])(?:setTimeout|setInterval|setImmediate)\b/g, message: 'Timers are forbidden in deterministic scripts.' }),
+    Object.freeze({ id: 'nondeterministic-random', pattern: /\bMath\.random\b/g, message: 'Math.random() is non-deterministic; use a seeded RNG from the script context.' }),
+    Object.freeze({ id: 'nondeterministic-clock', pattern: /\bDate\.now\b|\bnew\s+Date\b|\bperformance\.now\b/g, message: 'Wall-clock Date/performance.now access is non-deterministic in scripts.' }),
+]);
+
+const FORBIDDEN_BRACKET_KEYS = new Set([
+    'constructor',
+    '__proto__',
+    'prototype',
+    'eval',
+    'Function',
+    'process',
+    'globalThis',
+]);
+
+/**
+ * Static pre-flight linter for agent-authored scripts. Executes ZERO code.
+ * Catches disallowed primitives/imports (including multiline, compact, dynamic
+ * `import()`, `require()`, and template `${...}` expressions), structural shape
+ * defects, mistyped kit namespace calls (respecting local declarations & aliases),
+ * unknown command types with closest-name suggestions, and undeclared read
+ * dependencies before spending an execution/preview round-trip.
+ *
+ * @param {string} source
+ * @param {object} [options={}]
+ * @returns {{ ok: boolean, errors: Array, warnings: Array, findings: Array, summary: string }}
+ */
+export function lintAgentScriptPreflight(source, options = {}) {
+    const raw = typeof source === 'string' ? source : '';
+    const findings = [];
+
+    if (!raw.trim()) {
+        findings.push({
+            line: 1,
+            rule: 'shape',
+            severity: 'error',
+            message: 'Script source is empty.',
+        });
+        return {
+            ok: false,
+            errors: findings,
+            warnings: [],
+            findings,
+            summary: 'Preflight failed: 1 error(s), 0 warning(s).',
+        };
+    }
+
+    const codeOnly = maskCommentsAndStringsPreserveLines(raw);
+    const newlineOffsets = buildScriptNewlineOffsets(raw);
+    const maskedLines = codeOnly.split('\n');
+
+    const readRawString = (quotedStart, quotedLen) =>
+        quotedLen >= 2 ? raw.slice(quotedStart + 1, quotedStart + quotedLen - 1) : '';
+
+    // Bounded ESM import/export regex (supports multiline `import {\n x\n} from "..."` and compact `import{x}from"..."`)
+    const esmClause =
+        '(?:type\\s+)?(?:\\*(?:\\s+as\\s+[A-Za-z_$][\\w$]*)?|[A-Za-z_$][\\w$]*(?:\\s*,\\s*(?:\\{[^};]{0,4000}\\}|\\*\\s+as\\s+[A-Za-z_$][\\w$]*))?|\\{[^};]{0,4000}\\})';
+    const esmImportExportRe = new RegExp(
+        `(?:^|[;\\n}])\\s*(?:import|export)\\s*(?:${esmClause}\\s*from\\s*)?(["'][^"'\\n]*["'])`,
+        'g'
+    );
+
+    // 1. Source safety & allowed imports
+    if (Array.isArray(options?.allowedImports)) {
+        const allowMatchers = options.allowedImports.map((entry) => {
+            if (entry instanceof RegExp) {
+                const stateless = toStatelessRegExp(entry);
+                return (spec) => stateless.test(spec);
+            }
+            const exact = String(entry);
+            return (spec) => spec === exact;
+        });
+        const allowedDesc =
+            options.allowedImports
+                .map((e) => (e instanceof RegExp ? e.source : String(e)))
+                .join(', ') || '(none)';
+
+        const checkSpec = (spec, offset) => {
+            if (!allowMatchers.some((fn) => fn(spec))) {
+                const line = offsetToLine(newlineOffsets, offset);
+                findings.push({
+                    line,
+                    rule: 'source',
+                    severity: 'error',
+                    message: `Line ${line} imports disallowed module "${spec}". Allowed: ${allowedDesc}.`,
+                });
+            }
+        };
+
+        for (const m of codeOnly.matchAll(esmImportExportRe)) {
+            const quoted = m[1];
+            const lead = m[0].length - m[0].replace(/^[\s;}]+/, '').length;
+            const qOff = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+            checkSpec(readRawString(qOff, quoted.length), (m.index ?? 0) + lead);
+        }
+        // Check ALL dynamic import(...) and require(...) calls — including 2nd options arg and non-literal/computed specifiers
+        for (const m of codeOnly.matchAll(/\bimport\s*\(\s*([^)]*)\)/g)) {
+            const inner = (m[1] ?? '').trim();
+            const litMatch = /^(["'][^"'\n]*["'])\s*(?:,[\s\S]*)?$/.exec(inner);
+            if (litMatch) {
+                const qOff = (m.index ?? 0) + m[0].indexOf(litMatch[1]);
+                checkSpec(readRawString(qOff, litMatch[1].length), m.index ?? 0);
+            } else {
+                const line = offsetToLine(newlineOffsets, m.index ?? 0);
+                findings.push({
+                    line,
+                    rule: 'source',
+                    severity: 'error',
+                    message: `Line ${line} uses dynamic import() with a non-literal specifier, which is forbidden when allowedImports is enforced.`,
+                });
+            }
+        }
+        for (const m of codeOnly.matchAll(/(?<![.\w$])require\s*\(\s*([^)]*)\)/g)) {
+            const inner = (m[1] ?? '').trim();
+            const litMatch = /^(["'][^"'\n]*["'])$/.exec(inner);
+            if (litMatch) {
+                const qOff = (m.index ?? 0) + m[0].indexOf(litMatch[1]);
+                checkSpec(readRawString(qOff, litMatch[1].length), m.index ?? 0);
+            } else {
+                const line = offsetToLine(newlineOffsets, m.index ?? 0);
+                findings.push({
+                    line,
+                    rule: 'source',
+                    severity: 'error',
+                    message: `Line ${line} uses require() with a non-literal specifier, which is forbidden when allowedImports is enforced.`,
+                });
+            }
+        }
+    }
+
+    const checkDefaults = options?.checkDefaultForbidden !== false;
+    const forbiddenList = [
+        ...(checkDefaults ? DEFAULT_SCRIPT_FORBIDDEN_PATTERNS : []),
+        ...(Array.isArray(options?.forbiddenPatterns) ? options.forbiddenPatterns : []),
+    ];
+    for (const rule of forbiddenList) {
+        if (!rule || !(rule.pattern instanceof RegExp)) continue;
+        const re = toGlobalRegExp(rule.pattern);
+        for (const m of codeOnly.matchAll(re)) {
+            const line = offsetToLine(newlineOffsets, m.index ?? 0);
+            findings.push({
+                line,
+                rule: 'source',
+                severity: rule.severity === 'warning' ? 'warning' : 'error',
+                message: `Line ${line}: ${rule.message || `Forbidden pattern "${rule.id || rule.pattern.source}" detected.`}`,
+            });
+        }
+    }
+    if (checkDefaults) {
+        // Close bracket-notation reflection bypasses like `(() => {})['constructor'](...)`
+        for (const m of codeOnly.matchAll(/\[\s*(["'][^"'\n]*["'])\s*\]/g)) {
+            const quoted = m[1];
+            const qOff = (m.index ?? 0) + m[0].indexOf(quoted);
+            const propKey = readRawString(qOff, quoted.length);
+            if (FORBIDDEN_BRACKET_KEYS.has(propKey)) {
+                const line = offsetToLine(newlineOffsets, m.index ?? 0);
+                findings.push({
+                    line,
+                    rule: 'source',
+                    severity: 'error',
+                    message: `Line ${line}: Bracket property access ['${propKey}'] is forbidden in deterministic scripts.`,
+                });
+            }
+        }
+    }
+
+    // 2. Shape checks (run against masked codeOnly so comments/strings never satisfy or spoof shape)
+    if (options?.requiredExportPattern instanceof RegExp) {
+        const statelessExportRe = toStatelessRegExp(options.requiredExportPattern);
+        const exportIdx = maskedLines.findIndex((l) => /^\s*export\s+default\b/.test(l));
+        if (exportIdx < 0) {
+            findings.push({
+                line: 1,
+                rule: 'shape',
+                severity: 'error',
+                message: options.requiredExportMessage || 'Script is missing a default export.',
+            });
+        } else if (!statelessExportRe.test(maskedLines[exportIdx] ?? '') && !statelessExportRe.test(codeOnly)) {
+            findings.push({
+                line: exportIdx + 1,
+                rule: 'shape',
+                severity: 'error',
+                message: options.requiredExportMessage || `Line ${exportIdx + 1}: default export does not match expected shape.`,
+            });
+        }
+    }
+
+    if (typeof options?.requiredImportFrom === 'string' && typeof options?.requiredImportSymbol === 'string') {
+        const sym = escapeScriptRegExpLiteral(options.requiredImportSymbol);
+        const symRe = new RegExp(`\\b${sym}\\b`);
+        let foundReqImport = false;
+        const namedImportRe = /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^};]{0,4000})\}\s*from\s*(["'][^"'\n]*["'])/g;
+        for (const m of codeOnly.matchAll(namedImportRe)) {
+            const quoted = m[2];
+            const qOff = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+            if (readRawString(qOff, quoted.length) === options.requiredImportFrom && symRe.test(m[1])) {
+                foundReqImport = true;
+                break;
+            }
+        }
+        if (!foundReqImport) {
+            findings.push({
+                line: 1,
+                rule: 'shape',
+                severity: 'error',
+                message: `Script does not import ${options.requiredImportSymbol} from "${options.requiredImportFrom}".`,
+            });
+        }
+    }
+
+    if (Array.isArray(options?.allowedKinds) && options.allowedKinds.length > 0) {
+        const exportDefaultMatch = /\bexport\s+default\b/.exec(codeOnly);
+        const searchStart = exportDefaultMatch ? exportDefaultMatch.index : 0;
+        const kindMatch = /\bkind\s*:\s*(["'][^"'\n]*["'])/.exec(codeOnly.slice(searchStart));
+        if (!kindMatch) {
+            findings.push({
+                line: 1,
+                rule: 'shape',
+                severity: 'error',
+                message: `Script does not declare kind: "${options.allowedKinds.join('" | "')}".`,
+            });
+        } else {
+            const absIdx = searchStart + kindMatch.index;
+            const qOff = absIdx + kindMatch[0].lastIndexOf(kindMatch[1]);
+            const declaredKind = readRawString(qOff, kindMatch[1].length);
+            if (!options.allowedKinds.includes(declaredKind)) {
+                const line = offsetToLine(newlineOffsets, absIdx);
+                const near = suggestClosestNames(declaredKind, options.allowedKinds);
+                findings.push({
+                    line,
+                    rule: 'shape',
+                    severity: 'error',
+                    message: `Line ${line} declares unknown kind "${declaredKind}".${near.length ? ` Near: ${near.join(', ')}.` : ''} Allowed: ${options.allowedKinds.join(', ')}.`,
+                });
+            }
+        }
+    }
+
+    // 3. Kit namespace member checks with closest-name hints, alias support & local-shadow awareness
+    const kitNamespaces = options?.kitNamespaces && typeof options.kitNamespaces === 'object' ? options.kitNamespaces : null;
+    if (kitNamespaces) {
+        // Maps local identifier -> canonical kit namespace name
+        const localToCanonicalNs = new Map();
+        const canonicalNsNames = Object.keys(kitNamespaces).filter(Boolean);
+
+        // Strip all ESM import statements (including multiline) from bodyForShadow so imports never count as local shadows
+        const bodyForShadow = codeOnly.replace(
+            new RegExp(`(?:^|[;\\n}])\\s*import\\s*(?:${esmClause}\\s*from\\s*)?["'][^"'\\n]*["']\\s*;?`, 'g'),
+            (seg) => seg.replace(/[^\n]/g, ' ')
+        );
+
+        if (typeof options?.kitModule === 'string' && options.kitModule.trim() && options?.requireKitImport !== false) {
+            const targetMod = options.kitModule.trim();
+            const namedImportRe = /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^};]{0,4000})\}\s*from\s*(["'][^"'\n]*["'])/g;
+            for (const m of codeOnly.matchAll(namedImportRe)) {
+                const quoted = m[2];
+                const qOff = (m.index ?? 0) + m[0].lastIndexOf(quoted);
+                if (readRawString(qOff, quoted.length) !== targetMod) continue;
+                for (const part of m[1].split(',')) {
+                    const clean = part.trim().replace(/^type\s+/, '');
+                    if (!clean) continue;
+                    const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(clean);
+                    if (asMatch) {
+                        if (Object.hasOwn(kitNamespaces, asMatch[1])) {
+                            localToCanonicalNs.set(asMatch[2], asMatch[1]);
+                        }
+                    } else if (Object.hasOwn(kitNamespaces, clean)) {
+                        localToCanonicalNs.set(clean, clean);
+                    }
+                }
+            }
+        } else {
+            for (const ns of canonicalNsNames) {
+                localToCanonicalNs.set(ns, ns);
+            }
+        }
+
+        const localNames = [...localToCanonicalNs.keys()];
+        if (localNames.length > 0) {
+            const nsAlternation = localNames.map(escapeScriptRegExpLiteral).join('|');
+            const callRe = new RegExp(`(?<![.\\w$"'` + '`' + `])(${nsAlternation})\\.([A-Za-z_$][\\w$]*)`, 'g');
+            const seenKit = new Set();
+            const skipArrayProto = options?.skipArrayPrototype !== false;
+
+            for (const m of codeOnly.matchAll(callRe)) {
+                const localNs = m[1];
+                const canonicalNs = localToCanonicalNs.get(localNs);
+                const member = m[2];
+                const rawSpec = kitNamespaces[canonicalNs];
+                const members = Array.isArray(rawSpec)
+                    ? rawSpec
+                    : rawSpec && typeof rawSpec === 'object'
+                        ? Object.keys(rawSpec)
+                        : [];
+                if (members.includes(member)) continue;
+                if (skipArrayProto && JS_ARRAY_PROTO_METHODS.has(member)) continue;
+                if (scriptDeclaresOwnBinding(bodyForShadow, localNs)) continue;
+                const dedupKey = `${localNs}.${member}`;
+                if (seenKit.has(dedupKey)) continue;
+                seenKit.add(dedupKey);
+
+                const line = offsetToLine(newlineOffsets, m.index ?? 0);
+                const near = suggestClosestNames(member, members);
+                const refHint = options?.referenceHint ? ` ${options.referenceHint}` : '';
+                findings.push({
+                    line,
+                    rule: 'kit',
+                    severity: 'warning',
+                    namespace: canonicalNs,
+                    member,
+                    suggestions: near.map((n) => `${canonicalNs}.${n}`),
+                    message: `Line ${line} calls ${localNs}.${member}, which does not exist on ${canonicalNs}.${near.length > 0 ? ` Near: ${near.map((n) => `${canonicalNs}.${n}`).join(', ')}.` : ''}${refHint}`,
+                });
+            }
+        }
+    }
+
+    // 4. Command name checks (match structure in codeOnly, slice command literal from raw)
+    if (Array.isArray(options?.validCommands) && options.validCommands.length > 0) {
+        const validSet = new Set(options.validCommands);
+        const cmdRe =
+            options?.commandCallPattern instanceof RegExp
+                ? toGlobalRegExp(options.commandCallPattern)
+                : /\b(?:ctx\.edit|emit)\(\s*\{\s*type\s*:\s*(["'][^"'\n]*["'])/g;
+        const usesDefaultPattern = !(options?.commandCallPattern instanceof RegExp);
+        const seenCmd = new Set();
+
+        for (const m of codeOnly.matchAll(cmdRe)) {
+            let cmdType = m[1] ?? '';
+            if (usesDefaultPattern || (cmdType.length >= 2 && (cmdType[0] === '"' || cmdType[0] === "'"))) {
+                const qOff = (m.index ?? 0) + m[0].lastIndexOf(m[1]);
+                cmdType = readRawString(qOff, m[1].length);
+            }
+            if (!cmdType || validSet.has(cmdType) || seenCmd.has(cmdType)) continue;
+            seenCmd.add(cmdType);
+            const line = offsetToLine(newlineOffsets, m.index ?? 0);
+            const near = suggestClosestNames(cmdType, options.validCommands);
+            findings.push({
+                line,
+                rule: 'command',
+                severity: 'warning',
+                command: cmdType,
+                suggestions: near,
+                message: `Line ${line} emits unknown command "${cmdType}".${near.length > 0 ? ` Near: ${near.join(', ')}.` : ''}`,
+            });
+        }
+    }
+
+    // 5. Declared read-slice requirements (stateless regexes against masked codeOnly)
+    if (Array.isArray(options?.readRequirements) && options.readRequirements.length > 0) {
+        const reads = options?.reads && typeof options.reads === 'object' ? options.reads : {};
+        for (const req of options.readRequirements) {
+            if (!req || !(req.callPattern instanceof RegExp)) continue;
+            const callMatch = toStatelessRegExp(req.callPattern).exec(codeOnly);
+            if (!callMatch) continue;
+            const satisfied =
+                typeof req.requiresRead === 'function' ? Boolean(req.requiresRead(reads)) : false;
+            const drawnLocally =
+                req.unlessPattern instanceof RegExp ? toStatelessRegExp(req.unlessPattern).test(codeOnly) : false;
+            if (!satisfied && !drawnLocally) {
+                const line = offsetToLine(newlineOffsets, callMatch.index);
+                findings.push({
+                    line,
+                    rule: 'reads',
+                    severity: 'warning',
+                    requirementId: req.id || null,
+                    message:
+                        typeof req.message === 'function'
+                            ? req.message(line)
+                            : req.message || `Line ${line} requires undeclared read slice data.`,
+                });
+            }
+        }
+    }
+
+    findings.sort((a, b) => a.line - b.line || compareCodeUnits(a.rule, b.rule) || compareCodeUnits(a.message, b.message));
+    const errors = findings.filter((f) => f.severity === 'error');
+    const warnings = findings.filter((f) => f.severity !== 'error');
+    return {
+        ok: errors.length === 0,
+        errors,
+        warnings,
+        findings,
+        summary: `Preflight ${errors.length === 0 ? 'passed' : 'failed'}: ${errors.length} error(s), ${warnings.length} warning(s).`,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Pattern 4: Noisy-Run-Aware Median-of-N Perf Budget Gate
+// Harvested from permitzip/mutinybim (Apache-2.0) `scripts/perf/mutinybim/lib.ts`
+// ---------------------------------------------------------------------------
+
+export const PERF_TIMING_UNITS = Object.freeze(['ms', 'us', 'ns', 'frameMs']);
+export const PERF_STRUCTURAL_UNITS = Object.freeze(['MB', 'KB', 'count', 'ratio']);
+
+export const PERF_BUDGET_DEFAULTS = Object.freeze({
+    noisyLoadRatio: 0.75,
+    noisyMinFreeMemGB: 4.0,
+    tolerances: Object.freeze({
+        ms: Object.freeze({ rel: Object.freeze({ p50: 0.25, p95: 0.5 }), absFloor: 5 }),
+        frameMs: Object.freeze({ rel: Object.freeze({ p50: 0.15, p95: 0.3 }), absFloor: 1.5 }),
+        us: Object.freeze({ rel: Object.freeze({ p50: 0.25, p95: 0.5 }), absFloor: 1 }),
+        ns: Object.freeze({ rel: Object.freeze({ p50: 0.25, p95: 0.5 }), absFloor: 200 }),
+        MB: Object.freeze({ rel: Object.freeze({ p50: 0.1, p95: 0.15 }), absFloor: 32 }),
+        KB: Object.freeze({ rel: Object.freeze({ p50: 0.1, p95: 0.15 }), absFloor: 4 }),
+        count: Object.freeze({ rel: Object.freeze({ p50: 0, p95: 0 }), absFloor: 0 }),
+        ratio: Object.freeze({ rel: Object.freeze({ p50: 0.05, p95: 0.1 }), absFloor: 0.02 }),
+    }),
+});
+
+/**
+ * Deterministic decimal half-up rounding safe for scientific-notation floats
+ * (`< 1e-6` or `>= 1e21`) and avoiding `-0`. Matches Python `Decimal(..., ROUND_HALF_UP)`.
+ */
+function roundDigits(n, digits = 2) {
+    if (!Number.isFinite(n)) return n;
+    if (n === 0) return 0;
+    const sign = n < 0 ? -1 : 1;
+    const [mantissa, expStr] = Math.abs(n).toExponential().split('e');
+    const shifted = Number(`${mantissa}e${Number(expStr) + digits}`);
+    if (!Number.isFinite(shifted)) return n;
+    const rounded = Math.floor(shifted + 0.5);
+    if (rounded === 0) return 0;
+    const [rMant, rExp] = rounded.toExponential().split('e');
+    const result = sign * Number(`${rMant}e${Number(rExp) - digits}`);
+    return result === 0 ? 0 : result;
+}
+
+function isFiniteNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v);
+}
+
+/**
+ * Deterministic nearest-rank percentile over finite numeric samples.
+ *
+ * @param {readonly number[]} values
+ * @param {number} p - Percentile in `[0, 1]`
+ * @returns {number | null}
+ */
+export function computeNearestRankPercentile(values, p) {
+    if (!Array.isArray(values) || values.length === 0) return null;
+    if (!isFiniteNumber(p) || p < 0 || p > 1) {
+        throw new Error('[computeNearestRankPercentile] Percentile p must be a finite number in [0, 1].');
+    }
+    const sorted = values.filter(isFiniteNumber).sort((a, b) => a - b);
+    if (sorted.length === 0) return null;
+    const rank = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+    return sorted[rank];
+}
+
+/**
+ * Summarize numeric samples into `{ p50, p95, n }` in a single sort pass.
+ *
+ * @param {readonly number[]} values
+ * @param {number} [digits=2]
+ * @returns {{ p50: number, p95: number, n: number } | null}
+ */
+export function summarizePerfSamples(values, digits = 2) {
+    if (!Array.isArray(values) || values.length === 0) return null;
+    const sorted = values.filter(isFiniteNumber).sort((a, b) => a - b);
+    if (sorted.length === 0) return null;
+    const idx50 = Math.min(sorted.length - 1, Math.max(0, Math.ceil(0.5 * sorted.length) - 1));
+    const idx95 = Math.min(sorted.length - 1, Math.max(0, Math.ceil(0.95 * sorted.length) - 1));
+    return {
+        p50: roundDigits(sorted[idx50], digits),
+        p95: roundDigits(sorted[idx95], digits),
+        n: sorted.length,
+    };
+}
+
+function isValidPerfSummary(s) {
+    return (
+        Boolean(s) &&
+        typeof s === 'object' &&
+        !Array.isArray(s) &&
+        isFiniteNumber(s.p50) &&
+        isFiniteNumber(s.p95) &&
+        s.p95 >= s.p50 &&
+        Number.isInteger(s.n) &&
+        s.n >= 1
+    );
+}
+
+/**
+ * Combine multiple independent benchmark runs via Median-of-N aggregation.
+ * - Requires integer `n >= 1` and `p95 >= p50` on each run summary.
+ * - Multi-sample runs: `p50 = median(run.p50)`, `p95 = median(run.p95)`, rejecting single-run outliers.
+ * - Single-sample cold runs (`every(r => r.n === 1)`): `p50` is median of runs and `p95` is nearest-rank p95 across runs.
+ *
+ * @param {ReadonlyArray<{ p50: number, p95: number, n: number }>} perRun
+ * @param {number} [digits=2]
+ * @returns {{ p50: number, p95: number, n: number } | null}
+ */
+export function combinePerfRuns(perRun, digits = 2) {
+    if (!Array.isArray(perRun)) return null;
+    const valid = perRun.filter(isValidPerfSummary);
+    if (valid.length === 0) return null;
+    if (valid.every((s) => s.n === 1)) {
+        return summarizePerfSamples(
+            valid.map((s) => s.p50),
+            digits
+        );
+    }
+    const p50 = computeNearestRankPercentile(
+        valid.map((s) => s.p50),
+        0.5
+    );
+    const p95 = computeNearestRankPercentile(
+        valid.map((s) => s.p95),
+        0.5
+    );
+    if (p50 === null || p95 === null) return null;
+    return {
+        p50: roundDigits(p50, digits),
+        p95: roundDigits(p95, digits),
+        n: valid.reduce((acc, s) => acc + s.n, 0),
+    };
+}
+
+function readAvailableMemoryBytes() {
+    if (os.platform() === 'linux') {
+        try {
+            const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+            const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(meminfo);
+            if (m) return Number(m[1]) * 1024;
+        } catch {
+            // Fallback to os.freemem()
+        }
+    }
+    return os.freemem();
+}
+
+/**
+ * Inspect host hardware class and detect noisy benchmark conditions
+ * (`loadAvg1m > cores * noisyLoadRatio` or `freeMemoryGB < noisyMinFreeMemGB`).
+ * Accepts optional `snapshot` (supporting both camelCase and snake_case keys).
+ *
+ * @param {object|null} [snapshot=null]
+ * @param {{ noisyLoadRatio?: number, noisyMinFreeMemGB?: number, runnerPrefix?: string }} [options={}]
+ * @returns {object}
+ */
+export function detectNoisyPerfHost(snapshot = null, options = {}) {
+    const snap = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot : {};
+    const loadRatio = isFiniteNumber(options?.noisyLoadRatio) && options.noisyLoadRatio > 0
+        ? options.noisyLoadRatio
+        : PERF_BUDGET_DEFAULTS.noisyLoadRatio;
+    const minFreeGB = isFiniteNumber(options?.noisyMinFreeMemGB) && options.noisyMinFreeMemGB >= 0
+        ? options.noisyMinFreeMemGB
+        : PERF_BUDGET_DEFAULTS.noisyMinFreeMemGB;
+
+    const cpus = os.cpus();
+    const cpu = typeof snap.cpu === 'string' && snap.cpu.trim() ? snap.cpu.trim() : cpus[0]?.model || 'unknown';
+    const cores =
+        isFiniteNumber(snap.cores) && snap.cores >= 1
+            ? Math.floor(snap.cores)
+            : Math.max(1, cpus.length);
+    const rawMemGB = Object.hasOwn(snap, 'memoryGB') ? snap.memoryGB : snap.memory_gb;
+    const memoryGB = isFiniteNumber(rawMemGB) && rawMemGB >= 0
+        ? roundDigits(rawMemGB, 0)
+        : roundDigits(os.totalmem() / 2 ** 30, 0);
+    const rawFreeGB = Object.hasOwn(snap, 'freeMemoryGB') ? snap.freeMemoryGB : snap.free_memory_gb;
+    const freeMemoryGB = isFiniteNumber(rawFreeGB) && rawFreeGB >= 0
+        ? roundDigits(rawFreeGB, 1)
+        : roundDigits(readAvailableMemoryBytes() / 2 ** 30, 1);
+    const rawLoad = Object.hasOwn(snap, 'loadAvg1m') ? snap.loadAvg1m : snap.load_avg_1m;
+    const loadAvg1m = isFiniteNumber(rawLoad) && rawLoad >= 0
+        ? roundDigits(rawLoad, 2)
+        : roundDigits(os.loadavg()[0] ?? 0, 2);
+
+    const runnerPrefix =
+        typeof options?.runnerPrefix === 'string'
+            ? options.runnerPrefix
+            : process.env.GITHUB_ACTIONS === 'true'
+                ? `gha-${process.env.RUNNER_OS || 'unknown'}-`
+                : '';
+
+    const rawHw = Object.hasOwn(snap, 'hardwareClass') ? snap.hardwareClass : snap.hardware_class;
+    const hardwareClass =
+        typeof rawHw === 'string' && rawHw.trim()
+            ? rawHw.trim()
+            : `${runnerPrefix}${cpu}-${cores}c-${memoryGB}g`
+                  .toLowerCase()
+                  .replace(/[^a-z0-9]+/g, '-')
+                  .replace(/^-|-$/g, '');
+
+    const noisyReasons = [];
+    if (loadAvg1m > cores * loadRatio) {
+        noisyReasons.push(
+            `loadAvg1m=${loadAvg1m} > ${roundDigits(cores * loadRatio, 2)} (${roundDigits(loadRatio * 100, 0)}% of ${cores} cores)`
+        );
+    }
+    if (freeMemoryGB < minFreeGB) {
+        noisyReasons.push(`freeMemoryGB=${freeMemoryGB} < ${minFreeGB}`);
+    }
+
+    return {
+        cpu,
+        cores,
+        memoryGB,
+        freeMemoryGB,
+        loadAvg1m,
+        platform: snap.platform || `${os.platform()} ${os.release()} ${os.arch()}`,
+        runtime: snap.runtime || process.version,
+        hardwareClass,
+        noisy: noisyReasons.length > 0,
+        noisyReasons,
+    };
+}
+
+function extractToleranceFields(tolerance) {
+    if (!tolerance || typeof tolerance !== 'object' || !tolerance.rel || typeof tolerance.rel !== 'object') {
+        throw new Error('[evaluatePerfRegression] Valid tolerance with { rel: { p50, p95 }, absFloor } is required.');
+    }
+    const absFloor = Object.hasOwn(tolerance, 'absFloor') ? tolerance.absFloor : tolerance.abs_floor;
+    const relP50 = tolerance.rel.p50;
+    const relP95 = tolerance.rel.p95;
+    if (!isFiniteNumber(absFloor) || absFloor < 0 || !isFiniteNumber(relP50) || relP50 < 0 || !isFiniteNumber(relP95) || relP95 < 0) {
+        throw new Error('[evaluatePerfRegression] Tolerance absFloor and rel.p50/p95 must be finite numbers >= 0.');
+    }
+    return { absFloor, relP50, relP95 };
+}
+
+/**
+ * Dual-threshold regression check (`absFloor` AND relative `rel` band).
+ * Reports `'NO-BASELINE'` explicitly when baseline is absent instead of silently passing.
+ * Validates finite numeric inputs to prevent `NaN`/`Infinity` poisoning.
+ *
+ * @param {{ p50: number, p95: number, n?: number }} current
+ * @param {{ p50: number, p95: number, n?: number } | null | undefined} baseline
+ * @param {{ rel: { p50: number, p95: number }, absFloor?: number, abs_floor?: number }} tolerance
+ * @returns {'OK' | 'REGRESSED' | 'IMPROVED' | 'NO-BASELINE'}
+ */
+export function evaluatePerfRegression(current, baseline, tolerance) {
+    if (!current || typeof current !== 'object' || !isFiniteNumber(current.p50) || !isFiniteNumber(current.p95)) {
+        throw new Error('[evaluatePerfRegression] "current" requires finite numeric p50 and p95.');
+    }
+    const { absFloor, relP50, relP95 } = extractToleranceFields(tolerance);
+    if (baseline === null || baseline === undefined) return 'NO-BASELINE';
+    if (typeof baseline !== 'object' || !isFiniteNumber(baseline.p50) || !isFiniteNumber(baseline.p95)) {
+        throw new Error('[evaluatePerfRegression] "baseline" requires finite numeric p50 and p95.');
+    }
+
+    const worse = (cur, base, rel) => cur - base > absFloor && cur > base * (1 + rel);
+    const better = (cur, base, rel) => base - cur > absFloor && cur < base * (1 - rel);
+
+    if (worse(current.p50, baseline.p50, relP50) || worse(current.p95, baseline.p95, relP95)) {
+        return 'REGRESSED';
+    }
+    if (better(current.p50, baseline.p50, relP50) && !worse(current.p95, baseline.p95, relP95)) {
+        return 'IMPROVED';
+    }
+    return 'OK';
+}
+
+function setSafeProp(obj, key, value) {
+    Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * Evaluate a standing performance budget gate across Median-of-N runs,
+ * hardware-class-matched baselines, absolute vs. relative CI modes,
+ * structural invariants, and shrink-only known budget failures.
+ *
+ * @param {object} [input={}]
+ * @returns {object}
+ */
+export function evaluatePerfBudgetGate({
+    budgets,
+    runs = {},
+    baseline = null,
+    mode = 'absolute',
+    host = null,
+    budgetFactor = 1,
+    knownBudgetFailures = [],
+    ignoreKnownFailures = false,
+    invariants = {},
+    useDefaultTolerances = false,
+} = {}) {
+    if (!budgets || typeof budgets !== 'object' || !budgets.metrics || typeof budgets.metrics !== 'object') {
+        throw new Error('[evaluatePerfBudgetGate] "budgets.metrics" is required.');
+    }
+    if (!isFiniteNumber(budgetFactor) || budgetFactor <= 0) {
+        throw new Error('[evaluatePerfBudgetGate] "budgetFactor" must be a finite number > 0.');
+    }
+    const effectiveMode = mode === 'relative' ? 'relative' : 'absolute';
+    const isPrecomputedHost =
+        Boolean(host) &&
+        typeof host === 'object' &&
+        !Array.isArray(host) &&
+        (Object.hasOwn(host, 'hardwareClass') || Object.hasOwn(host, 'hardware_class')) &&
+        Object.hasOwn(host, 'noisy');
+    const hostInfo = isPrecomputedHost
+        ? {
+              ...host,
+              hardwareClass: Object.hasOwn(host, 'hardwareClass') ? host.hardwareClass : host.hardware_class,
+              noisy: Boolean(host.noisy),
+          }
+        : detectNoisyPerfHost(host);
+
+    const regressionDefaults = Object.create(null);
+    if (useDefaultTolerances) {
+        for (const [u, tol] of Object.entries(PERF_BUDGET_DEFAULTS.tolerances)) {
+            regressionDefaults[u] = tol;
+        }
+    }
+    if (budgets.regression?.defaults && typeof budgets.regression.defaults === 'object') {
+        for (const [u, tol] of Object.entries(budgets.regression.defaults)) {
+            regressionDefaults[u] = tol;
+        }
+    }
+
+    const missingTol = [];
+    for (const [metricId, spec] of Object.entries(budgets.metrics)) {
+        if (
+            !spec ||
+            typeof spec !== 'object' ||
+            !isFiniteNumber(spec.p50) ||
+            spec.p50 < 0 ||
+            !isFiniteNumber(spec.p95) ||
+            spec.p95 < 0 ||
+            typeof spec.unit !== 'string' ||
+            !spec.unit.trim()
+        ) {
+            throw new Error(`[evaluatePerfBudgetGate] Metric "${metricId}" requires finite non-negative p50, p95, and a non-empty unit.`);
+        }
+        const tol = spec.tolerance || (Object.hasOwn(regressionDefaults, spec.unit) ? regressionDefaults[spec.unit] : null);
+        if (!tol) {
+            missingTol.push(`${metricId} (unit ${spec.unit})`);
+        } else {
+            extractToleranceFields(tol);
+        }
+    }
+    if (missingTol.length > 0) {
+        throw new Error(
+            `[evaluatePerfBudgetGate] Missing regression tolerance for: ${missingTol.join(', ')}.`
+        );
+    }
+
+    const baseHw =
+        baseline && typeof baseline === 'object'
+            ? Object.hasOwn(baseline, 'hardwareClass')
+                ? baseline.hardwareClass
+                : baseline.hardware_class
+            : null;
+    const baselineMatchesHost =
+        Boolean(baseline) &&
+        typeof baseline === 'object' &&
+        (!baseHw || baseHw === hostInfo.hardwareClass);
+    const baselineMetrics =
+        baselineMatchesHost && baseline.metrics && typeof baseline.metrics === 'object'
+            ? baseline.metrics
+            : null;
+    const baselineSkippedReason =
+        baseline && !baselineMatchesHost
+            ? `hardware-class-mismatch (baseline=${baseHw}, host=${hostInfo.hardwareClass})`
+            : null;
+
+    const knownList = Array.isArray(knownBudgetFailures) ? knownBudgetFailures : [];
+    const knownSet = new Set(knownList);
+    const timingUnits = new Set(PERF_TIMING_UNITS);
+    const metricResults = {};
+    const failures = [];
+    const staleKnownFailures = [];
+
+    // Flag unknown/deleted metric IDs lingering in knownBudgetFailures
+    for (const knownId of knownSet) {
+        if (!Object.hasOwn(budgets.metrics, knownId)) {
+            staleKnownFailures.push(
+                `Known budget failure "${knownId}" is not present in budgets.metrics: remove it from knownBudgetFailures`
+            );
+        }
+    }
+
+    const safeRuns = runs && typeof runs === 'object' ? runs : {};
+
+    for (const [metricId, spec] of Object.entries(budgets.metrics)) {
+        const tol = spec.tolerance || regressionDefaults[spec.unit];
+        const rawRuns = Object.hasOwn(safeRuns, metricId) ? safeRuns[metricId] : undefined;
+        let combined = null;
+        if (Array.isArray(rawRuns) && rawRuns.length > 0) {
+            const hasSummaryObjects = rawRuns.some(
+                (item) => item && typeof item === 'object' && !Array.isArray(item)
+            );
+            combined = hasSummaryObjects ? combinePerfRuns(rawRuns) : summarizePerfSamples(rawRuns);
+        } else if (isValidPerfSummary(rawRuns)) {
+            combined = { p50: rawRuns.p50, p95: rawRuns.p95, n: rawRuns.n };
+        }
+
+        const isTiming = timingUnits.has(spec.unit);
+        const ciFactorOverride = Object.hasOwn(spec, 'ciBudgetFactor') ? spec.ciBudgetFactor : spec.ci_budget_factor;
+        const factor = isTiming ? (ciFactorOverride === 1 ? 1 : budgetFactor) : 1;
+        const effectiveBudget = {
+            p50: roundDigits(spec.p50 * factor, 4),
+            p95: roundDigits(spec.p95 * factor, 4),
+        };
+
+        if (!combined) {
+            setSafeProp(metricResults, metricId, {
+                metric: metricId,
+                unit: spec.unit,
+                current: null,
+                budget: effectiveBudget,
+                verdict: spec.status === 'pending' ? 'PENDING' : 'NOT-RUN',
+                regression: 'NO-BASELINE',
+                baseline: null,
+                blocking: false,
+            });
+            continue;
+        }
+
+        const isPending = spec.status === 'pending';
+        const passedBudget = combined.p50 <= effectiveBudget.p50 && combined.p95 <= effectiveBudget.p95;
+        const verdict = isPending ? 'PENDING' : passedBudget ? 'PASS' : 'FAIL';
+        const baseSummary =
+            baselineMetrics && Object.hasOwn(baselineMetrics, metricId) ? baselineMetrics[metricId] : null;
+        const regression = evaluatePerfRegression(combined, baseSummary, tol);
+        const isKnown = !ignoreKnownFailures && knownSet.has(metricId);
+
+        if (isKnown && verdict === 'PASS' && regression !== 'REGRESSED') {
+            staleKnownFailures.push(
+                `Known budget failure "${metricId}" now passes (${combined.p50}/${combined.p95} <= ${effectiveBudget.p50}/${effectiveBudget.p95} ${spec.unit}): remove it from knownBudgetFailures`
+            );
+        }
+
+        const blocksOnBudget =
+            verdict === 'FAIL' && !isKnown && (effectiveMode === 'absolute' || !isTiming);
+        const blocksOnRegression =
+            !isPending && regression === 'REGRESSED' && !isKnown;
+
+        if (blocksOnBudget) {
+            failures.push(
+                `${metricId} exceeded ${effectiveMode} budget: p50=${combined.p50}/${effectiveBudget.p50}, p95=${combined.p95}/${effectiveBudget.p95} ${spec.unit}`
+            );
+        }
+        if (blocksOnRegression && baseSummary) {
+            failures.push(
+                `${metricId} regressed vs baseline (${baseSummary.p50}/${baseSummary.p95} -> ${combined.p50}/${combined.p95} ${spec.unit})`
+            );
+        }
+
+        setSafeProp(metricResults, metricId, {
+            metric: metricId,
+            unit: spec.unit,
+            current: combined,
+            budget: effectiveBudget,
+            verdict,
+            regression,
+            baseline: baseSummary,
+            knownFailure: isKnown,
+            blocking: blocksOnBudget || blocksOnRegression,
+        });
+    }
+
+    const invariantResults = {};
+    const invariantSpecs = budgets.invariants && typeof budgets.invariants === 'object' ? budgets.invariants : {};
+    const safeInvariants = invariants && typeof invariants === 'object' ? invariants : {};
+    for (const [invId, spec] of Object.entries(invariantSpecs)) {
+        if (!spec || typeof spec !== 'object' || !isFiniteNumber(spec.max)) {
+            throw new Error(`[evaluatePerfBudgetGate] Invariant "${invId}" requires a finite numeric max.`);
+        }
+        const value = Object.hasOwn(safeInvariants, invId) ? safeInvariants[invId] : undefined;
+        if (!isFiniteNumber(value)) {
+            setSafeProp(invariantResults, invId, { id: invId, value: null, max: spec.max, verdict: 'NOT-RUN', blocking: false });
+            continue;
+        }
+        const passed = value <= spec.max;
+        if (!passed) {
+            failures.push(`Invariant "${invId}" violated: ${value} > max ${spec.max}`);
+        }
+        setSafeProp(invariantResults, invId, {
+            id: invId,
+            label: spec.label || invId,
+            value,
+            max: spec.max,
+            verdict: passed ? 'PASS' : 'FAIL',
+            blocking: !passed,
+        });
+    }
+
+    return {
+        ok: failures.length === 0,
+        blocking: failures.length > 0,
+        mode: effectiveMode,
+        noisy: hostInfo.noisy,
+        hardware: hostInfo,
+        baselineSkippedReason,
+        metrics: metricResults,
+        invariants: invariantResults,
+        staleKnownFailures,
+        failures,
+    };
 }

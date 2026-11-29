@@ -2014,6 +2014,7 @@ def rerank_with_information_theoretic_relevance(
     corpus_index: Mapping[str, Any] | None = None,
     info_weight: float | None = 0.40,
     top_k: int | None = None,
+    head_limit: int | None = None,
     stopwords: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Re-rank retrieval candidates via unsupervised information-theoretic relevance (`arXiv:2611.28231`)."""
@@ -2137,10 +2138,20 @@ def rerank_with_information_theoretic_relevance(
             "signal_consensus": round(signal_consensus, 6),
             "dense_surprisal": round(dense_surprisal, 6),
         }
-        scored_entries.append((idx, dense_vals[idx], safe_cand))
+        scored_entries.append((idx, base_score, dense_vals[idx], safe_cand))
 
-    scored_entries.sort(key=lambda entry: (-float(entry[2]["blended_score"]), -entry[1], entry[0]))
-    scored = [entry[2] for entry in scored_entries]
+    scored_entries.sort(key=lambda entry: (-float(entry[3]["blended_score"]), -entry[2], entry[0]))
+    ordered_entries = scored_entries
+    if (
+        isinstance(head_limit, int)
+        and not isinstance(head_limit, bool)
+        and 0 < head_limit < len(scored_entries)
+    ):
+        head = scored_entries[:head_limit]
+        tail = sorted(scored_entries[head_limit:], key=lambda entry: (-entry[1], -entry[2], entry[0]))
+        ordered_entries = head + tail
+
+    scored = [entry[3] for entry in ordered_entries]
     if isinstance(top_k, int) and not isinstance(top_k, bool) and top_k > 0:
         return scored[:top_k]
     return scored

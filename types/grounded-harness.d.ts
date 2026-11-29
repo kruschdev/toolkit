@@ -1312,3 +1312,223 @@ export declare function formatSandboxLoadAlert(
     sample: SandboxLoadSample | null | undefined,
     options?: FormatSandboxLoadAlertOptions
 ): string | null;
+
+export interface ScriptForbiddenPatternRule {
+    id?: string;
+    pattern: RegExp;
+    severity?: 'error' | 'warning';
+    message?: string;
+}
+
+export interface ScriptReadRequirementRule {
+    id?: string;
+    callPattern: RegExp;
+    requiresRead: (reads: Record<string, unknown>) => boolean;
+    unlessPattern?: RegExp;
+    message?: string | ((line: number) => string);
+}
+
+export interface LintAgentScriptPreflightOptions {
+    allowedImports?: ReadonlyArray<string | RegExp>;
+    checkDefaultForbidden?: boolean;
+    forbiddenPatterns?: ReadonlyArray<ScriptForbiddenPatternRule>;
+    requiredExportPattern?: RegExp;
+    requiredExportMessage?: string;
+    requiredImportFrom?: string;
+    requiredImportSymbol?: string;
+    allowedKinds?: ReadonlyArray<string>;
+    kitNamespaces?: Record<string, ReadonlyArray<string> | Record<string, unknown>>;
+    kitModule?: string;
+    requireKitImport?: boolean;
+    skipArrayPrototype?: boolean;
+    referenceHint?: string;
+    validCommands?: ReadonlyArray<string>;
+    commandCallPattern?: RegExp;
+    reads?: Record<string, unknown>;
+    readRequirements?: ReadonlyArray<ScriptReadRequirementRule>;
+}
+
+export interface ScriptPreflightFinding {
+    line: number;
+    rule: 'source' | 'shape' | 'kit' | 'command' | 'reads';
+    severity: 'error' | 'warning';
+    message: string;
+    namespace?: string;
+    member?: string;
+    command?: string;
+    requirementId?: string | null;
+    suggestions?: string[];
+}
+
+export interface ScriptPreflightResult {
+    ok: boolean;
+    errors: ScriptPreflightFinding[];
+    warnings: ScriptPreflightFinding[];
+    findings: ScriptPreflightFinding[];
+    summary: string;
+}
+
+export declare function suggestClosestNames(
+    want: string,
+    candidates: Iterable<string>,
+    options?: { limit?: number }
+): string[];
+
+export declare function lintAgentScriptPreflight(
+    source: string,
+    options?: LintAgentScriptPreflightOptions
+): ScriptPreflightResult;
+
+export type PerfBudgetUnit = 'ms' | 'us' | 'ns' | 'frameMs' | 'MB' | 'KB' | 'count' | 'ratio';
+
+export interface PerfTolerance {
+    readonly rel: { readonly p50: number; readonly p95: number };
+    readonly absFloor: number;
+}
+
+export interface PerfSampleSummary {
+    p50: number;
+    p95: number;
+    n: number;
+}
+
+export interface PerfHostSnapshot {
+    cpu?: string;
+    cores?: number;
+    memoryGB?: number;
+    freeMemoryGB?: number;
+    loadAvg1m?: number;
+    platform?: string;
+    runtime?: string;
+    hardwareClass?: string;
+}
+
+export interface PerfHostReport {
+    cpu: string;
+    cores: number;
+    memoryGB: number;
+    freeMemoryGB: number;
+    loadAvg1m: number;
+    platform: string;
+    runtime: string;
+    hardwareClass: string;
+    noisy: boolean;
+    noisyReasons: string[];
+}
+
+export interface PerfMetricBudgetSpec {
+    label?: string;
+    unit: PerfBudgetUnit;
+    p50: number;
+    p95: number;
+    status?: 'active' | 'pending';
+    ciBudgetFactor?: 1;
+    tolerance?: PerfTolerance;
+}
+
+export interface PerfInvariantSpec {
+    label?: string;
+    max: number;
+}
+
+export interface PerfBudgetConfig {
+    regression?: {
+        minRuns?: number;
+        defaults?: Partial<Record<PerfBudgetUnit, PerfTolerance>>;
+    };
+    metrics: Record<string, PerfMetricBudgetSpec>;
+    invariants?: Record<string, PerfInvariantSpec>;
+}
+
+export type PerfMetricVerdict = 'PASS' | 'FAIL' | 'PENDING' | 'NOT-RUN';
+export type PerfRegressionVerdict = 'OK' | 'REGRESSED' | 'IMPROVED' | 'NO-BASELINE';
+
+export interface PerfBaselineBundle {
+    hardwareClass?: string;
+    metrics: Record<string, PerfSampleSummary>;
+}
+
+export interface EvaluatePerfBudgetGateInput {
+    budgets: PerfBudgetConfig;
+    runs?: Record<string, ReadonlyArray<PerfSampleSummary> | ReadonlyArray<number> | PerfSampleSummary>;
+    baseline?: PerfBaselineBundle | null;
+    mode?: 'absolute' | 'relative';
+    host?: PerfHostSnapshot | PerfHostReport | null;
+    budgetFactor?: number;
+    knownBudgetFailures?: ReadonlyArray<string>;
+    ignoreKnownFailures?: boolean;
+    invariants?: Record<string, number>;
+    useDefaultTolerances?: boolean;
+}
+
+export interface PerfMetricGateEntry {
+    metric: string;
+    unit: PerfBudgetUnit;
+    current: PerfSampleSummary | null;
+    budget: { p50: number; p95: number };
+    verdict: PerfMetricVerdict;
+    regression: PerfRegressionVerdict;
+    baseline: PerfSampleSummary | null;
+    knownFailure?: boolean;
+    blocking: boolean;
+}
+
+export interface PerfInvariantGateEntry {
+    id: string;
+    label?: string;
+    value: number | null;
+    max: number;
+    verdict: 'PASS' | 'FAIL' | 'NOT-RUN';
+    blocking: boolean;
+}
+
+export interface PerfBudgetGateReport {
+    ok: boolean;
+    blocking: boolean;
+    mode: 'absolute' | 'relative';
+    noisy: boolean;
+    hardware: PerfHostReport;
+    baselineSkippedReason: string | null;
+    metrics: Record<string, PerfMetricGateEntry>;
+    invariants: Record<string, PerfInvariantGateEntry>;
+    staleKnownFailures: string[];
+    failures: string[];
+}
+
+export declare const PERF_TIMING_UNITS: readonly PerfBudgetUnit[];
+export declare const PERF_STRUCTURAL_UNITS: readonly PerfBudgetUnit[];
+export declare const PERF_BUDGET_DEFAULTS: {
+    readonly noisyLoadRatio: number;
+    readonly noisyMinFreeMemGB: number;
+    readonly tolerances: Readonly<Record<PerfBudgetUnit, PerfTolerance>>;
+};
+
+export declare function computeNearestRankPercentile(
+    values: readonly number[],
+    p: number
+): number | null;
+
+export declare function summarizePerfSamples(
+    values: readonly number[],
+    digits?: number
+): PerfSampleSummary | null;
+
+export declare function combinePerfRuns(
+    perRun: ReadonlyArray<PerfSampleSummary>,
+    digits?: number
+): PerfSampleSummary | null;
+
+export declare function detectNoisyPerfHost(
+    snapshot?: PerfHostSnapshot | null,
+    options?: { noisyLoadRatio?: number; noisyMinFreeMemGB?: number; runnerPrefix?: string }
+): PerfHostReport;
+
+export declare function evaluatePerfRegression(
+    current: PerfSampleSummary,
+    baseline: PerfSampleSummary | null | undefined,
+    tolerance: PerfTolerance
+): PerfRegressionVerdict;
+
+export declare function evaluatePerfBudgetGate(
+    input: EvaluatePerfBudgetGateInput
+): PerfBudgetGateReport;

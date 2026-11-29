@@ -87,6 +87,32 @@ export const SIM_TRANSFER_MODES = Object.freeze({
 });
 
 /**
+ * Self-Improvement Memory context rendering modes incorporating arXiv:2611.28244
+ * ("Demystifying the Autoresearch Harness: How Context and Skills Shape Self-Evolving Agents"):
+ * - `full`: untruncated SIM JSON record (default backward-compatible mode).
+ * - `folded`: individually addressable compact attempt index (`P1@R1.2`) + expanded active tail.
+ * - `rolling_summary`: lossy rolling aggregate summary + recency truncation baseline.
+ */
+export const SIM_CONTEXT_MODES = Object.freeze({
+    FULL: 'full',
+    FOLDED: 'folded',
+    ROLLING_SUMMARY: 'rolling_summary'
+});
+
+/**
+ * Trajectory-level failure-localization trigger reasons for SPLICE bounded-option replay
+ * (arXiv:2611.34777 — trajectory-level localization without engine KV/state mutation).
+ */
+export const SPLICE_TRIGGER_REASONS = Object.freeze({
+    TOOL_ERROR: 'tool_error',
+    VERIFY_FAILURE: 'verify_failure',
+    PREMATURE_COMMIT_ORACLE_FAIL: 'premature_commit_oracle_fail',
+    PHASE_STALL: 'phase_stall',
+    CONTEXT_OVERFLOW: 'context_overflow',
+    NONE: 'none'
+});
+
+/**
  * Canonical Proposer & Selector SIM guidance rules from arXiv:2611.18856 (Appendix D.2).
  */
 export const SIM_GUIDANCE_RULES = Object.freeze([
@@ -137,14 +163,49 @@ export function createSelfImprovementMemory(initialState = {}) {
         ? initialState.next_id
         : 1;
     let carriedFrom = initialState.carried_from ? cloneJson(initialState.carried_from) : null;
-    const aliases = initialState.aliases && typeof initialState.aliases === 'object'
-        ? { ...initialState.aliases }
-        : {};
+    const aliases = Object.create(null);
+    if (initialState.aliases && typeof initialState.aliases === 'object' && !Array.isArray(initialState.aliases)) {
+        for (const [k, v] of Object.entries(initialState.aliases)) {
+            if (typeof v === 'string' && v.trim()) {
+                aliases[k] = v.trim();
+            }
+        }
+    }
     const problems = [];
+    const lessonUsage = new Map();
+
+    function getProblemLastActiveRound(problem) {
+        let bestRound = Number.isInteger(problem.opened_round) ? problem.opened_round : 0;
+        for (const a of problem.attempts) {
+            if (Array.isArray(a.fixed) && a.fixed.length > 0 && Number.isInteger(a.round)) {
+                bestRound = Math.max(bestRound, a.round);
+            }
+        }
+        const meta = lessonUsage.get(problem.id);
+        if (meta && Number.isInteger(meta.lastUsedRound)) {
+            bestRound = Math.max(bestRound, meta.lastUsedRound);
+        }
+        return bestRound;
+    }
+
+    function getCurrentMaxRound() {
+        let maxR = 0;
+        for (const p of problems) {
+            if (Number.isInteger(p.opened_round)) maxR = Math.max(maxR, p.opened_round);
+            for (const a of p.attempts) {
+                if (Number.isInteger(a.round)) maxR = Math.max(maxR, a.round);
+            }
+            const meta = lessonUsage.get(p.id);
+            if (meta && Number.isInteger(meta.lastUsedRound)) {
+                maxR = Math.max(maxR, meta.lastUsedRound);
+            }
+        }
+        return maxR;
+    }
 
     function allocateProblemId() {
         while (
-            aliases[`P${nextId}`] ||
+            Object.hasOwn(aliases, `P${nextId}`) ||
             problems.some((entry) => entry.id === `P${nextId}`)
         ) {
             nextId += 1;
@@ -158,7 +219,7 @@ export function createSelfImprovementMemory(initialState = {}) {
         if (!idOrAlias || typeof idOrAlias !== 'string') return null;
         let cur = idOrAlias.trim();
         const visited = new Set();
-        while (aliases[cur]) {
+        while (Object.hasOwn(aliases, cur) && typeof aliases[cur] === 'string') {
             if (visited.has(cur)) break;
             visited.add(cur);
             cur = aliases[cur];
@@ -264,6 +325,19 @@ export function createSelfImprovementMemory(initialState = {}) {
                     opened_round: openedRound,
                     attempts: incomingAttempts
                 });
+                if (
+                    Number.isInteger(rawProblem.last_used_round) ||
+                    Number.isInteger(rawProblem.usage_count)
+                ) {
+                    lessonUsage.set(id, {
+                        lastUsedRound: Number.isInteger(rawProblem.last_used_round)
+                            ? rawProblem.last_used_round
+                            : openedRound,
+                        usageCount: Number.isInteger(rawProblem.usage_count) && rawProblem.usage_count >= 0
+                            ? rawProblem.usage_count
+                            : 0
+                    });
+                }
             }
         }
     }
@@ -324,10 +398,25 @@ export function createSelfImprovementMemory(initialState = {}) {
                     opened_round: attempt.round,
                     attempts: [attempt]
                 });
+                lessonUsage.set(id, {
+                    lastUsedRound: attempt.round,
+                    usageCount: attempt.fixed.length > 0 ? 1 : 0
+                });
                 targetIdx = problems.length - 1;
                 createdNewProblem = true;
             } else {
                 problems[targetIdx].attempts.push(attempt);
+                if (attempt.fixed.length > 0) {
+                    const pid = problems[targetIdx].id;
+                    const prev = lessonUsage.get(pid) || {
+                        lastUsedRound: problems[targetIdx].opened_round,
+                        usageCount: 0
+                    };
+                    lessonUsage.set(pid, {
+                        lastUsedRound: Math.max(prev.lastUsedRound, attempt.round),
+                        usageCount: prev.usageCount + 1
+                    });
+                }
             }
 
             return {
@@ -370,6 +459,18 @@ export function createSelfImprovementMemory(initialState = {}) {
             );
 
             problems.splice(sourceIdx, 1);
+            const srcMeta = lessonUsage.get(resolvedSource);
+            const dstMeta = lessonUsage.get(resolvedTarget);
+            if (srcMeta || dstMeta) {
+                lessonUsage.set(resolvedTarget, {
+                    lastUsedRound: Math.max(
+                        srcMeta?.lastUsedRound ?? targetEntry.opened_round,
+                        dstMeta?.lastUsedRound ?? targetEntry.opened_round
+                    ),
+                    usageCount: (srcMeta?.usageCount || 0) + (dstMeta?.usageCount || 0)
+                });
+                lessonUsage.delete(resolvedSource);
+            }
             aliases[resolvedSource] = resolvedTarget;
             for (const [aliasKey, aliasVal] of Object.entries(aliases)) {
                 if (aliasVal === resolvedSource) {
@@ -388,6 +489,153 @@ export function createSelfImprovementMemory(initialState = {}) {
         getProblem(idOrName) {
             const idx = findProblemIndex(idOrName);
             return idx === -1 ? null : cloneJson(problems[idx]);
+        },
+
+        /**
+         * Resolves an individually addressable attempt record by `<problemId>@R<round>.<sample>`
+         * (with automatic merged-alias resolution, arXiv:2611.28244 context folding).
+         *
+         * @param {string} attemptId
+         * @returns {Object|null}
+         */
+        getAttempt(attemptId) {
+            if (!attemptId || typeof attemptId !== 'string') return null;
+            const match = /^\s*([A-Za-z0-9_-]+)@R(-?\d+)\.(-?\d+)\s*$/i.exec(attemptId);
+            if (!match) return null;
+            const resolvedPid = resolveProblemId(match[1]);
+            const round = Number(match[2]);
+            const sample = Number(match[3]);
+            const p = problems.find((item) => item.id === resolvedPid);
+            if (!p) return null;
+            const found = p.attempts.find((a) => a.round === round && a.sample === sample);
+            if (!found) return null;
+            return {
+                attemptId: `${p.id}@R${found.round}.${found.sample}`,
+                problemId: p.id,
+                rootCause: p.name,
+                attempt: cloneJson(found)
+            };
+        },
+
+        /**
+         * Lists compact, individually addressable folded attempt summaries across all stored problems.
+         *
+         * @returns {Array<Object>}
+         */
+        listFoldedAttempts() {
+            const rows = [];
+            for (const p of problems) {
+                const lastUsedRound = getProblemLastActiveRound(p);
+                const usageCount = lessonUsage.get(p.id)?.usageCount || 0;
+                for (const a of p.attempts) {
+                    rows.push({
+                        attemptId: `${p.id}@R${a.round}.${a.sample}`,
+                        problemId: p.id,
+                        rootCause: p.name,
+                        round: a.round,
+                        sample: a.sample,
+                        files: [...a.files],
+                        fixedCount: a.fixed.length,
+                        missedCount: a.missed.length,
+                        passed: a.passed,
+                        total: a.total,
+                        outcome: `+${a.fixed.length}/-${a.missed.length} (${a.passed}/${a.total})`,
+                        shortLesson: a.what || p.name,
+                        lastUsedRound,
+                        usageCount
+                    });
+                }
+            }
+            return rows.sort(
+                (a, b) => (a.round - b.round) || (a.sample - b.sample) || a.problemId.localeCompare(b.problemId)
+            );
+        },
+
+        /**
+         * Marks a problem/skill lesson as actively exercised during `round` so active
+         * lessons survive unused-skill deletion passes (arXiv:2611.28244).
+         *
+         * @param {string} idOrName
+         * @param {number} [round]
+         * @returns {{ updated: boolean, problemId: string|null, lastUsedRound: number|null, usageCount: number }}
+         */
+        markLessonUsed(idOrName, round = undefined) {
+            const idx = findProblemIndex(idOrName);
+            if (idx === -1) {
+                return { updated: false, problemId: null, lastUsedRound: null, usageCount: 0 };
+            }
+            const p = problems[idx];
+            const effectiveRound = Number.isInteger(round) ? round : getCurrentMaxRound();
+            const prev = lessonUsage.get(p.id) || {
+                lastUsedRound: getProblemLastActiveRound(p),
+                usageCount: 0
+            };
+            const next = {
+                lastUsedRound: Math.max(prev.lastUsedRound, effectiveRound),
+                usageCount: prev.usageCount + 1
+            };
+            lessonUsage.set(p.id, next);
+            return {
+                updated: true,
+                problemId: p.id,
+                lastUsedRound: next.lastUsedRound,
+                usageCount: next.usageCount
+            };
+        },
+
+        /**
+         * Selectively deletes persistently unused lessons/problems whose idle span
+         * `currentRound - lastUsedRound >= maxIdleRounds` (arXiv:2611.28244 skill deletion).
+         *
+         * @param {Object} [options={}]
+         * @returns {{ prunedIds: string[], retainedIds: string[], prunedCount: number, retainedCount: number, currentRound: number, maxIdleRounds: number }}
+         */
+        pruneUnusedLessons(options = {}) {
+            const safeMaxIdle = Math.max(1, Math.trunc(Number(options.maxIdleRounds ?? 3) || 3));
+            const effectiveCurrentRound = Number.isInteger(options.currentRound)
+                ? options.currentRound
+                : getCurrentMaxRound();
+            const protectUnresolved = options.protectUnresolved === true;
+            const dryRun = options.dryRun === true;
+
+            const prunedIds = [];
+            const retainedIds = [];
+
+            for (let i = problems.length - 1; i >= 0; i--) {
+                const p = problems[i];
+                const lastAttempt = p.attempts.length > 0 ? p.attempts[p.attempts.length - 1] : null;
+                const hasUnresolved = Boolean(lastAttempt && lastAttempt.missed.length > 0);
+                const lastActive = getProblemLastActiveRound(p);
+                const idleSpan = effectiveCurrentRound - lastActive;
+
+                if (idleSpan >= safeMaxIdle && !(protectUnresolved && hasUnresolved)) {
+                    prunedIds.unshift(p.id);
+                    if (!dryRun) {
+                        problems.splice(i, 1);
+                        lessonUsage.delete(p.id);
+                    }
+                } else {
+                    retainedIds.unshift(p.id);
+                }
+            }
+
+            if (!dryRun && prunedIds.length > 0) {
+                const prunedSet = new Set(prunedIds);
+                for (const [aliasKey, targetVal] of Object.entries(aliases)) {
+                    if (prunedSet.has(aliasKey) || prunedSet.has(targetVal)) {
+                        delete aliases[aliasKey];
+                    }
+                }
+            }
+
+            return {
+                prunedIds,
+                retainedIds,
+                prunedCount: prunedIds.length,
+                retainedCount: retainedIds.length,
+                currentRound: effectiveCurrentRound,
+                maxIdleRounds: safeMaxIdle
+            };
         },
 
         /**
@@ -444,7 +692,15 @@ export function createSelfImprovementMemory(initialState = {}) {
                 next_id: nextId,
                 carried_from: provenanceHeader,
                 aliases: { ...aliases },
-                problems: cloneJson(problems)
+                problems: problems.map((p) => {
+                    const cloned = cloneJson(p);
+                    const meta = lessonUsage.get(p.id);
+                    if (meta) {
+                        cloned.last_used_round = meta.lastUsedRound;
+                        cloned.usage_count = meta.usageCount;
+                    }
+                    return cloned;
+                })
             });
         },
 
@@ -492,8 +748,21 @@ export function createSelfImprovementMemory(initialState = {}) {
             const {
                 targetDomain = null,
                 targetBenchmark = null,
-                targetPolicyModel = null
+                targetPolicyModel = null,
+                contextMode = SIM_CONTEXT_MODES.FULL,
+                maxRecentExpanded = 2,
+                recencyWindow = 2,
+                pruneMaxIdleRounds = null,
+                currentRound = null
             } = targetContext;
+
+            let pruneReport = null;
+            if (Number.isFinite(pruneMaxIdleRounds) && Number(pruneMaxIdleRounds) >= 1) {
+                pruneReport = this.pruneUnusedLessons({
+                    currentRound: Number.isInteger(currentRound) ? currentRound : undefined,
+                    maxIdleRounds: Number(pruneMaxIdleRounds)
+                });
+            }
 
             const summary = this.getSummary();
             const benchmarkShift = Boolean(
@@ -529,21 +798,73 @@ export function createSelfImprovementMemory(initialState = {}) {
                 ? `\n### Transition Advisories\n${advisories.map((line) => `- ${line}`).join('\n')}\n`
                 : '';
 
-            const recordJson = JSON.stringify(this.toJSON(), null, 2);
+            let bodyHeading = '## Self-Improvement Memory (SIM — Untruncated Optimizer Record)';
+            let bodyBlock = '';
+
+            if (contextMode === SIM_CONTEXT_MODES.FOLDED) {
+                bodyHeading = '## Self-Improvement Memory (SIM — Folded Addressable Context)';
+                const folded = this.listFoldedAttempts();
+                const numExpand = Number(maxRecentExpanded);
+                const safeExpand = Number.isFinite(numExpand) ? Math.max(0, Math.trunc(numExpand)) : 2;
+                const expandStart = Math.max(0, folded.length - safeExpand);
+                const indexLines = folded.length === 0
+                    ? ['(no recorded attempts)']
+                    : folded.map(
+                        (f) =>
+                            `- [${f.attemptId}] root_cause="${f.rootCause}" files=[${f.files.join(', ')}] outcome=${f.outcome} used_round=${f.lastUsedRound}: ${f.shortLesson}`
+                    );
+                const expandedItems = folded
+                    .slice(expandStart)
+                    .map((f) => this.getAttempt(f.attemptId))
+                    .filter(Boolean);
+                bodyBlock = [
+                    '### Folded Attempt Directory (Addressable via getAttempt("<id>"))',
+                    indexLines.join('\n'),
+                    expandedItems.length > 0
+                        ? `### Active Recent Attempts (${expandedItems.length})\n${JSON.stringify(expandedItems, null, 2)}`
+                        : ''
+                ]
+                    .filter(Boolean)
+                    .join('\n\n');
+            } else if (contextMode === SIM_CONTEXT_MODES.ROLLING_SUMMARY) {
+                bodyHeading = '## Self-Improvement Memory (SIM — Rolling Summary Baseline)';
+                const allFolded = this.listFoldedAttempts();
+                const numRecent = Number(recencyWindow);
+                const safeRecent = Number.isFinite(numRecent) ? Math.max(0, Math.trunc(numRecent)) : 2;
+                const olderCount = Math.max(0, allFolded.length - safeRecent);
+                const recentSlice = allFolded.slice(Math.max(0, allFolded.length - safeRecent));
+                const lessonBullets = problems.length === 0
+                    ? ['(none)']
+                    : problems.map((p) => `- ${p.id} (${p.name}): ${p.attempts.length} attempt(s)`);
+                bodyBlock = [
+                    `### Consolidated Skill Summary (${problems.length} lessons, ${olderCount} older attempt(s) collapsed)`,
+                    lessonBullets.join('\n'),
+                    recentSlice.length > 0
+                        ? `### Recent Window (${recentSlice.length})\n${recentSlice.map((r) => `- R${r.round}: ${r.shortLesson} -> ${r.outcome}`).join('\n')}`
+                        : ''
+                ]
+                    .filter(Boolean)
+                    .join('\n\n');
+            } else {
+                const recordJson = JSON.stringify(this.toJSON(), null, 2);
+                bodyBlock = `### SIM Record JSON\n\n${recordJson}`;
+            }
+
             const prompt = [
-                '## Self-Improvement Memory (SIM — Untruncated Optimizer Record)',
+                bodyHeading,
                 '### Proposer & Selector Guidance',
                 rulesBlock,
                 advisoryBlock.trimEnd(),
-                '### SIM Record JSON',
-                recordJson
+                bodyBlock
             ].filter(Boolean).join('\n\n');
 
             return {
                 prompt,
+                contextMode,
                 benchmarkShift,
                 modelShift,
-                summary
+                summary,
+                ...(pruneReport ? { pruneReport } : {})
             };
         },
 
@@ -1696,6 +2017,20 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
         },
 
         /**
+         * Marks a SIM problem/lesson as exercised in `round` (arXiv:2611.28244).
+         */
+        markLessonUsed(idOrName, round = undefined) {
+            return sim.markLessonUsed(idOrName, round);
+        },
+
+        /**
+         * Prunes persistently unused SIM lessons across `maxIdleRounds` consecutive rounds (arXiv:2611.28244).
+         */
+        pruneUnusedLessons(pruneOptions = {}) {
+            return sim.pruneUnusedLessons(pruneOptions);
+        },
+
+        /**
          * Continues harness optimization into a new dataset or policy-model setting
          * under one of the four CRSI transfer modes (`cold_start`, `harness_transfer`,
          * `problem_only`, `full_sim`).
@@ -1730,5 +2065,496 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
                 policyModel
             });
         }
+    };
+}
+
+function sanitizeSpliceSeedMessages(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return [];
+    const cloned = cloneJson(messages).filter((m) => m && typeof m === 'object' && typeof m.role === 'string');
+    // Drop any trailing assistant message with unresponded or partially responded tool_calls,
+    // as well as orphan trailing tool messages without a matching preceding assistant tool_call.
+    while (cloned.length > 0) {
+        const tail = cloned[cloned.length - 1];
+        if (tail.role === 'assistant' && Array.isArray(tail.tool_calls) && tail.tool_calls.length > 0) {
+            cloned.pop();
+            continue;
+        }
+        if (tail.role === 'tool') {
+            let k = cloned.length - 1;
+            const respondedIds = new Set();
+            while (k >= 0 && cloned[k].role === 'tool') {
+                if (cloned[k].tool_call_id) respondedIds.add(String(cloned[k].tool_call_id));
+                k -= 1;
+            }
+            const prev = k >= 0 ? cloned[k] : null;
+            const expectedIds =
+                prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls)
+                    ? prev.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean)
+                    : [];
+            const allMatched =
+                expectedIds.length > 0 && expectedIds.every((id) => respondedIds.has(id));
+            if (!allMatched) {
+                cloned.splice(Math.max(0, k));
+                continue;
+            }
+        }
+        break;
+    }
+    return cloned;
+}
+
+/**
+ * Groups rollout trajectories by `taskId` and flags all-fail rollout groups (`passCount === 0`)
+ * where standard outcome-only supervision yields zero positive signal (arXiv:2611.34777 §3.1).
+ *
+ * @param {Array<Object>} [rollouts=[]]
+ * @returns {Object}
+ */
+export function tagAllFailRolloutGroups(rollouts = []) {
+    const byTask = Object.create(null);
+    let totalRollouts = 0;
+
+    for (const item of Array.isArray(rollouts) ? rollouts : []) {
+        if (!item || typeof item !== 'object') continue;
+        const taskId = String(item.taskId || item.id || '').trim();
+        if (!taskId) continue;
+
+        const passed = typeof item.oraclePassed === 'boolean'
+            ? item.oraclePassed
+            : typeof item.passed === 'boolean'
+                ? item.passed
+                : Boolean(item.devPassed);
+
+        if (!Object.hasOwn(byTask, taskId)) {
+            byTask[taskId] = {
+                taskId,
+                rolloutCount: 0,
+                passCount: 0,
+                failCount: 0,
+                passRate: 0,
+                isAllFail: false,
+                rolloutIds: []
+            };
+        }
+
+        const bucket = byTask[taskId];
+        bucket.rolloutCount += 1;
+        totalRollouts += 1;
+        if (passed) {
+            bucket.passCount += 1;
+        } else {
+            bucket.failCount += 1;
+        }
+        if (item.rolloutId !== undefined && item.rolloutId !== null) {
+            bucket.rolloutIds.push(String(item.rolloutId));
+        }
+    }
+
+    const groups = [];
+    const allFailTaskIds = [];
+    const solvedTaskIds = [];
+    const partialTaskIds = [];
+
+    for (const taskId of Object.keys(byTask)) {
+        const g = byTask[taskId];
+        g.passRate = g.rolloutCount > 0 ? Number((g.passCount / g.rolloutCount).toFixed(4)) : 0;
+        g.isAllFail = g.rolloutCount > 0 && g.passCount === 0;
+        groups.push(g);
+        if (g.isAllFail) {
+            allFailTaskIds.push(taskId);
+        } else if (g.passCount === g.rolloutCount) {
+            solvedTaskIds.push(taskId);
+        } else {
+            partialTaskIds.push(taskId);
+        }
+    }
+
+    return {
+        groups,
+        allFailTaskIds,
+        solvedTaskIds,
+        partialTaskIds,
+        summary: {
+            totalTasks: groups.length,
+            totalRollouts,
+            allFailCount: allFailTaskIds.length,
+            partialCount: partialTaskIds.length,
+            allPassCount: solvedTaskIds.length
+        }
+    };
+}
+
+/**
+ * Deterministically localizes the earliest causal failure splice point in a failed agent trajectory
+ * (`TOOL_ERROR`, `VERIFY_FAILURE`, `CONTEXT_OVERFLOW`, `PREMATURE_COMMIT_ORACLE_FAIL`, or `PHASE_STALL`)
+ * and extracts the clean pre-failure discovery message prefix for bounded option replay (arXiv:2611.34777).
+ *
+ * @param {Object} [trajectory={}]
+ * @returns {Object}
+ */
+export function localizeTrajectorySplicePoint(trajectory = {}) {
+    if (!trajectory || typeof trajectory !== 'object') {
+        return {
+            spliceFound: false,
+            reason: SPLICE_TRIGGER_REASONS.NONE,
+            spliceTurnIndex: -1,
+            errorTurnIndex: -1,
+            prefixLength: 0,
+            faultyTool: null,
+            errorSummary: '',
+            seedMessages: []
+        };
+    }
+
+    const turns = Array.isArray(trajectory.turns) ? trajectory.turns : [];
+    const overallPassed = typeof trajectory.oraclePassed === 'boolean'
+        ? trajectory.oraclePassed
+        : typeof trajectory.passed === 'boolean'
+            ? trajectory.passed
+            : null;
+
+    if (overallPassed === true) {
+        return {
+            spliceFound: false,
+            reason: SPLICE_TRIGGER_REASONS.NONE,
+            spliceTurnIndex: -1,
+            errorTurnIndex: -1,
+            prefixLength: turns.length,
+            faultyTool: null,
+            errorSummary: '',
+            seedMessages: []
+        };
+    }
+
+    let firstMutationTurnIdx = -1;
+    let lastDiscoveryTurnIdx = -1;
+    let hasAnyLaterProgressAfter = (idx) => {
+        for (let k = idx + 1; k < turns.length; k++) {
+            const tcs = Array.isArray(turns[k]?.toolCalls) ? turns[k].toolCalls : [];
+            if (tcs.some((c) => c && typeof c === 'object' && !c.hasError)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const extractSeedAt = (cutIdx) => {
+        if (cutIdx >= 0 && cutIdx < turns.length && Array.isArray(turns[cutIdx]?.messagesSnapshotBefore)) {
+            return sanitizeSpliceSeedMessages(turns[cutIdx].messagesSnapshotBefore);
+        }
+        if (Array.isArray(trajectory.initialMessages)) {
+            return sanitizeSpliceSeedMessages(trajectory.initialMessages);
+        }
+        return [];
+    };
+
+    for (let i = 0; i < turns.length; i++) {
+        const turn = turns[i] || {};
+        const turnErr = typeof turn.error === 'string' ? turn.error.trim() : '';
+        if (turnErr && /exceed_context_size_error|context\s+(?:size|length)|maximum context/i.test(turnErr)) {
+            const cutIdx = firstMutationTurnIdx !== -1 ? firstMutationTurnIdx : Math.max(0, i - 1);
+            return {
+                spliceFound: true,
+                reason: SPLICE_TRIGGER_REASONS.CONTEXT_OVERFLOW,
+                spliceTurnIndex: cutIdx,
+                errorTurnIndex: i,
+                prefixLength: cutIdx,
+                faultyTool: null,
+                errorSummary: turnErr.slice(0, 500),
+                seedMessages: extractSeedAt(cutIdx)
+            };
+        }
+
+        const toolCalls = Array.isArray(turn.toolCalls) ? turn.toolCalls : [];
+        for (const tc of toolCalls) {
+            if (!tc || typeof tc !== 'object') continue;
+            const toolName = String(tc.name || '').trim();
+            const isReadOnlyProbe =
+                toolName === 'read_file' || toolName === 'list_dir' || toolName === 'search_symbols';
+            if (isReadOnlyProbe && !tc.hasError) {
+                lastDiscoveryTurnIdx = i;
+            }
+            if ((toolName === 'edit_file' || toolName === 'stage_diff') && firstMutationTurnIdx === -1 && !tc.hasError) {
+                firstMutationTurnIdx = i;
+            }
+
+            const isVerifyCmd = toolName === 'run_command';
+            const verifyFailed =
+                isVerifyCmd &&
+                (tc.passed === false || (Number.isInteger(tc.exitCode) && tc.exitCode !== 0) || tc.hasError === true);
+
+            if (verifyFailed) {
+                const cutIdx = firstMutationTurnIdx !== -1 ? firstMutationTurnIdx : i;
+                const summary = String(tc.errorSummary || tc.output || 'Verification command failed').trim().slice(0, 600);
+                return {
+                    spliceFound: true,
+                    reason: SPLICE_TRIGGER_REASONS.VERIFY_FAILURE,
+                    spliceTurnIndex: cutIdx,
+                    errorTurnIndex: i,
+                    prefixLength: cutIdx,
+                    faultyTool: toolName,
+                    errorSummary: summary,
+                    seedMessages: extractSeedAt(cutIdx)
+                };
+            }
+
+            if (!isVerifyCmd && tc.hasError === true) {
+                // Benign exploratory PLAN probes (e.g. list_dir('test') -> not found) followed by clean progress
+                // are not causal trajectory failures; preserve full discovery prefix up to actual mutation/failure.
+                if (isReadOnlyProbe && hasAnyLaterProgressAfter(i)) {
+                    continue;
+                }
+                const summary = String(tc.errorSummary || tc.error || `Tool ${toolName} returned an error`).trim().slice(0, 600);
+                return {
+                    spliceFound: true,
+                    reason: SPLICE_TRIGGER_REASONS.TOOL_ERROR,
+                    spliceTurnIndex: i,
+                    errorTurnIndex: i,
+                    prefixLength: i,
+                    faultyTool: toolName || null,
+                    errorSummary: summary,
+                    seedMessages: extractSeedAt(i)
+                };
+            }
+        }
+    }
+
+    const topLevelErr = typeof trajectory.error === 'string' ? trajectory.error.trim() : '';
+    if (topLevelErr && /exceed_context_size_error|context\s+(?:size|length)|maximum context/i.test(topLevelErr)) {
+        const cutIdx = firstMutationTurnIdx !== -1 ? firstMutationTurnIdx : Math.max(0, turns.length - 1);
+        return {
+            spliceFound: true,
+            reason: SPLICE_TRIGGER_REASONS.CONTEXT_OVERFLOW,
+            spliceTurnIndex: cutIdx,
+            errorTurnIndex: Math.max(0, turns.length - 1),
+            prefixLength: cutIdx,
+            faultyTool: null,
+            errorSummary: topLevelErr.slice(0, 500),
+            seedMessages: extractSeedAt(cutIdx)
+        };
+    }
+
+    if (firstMutationTurnIdx !== -1) {
+        const oracleErr = String(trajectory.oracleError || trajectory.errorSummary || 'Committed edit failed held-out specification').trim();
+        return {
+            spliceFound: true,
+            reason: SPLICE_TRIGGER_REASONS.PREMATURE_COMMIT_ORACLE_FAIL,
+            spliceTurnIndex: firstMutationTurnIdx,
+            errorTurnIndex: Math.max(firstMutationTurnIdx, turns.length - 1),
+            prefixLength: firstMutationTurnIdx,
+            faultyTool: 'edit_file',
+            errorSummary: oracleErr.slice(0, 600),
+            seedMessages: extractSeedAt(firstMutationTurnIdx)
+        };
+    }
+
+    if (turns.length > 0 || topLevelErr) {
+        const cutIdx = lastDiscoveryTurnIdx !== -1
+            ? Math.min(lastDiscoveryTurnIdx + 1, Math.max(0, turns.length - 1))
+            : 0;
+        return {
+            spliceFound: true,
+            reason: SPLICE_TRIGGER_REASONS.PHASE_STALL,
+            spliceTurnIndex: cutIdx,
+            errorTurnIndex: Math.max(0, turns.length - 1),
+            prefixLength: cutIdx,
+            faultyTool: null,
+            errorSummary: (topLevelErr || 'Trajectory exhausted turn budget before staging a valid fix').slice(0, 500),
+            seedMessages: extractSeedAt(cutIdx)
+        };
+    }
+
+    return {
+        spliceFound: false,
+        reason: SPLICE_TRIGGER_REASONS.NONE,
+        spliceTurnIndex: -1,
+        errorTurnIndex: -1,
+        prefixLength: 0,
+        faultyTool: null,
+        errorSummary: '',
+        seedMessages: []
+    };
+}
+
+function computeAverageRanks(values) {
+    const indexed = values.map((v, idx) => ({ v, idx })).sort((a, b) => a.v - b.v);
+    const ranks = new Array(values.length);
+    let i = 0;
+    while (i < indexed.length) {
+        let j = i + 1;
+        while (j < indexed.length && Math.abs(indexed[j].v - indexed[i].v) <= 1e-12) {
+            j += 1;
+        }
+        const avgRank = (i + 1 + j) / 2;
+        for (let k = i; k < j; k++) {
+            ranks[indexed[k].idx] = avgRank;
+        }
+        i = j;
+    }
+    return ranks;
+}
+
+function pearsonFromArrays(xs, ys) {
+    const n = xs.length;
+    if (n < 2 || ys.length !== n) return null;
+    const meanX = xs.reduce((s, x) => s + x, 0) / n;
+    const meanY = ys.reduce((s, y) => s + y, 0) / n;
+    let cov = 0;
+    let varX = 0;
+    let varY = 0;
+    for (let i = 0; i < n; i++) {
+        const dx = xs[i] - meanX;
+        const dy = ys[i] - meanY;
+        cov += dx * dy;
+        varX += dx * dx;
+        varY += dy * dy;
+    }
+    if (varX <= 1e-12 || varY <= 1e-12) return null;
+    return Number((cov / Math.sqrt(varX * varY)).toFixed(4));
+}
+
+/**
+ * Evaluates whether local option continuation success ($\hat{V}(o_k)$) predicts downstream
+ * held-out task success across `(option, continuation)` or `(task, option)` observations (arXiv:2611.34777).
+ *
+ * @param {Array<{ continuationValue: number, taskPassed: number | boolean }>} [pairs=[]]
+ * @returns {Object}
+ */
+export function computeContinuationTaskCorrelation(pairs = []) {
+    const clean = [];
+    for (const p of Array.isArray(pairs) ? pairs : []) {
+        if (!p || typeof p !== 'object') continue;
+        const x = Number(p.continuationValue);
+        const y = typeof p.taskPassed === 'boolean' ? (p.taskPassed ? 1 : 0) : Number(p.taskPassed);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        clean.push({ x, y });
+    }
+
+    const n = clean.length;
+    const xs = clean.map((c) => c.x);
+    const ys = clean.map((c) => c.y);
+    const pearsonR = pearsonFromArrays(xs, ys);
+    const spearmanRho = n >= 2 ? pearsonFromArrays(computeAverageRanks(xs), computeAverageRanks(ys)) : null;
+
+    const posBucket = clean.filter((c) => c.x > 0);
+    const zeroBucket = clean.filter((c) => c.x <= 0);
+    const positiveContinuationTaskRate = posBucket.length > 0
+        ? Number((posBucket.reduce((s, c) => s + c.y, 0) / posBucket.length).toFixed(4))
+        : null;
+    const zeroContinuationTaskRate = zeroBucket.length > 0
+        ? Number((zeroBucket.reduce((s, c) => s + c.y, 0) / zeroBucket.length).toFixed(4))
+        : null;
+    const directionalLift =
+        positiveContinuationTaskRate !== null && zeroContinuationTaskRate !== null
+            ? Number((positiveContinuationTaskRate - zeroContinuationTaskRate).toFixed(4))
+            : null;
+
+    return {
+        sampleCount: n,
+        pearsonR,
+        spearmanRho,
+        positiveBucketCount: posBucket.length,
+        zeroBucketCount: zeroBucket.length,
+        positiveContinuationTaskRate,
+        zeroContinuationTaskRate,
+        directionalLift
+    };
+}
+
+/**
+ * Scores $K$ bounded splice options across $M$ continuation rollouts each, computes return-weighted
+ * positive local target weights ($w_k \propto \max(0, \hat{V}(o_k) - b)$), selects the top option,
+ * and measures continuation-to-oracle correlation (arXiv:2611.34777).
+ *
+ * @param {Array<Object>} [optionsInput=[]]
+ * @param {Object} [config={}]
+ * @returns {Object}
+ */
+export function scoreSpliceOptionContinuations(optionsInput = [], config = {}) {
+    const rawBaseline = Number(config.baselineValue);
+    const baselineValue = Number.isFinite(rawBaseline) ? Math.max(0, Math.min(1, rawBaseline)) : 0;
+
+    const scoredOptions = [];
+    const correlationPairs = [];
+
+    for (let idx = 0; idx < (Array.isArray(optionsInput) ? optionsInput.length : 0); idx++) {
+        const opt = optionsInput[idx];
+        if (!opt || typeof opt !== 'object') continue;
+        const optionId = String(opt.optionId || `opt_${idx + 1}`).trim();
+        const description = String(opt.description || opt.hypothesis || '').trim();
+        const continuations = Array.isArray(opt.continuations) ? opt.continuations : [];
+
+        let validCount = 0;
+        let contPassCount = 0;
+        let oraclePassCount = 0;
+        let totalTurns = 0;
+        let totalPromptTokens = 0;
+
+        for (const c of continuations) {
+            if (!c || typeof c !== 'object') continue;
+            validCount += 1;
+            const contPass = Boolean(c.continuationPassed ?? c.devPassed);
+            const orcPass = Boolean(c.oraclePassed ?? c.taskPassed);
+            if (contPass) contPassCount += 1;
+            if (orcPass) oraclePassCount += 1;
+            const t = Number(c.turns);
+            const pt = Number(c.promptTokens);
+            if (Number.isFinite(t) && t >= 0) totalTurns += t;
+            if (Number.isFinite(pt) && pt >= 0) totalPromptTokens += pt;
+        }
+
+        const total = validCount;
+        const continuationValue = total > 0 ? Number((contPassCount / total).toFixed(4)) : 0;
+        const oraclePassRate = total > 0 ? Number((oraclePassCount / total).toFixed(4)) : 0;
+        const advantage = Number(Math.max(0, continuationValue - baselineValue).toFixed(4));
+        const meanTurns = total > 0 ? Number((totalTurns / total).toFixed(2)) : 0;
+        const meanPromptTokens = total > 0 ? Math.round(totalPromptTokens / total) : 0;
+
+        scoredOptions.push({
+            optionId,
+            description,
+            continuationTotal: total,
+            continuationPassCount: contPassCount,
+            continuationValue,
+            oraclePassCount,
+            oraclePassRate,
+            advantage,
+            targetWeight: 0,
+            meanTurns,
+            meanPromptTokens
+        });
+
+        if (total > 0) {
+            correlationPairs.push({
+                continuationValue,
+                taskPassed: oraclePassRate
+            });
+        }
+    }
+
+    const totalAdvantage = scoredOptions.reduce((s, o) => s + o.advantage, 0);
+    let positiveOptionCount = 0;
+    for (const o of scoredOptions) {
+        if (o.advantage > 0) {
+            positiveOptionCount += 1;
+            o.targetWeight = totalAdvantage > 0 ? Number((o.advantage / totalAdvantage).toFixed(4)) : 0;
+        }
+    }
+
+    const ranked = [...scoredOptions].sort((a, b) => {
+        if (b.continuationValue !== a.continuationValue) return b.continuationValue - a.continuationValue;
+        if (a.meanTurns !== b.meanTurns) return a.meanTurns - b.meanTurns;
+        if (a.meanPromptTokens !== b.meanPromptTokens) return a.meanPromptTokens - b.meanPromptTokens;
+        return a.optionId.localeCompare(b.optionId);
+    });
+
+    const bestOption = ranked.length > 0 ? ranked[0] : null;
+    return {
+        options: scoredOptions,
+        positiveOptionCount,
+        bestOptionId: bestOption ? bestOption.optionId : null,
+        bestOption,
+        graduatedFromAllFail: Boolean(bestOption && bestOption.oraclePassCount > 0),
+        correlation: computeContinuationTaskCorrelation(correlationPairs)
     };
 }

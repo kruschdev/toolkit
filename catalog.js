@@ -69,13 +69,17 @@ sse.done({ ok: true, tool: 'chat.stream', summary: 'Complete', data: {} });`,
         runtime: 'node',
         importPath: '@krusch/toolkit/mcp',
         exports: [
+            'DEFAULT_CORE_TOOL_BUDGET',
+            'DEFAULT_ENABLE_PACK_TOOL',
             'defineMcpTool',
             'defineReadinessMcpTool',
             'okMcpResult',
             'errorMcpResult',
             'validateToolArgs',
             'registerMcpHandlers',
-            'createMcpServer'
+            'createMcpServer',
+            'createPackAwareMcpRegistry',
+            'registerPackAwareMcpHandlers'
         ],
         summary: 'Stdio MCP server factory enforcing INV-STACK-03 4-boolean tool annotations, schema argument validation, and JSON envelopes.',
         snippet: `import { defineMcpTool, createMcpServer, okMcpResult } from '@krusch/toolkit/mcp';
@@ -511,11 +515,16 @@ const report = scoutHomelabLegoCandidates('/workspace/projects', { minProjects: 
         runtime: 'python',
         importPath: 'krusch_toolkit.mcp',
         exports: [
+            'DEFAULT_CORE_TOOL_BUDGET',
+            'DEFAULT_ENABLE_PACK_TOOL',
             'define_mcp_tool',
             'ok_mcp_result',
             'error_mcp_result',
             'validate_tool_args',
-            'dispatch_mcp_tool'
+            'dispatch_mcp_tool',
+            'PackAwareMcpRegistry',
+            'create_pack_aware_mcp_registry',
+            'dispatch_pack_aware_mcp_tool'
         ],
         summary: 'Zero-dependency Python 3.11+ MCP tool normalizer enforcing INV-STACK-03 4-boolean annotations, required-arg checks, and envelope dispatch.',
         snippet: `from krusch_toolkit.mcp import define_mcp_tool, dispatch_mcp_tool, ok_mcp_result

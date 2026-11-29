@@ -31,6 +31,7 @@ const IGNORED_DIRS = new Set([
     '.pytest_cache',
     '.ruff_cache',
     '.agent',
+    '.agents',
     'artifacts',
     'logs',
     '.cache',

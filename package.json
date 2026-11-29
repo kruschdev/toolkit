@@ -314,6 +314,7 @@
     "scripts": {
         "test": "node --test test_*.js test-*.js",
         "verify:zero-leaks": "node ./scripts/verify-zero-leaks.js",
+        "verify:import-ratchet": "node ./scripts/verify-import-ratchet.js",
         "lego": "node ./bin/krusch-lego.js"
     },
     "engines": {

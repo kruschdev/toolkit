@@ -23,6 +23,7 @@ import {
     scoreLegoBrickCoverage
 } from '../catalog.js';
 import { attachGracefulShutdown } from '../http.js';
+import { scanDirectoryImportGraph, evaluateImportRatchet } from '../ast.js';
 import { scaffoldProject } from '../scaffold.js';
 import { scoutHomelabLegoCandidates } from '../lego-scout.js';
 import {
@@ -150,6 +151,7 @@ function parseCliArgs(argv = []) {
         dryRun: false,
         help: false,
         portable: false,
+        strictStale: false,
         runtime: '',
         name: '',
         port: undefined,
@@ -176,6 +178,8 @@ function parseCliArgs(argv = []) {
         ports: '',
         asOf: '',
         sample: '',
+        baseline: '',
+        dirs: '',
         authTokens: [],
         corsOrigins: [],
         unknownFlags: [],
@@ -203,7 +207,9 @@ function parseCliArgs(argv = []) {
         '--channel': 'channel',
         '--ports': 'ports',
         '--as-of': 'asOf',
-        '--sample': 'sample'
+        '--sample': 'sample',
+        '--baseline': 'baseline',
+        '--dirs': 'dirs'
     };
 
     const consumeNextArgValue = (flagToken, idx) => {
@@ -237,6 +243,8 @@ function parseCliArgs(argv = []) {
             flags.dryRun = true;
         } else if (token === '--portable') {
             flags.portable = true;
+        } else if (token === '--strict-stale') {
+            flags.strictStale = true;
         } else if (token === '--help' || token === '-h') {
             flags.help = true;
         } else if (token === '--runtime') {
@@ -448,7 +456,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             '  krusch-lego mcp [--db <sqlitePath>]',
             '  krusch-lego blast-radius <changedFileCsv> [repoDir] [--json]',
             '  krusch-lego fanout <tasksJsonPath> [repoDir] [--json]',
-            '  krusch-lego ontology <inspect|check|compose|bind> [args] [--stack <stackSlug>] [--channel <channelId>] [--ports <csvPorts>] [--sample <jsonPath>] [--json]'
+            '  krusch-lego ontology <inspect|check|compose|bind> [args] [--stack <stackSlug>] [--channel <channelId>] [--ports <csvPorts>] [--sample <jsonPath>] [--json]',
+            '  krusch-lego ratchet [targetDir] [--dirs <csv>] [--baseline <jsonPath>] [--strict-stale] [--json]'
         ];
         const payload = okOut('Displayed krusch-lego usage', {
             commands: [
@@ -470,7 +479,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 'mcp',
                 'blast-radius',
                 'fanout',
-                'ontology'
+                'ontology',
+                'ratchet'
             ],
             runtimes: [...VALID_RUNTIMES]
         });
@@ -1494,9 +1504,64 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         return { exitCode: 1, payload };
     }
 
+    if (command === 'ratchet') {
+        const targetDir = path.resolve(positionals[1] || process.cwd());
+        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+            const payload = errOut('INVALID_TARGET_DIR', `Target directory does not exist: ${targetDir}`);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        let baseline = { runtimeCycleGroups: [], layerViolations: {} };
+        if (flags.baseline) {
+            const parsedBaseline = readJsonFileOrInline(flags.baseline, { allowInline: false, label: '--baseline' });
+            if (!parsedBaseline.ok) {
+                const payload = errOut(parsedBaseline.code, parsedBaseline.message);
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            baseline = parsedBaseline.value;
+        }
+        const dirs = flags.dirs
+            ? flags.dirs.split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined;
+        const scanned = scanDirectoryImportGraph({
+            rootDir: targetDir,
+            ...(dirs ? { dirs } : {}),
+            includeTests: false
+        });
+        const report = evaluateImportRatchet({
+            graph: scanned.graph,
+            relativeEdges: scanned.relativeEdges,
+            baseline,
+            strictStale: flags.strictStale
+        });
+        const data = {
+            rootDir: targetDir,
+            filesScanned: scanned.files.length,
+            cycleCount: report.cycleGroups.length,
+            cycleGroups: report.cycleGroups,
+            layerViolations: report.layerViolations,
+            failures: report.failures,
+            stale: report.stale
+        };
+        if (!report.ok) {
+            const payload = errOut(
+                'IMPORT_RATCHET_FAILED',
+                `Import ratchet failed in ${targetDir}: ${report.failures.length} regression(s), ${report.stale.length} stale entry(s)`,
+                data
+            );
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        const summary = `Import ratchet clean across ${scanned.files.length} production files (${report.cycleGroups.length} cycle group(s))`;
+        const payload = okOut(summary, data);
+        emitResponse(payload, flags.json, [summary], writeOut, writeErr);
+        return { exitCode: 0, payload };
+    }
+
     const payload = errOut(
         'UNKNOWN_COMMAND',
-        `Unknown command "${command}". Expected one of: list, inspect, stamp, audit, scout, keygen, seal, verify, try, adopt, suggest, share, revoke, inbox, hub, mcp, blast-radius, fanout, ontology`
+        `Unknown command "${command}". Expected one of: list, inspect, stamp, audit, scout, keygen, seal, verify, try, adopt, suggest, share, revoke, inbox, hub, mcp, blast-radius, fanout, ontology, ratchet`
     );
     emitResponse(payload, flags.json, [], writeOut, writeErr);
     return { exitCode: 1, payload };

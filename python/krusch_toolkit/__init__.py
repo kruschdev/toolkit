@@ -68,11 +68,34 @@ from krusch_toolkit.http_client import (
     request_json,
 )
 from krusch_toolkit.mcp import (
+    DEFAULT_CORE_TOOL_BUDGET,
+    DEFAULT_ENABLE_PACK_TOOL,
+    PackAwareMcpRegistry,
+    create_pack_aware_mcp_registry,
     define_mcp_tool,
     dispatch_mcp_tool,
+    dispatch_pack_aware_mcp_tool,
     error_mcp_result,
     ok_mcp_result,
     validate_tool_args,
+)
+from krusch_toolkit.quality_gates import (
+    PERF_BUDGET_DEFAULTS,
+    PERF_STRUCTURAL_UNITS,
+    PERF_TIMING_UNITS,
+    combine_perf_runs,
+    compute_nearest_rank_percentile,
+    detect_noisy_perf_host,
+    evaluate_import_ratchet,
+    evaluate_layer_rules,
+    evaluate_perf_budget_gate,
+    evaluate_perf_regression,
+    extract_runtime_imports,
+    find_runtime_cycle_groups,
+    lint_agent_script_preflight,
+    scan_directory_import_graph,
+    suggest_closest_names,
+    summarize_perf_samples,
 )
 from krusch_toolkit.pg import (
     DEFAULT_ALLOWED_PG_FUNCTIONS,
@@ -342,6 +365,28 @@ __all__ = [
     "compute_recall_delta",
     "build_corpus_information_index",
     "rerank_with_information_theoretic_relevance",
+    # Harvested MutinyBIM patterns (pack-aware MCP budget, import-layer ratchet, script preflight linter, perf budget gate)
+    "DEFAULT_CORE_TOOL_BUDGET",
+    "DEFAULT_ENABLE_PACK_TOOL",
+    "PackAwareMcpRegistry",
+    "create_pack_aware_mcp_registry",
+    "dispatch_pack_aware_mcp_tool",
+    "extract_runtime_imports",
+    "find_runtime_cycle_groups",
+    "evaluate_layer_rules",
+    "evaluate_import_ratchet",
+    "scan_directory_import_graph",
+    "suggest_closest_names",
+    "lint_agent_script_preflight",
+    "PERF_TIMING_UNITS",
+    "PERF_STRUCTURAL_UNITS",
+    "PERF_BUDGET_DEFAULTS",
+    "compute_nearest_rank_percentile",
+    "summarize_perf_samples",
+    "combine_perf_runs",
+    "detect_noisy_perf_host",
+    "evaluate_perf_regression",
+    "evaluate_perf_budget_gate",
 ]
 
 

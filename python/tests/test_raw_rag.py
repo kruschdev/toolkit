@@ -399,6 +399,21 @@ class TestKruschToolkitRawRag(unittest.TestCase):
         self.assertEqual(edge_res[0]["id"], "good_sim")
         self.assertNotEqual(edge_res[0]["blended_score"], 0.5)
 
+        # Head-precision + dense-tail preservation parity with JS
+        head_tail = rerank_with_information_theoretic_relevance(
+            "Where should I post the pre-green rollout update?",
+            [
+                {"id": "dense_paraphrase", "text": "Send early deployment notes to the release ops room.", "base_score": 0.78, "dense_score": 0.85, "channel_scores": [0.02, 0.0, 0.0, 0.0]},
+                {"id": "crisp_rule", "text": crisp_rule, "base_score": 0.68, "dense_score": 0.64, "channel_scores": [0.015, 0.016, 0.014, 0.015]},
+                {"id": "weak_lex_distractor", "text": "update rollout rollout misc note", "base_score": 0.42, "dense_score": 0.25, "channel_scores": [0.0, 0.01, 0.0, 0.0]},
+            ],
+            corpus_index=corpus_idx,
+            head_limit=1,
+        )
+        self.assertEqual(head_tail[0]["id"], "crisp_rule")
+        self.assertEqual(head_tail[1]["id"], "dense_paraphrase")
+        self.assertEqual(head_tail[2]["id"], "weak_lex_distractor")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -455,6 +455,8 @@ export interface InformationTheoreticRerankOptions {
     corpusIndex?: CorpusInformationIndex;
     infoWeight?: number;
     topK?: number;
+    /** Optional head-precision + dense-tail cutoff: top `headLimit` slots use Memanto blendedScore, remaining tail preserves baseline dense/hybrid order. */
+    headLimit?: number;
     stopwords?: Set<string> | ReadonlyArray<string>;
 }
 
