@@ -322,16 +322,69 @@ async function respondHealthCheck(res, { serviceName, version, healthCheck }) {
     if (typeof healthCheck === 'function') {
         try {
             const checkResult = await healthCheck();
-            if (checkResult === false || (checkResult && typeof checkResult === 'object' && checkResult.ok === false)) {
-                const msg = checkResult?.message || checkResult?.summary || checkResult?.error?.message || 'Service unhealthy';
-                const details = checkResult?.details ?? null;
-                sendJsonResponse(res, 503, errorEnvelope('UNHEALTHY', msg, details, serviceName));
+            if (checkResult && typeof checkResult === 'object') {
+                const isUnauthorized =
+                    checkResult.error?.code === 'UNAUTHORIZED' ||
+                    checkResult.code === 'UNAUTHORIZED' ||
+                    checkResult.status === 401;
+                if (isUnauthorized) {
+                    const msg =
+                        checkResult.error?.message ||
+                        checkResult.message ||
+                        checkResult.summary ||
+                        'Unauthorized health check';
+                    const details = checkResult.error?.details ?? checkResult.details ?? { status: 401 };
+                    sendJsonResponse(res, 401, errorEnvelope('UNAUTHORIZED', msg, details, serviceName));
+                    return;
+                }
+
+                const isUnready =
+                    checkResult.ok === false ||
+                    checkResult.ready === false ||
+                    checkResult.data?.ready === false;
+                if (isUnready) {
+                    const msg =
+                        checkResult.error?.message ||
+                        checkResult.message ||
+                        checkResult.summary ||
+                        'Service unhealthy';
+                    const details =
+                        checkResult.error?.details ??
+                        (checkResult.data && typeof checkResult.data === 'object' ? checkResult.data : null) ??
+                        checkResult.details ??
+                        null;
+                    sendJsonResponse(res, 503, errorEnvelope('UNHEALTHY', msg, details, serviceName));
+                    return;
+                }
+
+                // Unwrap existing INV-LEGO-01 envelope to avoid double-nesting under data
+                extra =
+                    checkResult.ok === true &&
+                    checkResult.data &&
+                    typeof checkResult.data === 'object' &&
+                    !Array.isArray(checkResult.data)
+                        ? checkResult.data
+                        : checkResult;
+            } else if (checkResult === false) {
+                sendJsonResponse(res, 503, errorEnvelope('UNHEALTHY', 'Service unhealthy', null, serviceName));
                 return;
             }
-            if (checkResult && typeof checkResult === 'object') {
-                extra = checkResult;
-            }
         } catch (err) {
+            const status = extractProbeHttpStatus(err);
+            const code = String(err?.code || '').toUpperCase();
+            if (status === 401 || code === 'UNAUTHORIZED') {
+                sendJsonResponse(
+                    res,
+                    401,
+                    errorEnvelope(
+                        'UNAUTHORIZED',
+                        err?.message || 'Unauthorized health check',
+                        { status: 401, ...(err?.probe ? { probe: err.probe } : {}) },
+                        serviceName
+                    )
+                );
+                return;
+            }
             sendJsonResponse(res, 503, errorEnvelope('UNHEALTHY', err?.message || 'Health check failed', null, serviceName));
             return;
         }
@@ -702,4 +755,325 @@ export function attachGracefulShutdown(
     }
 
     return { shutdown, detach };
+}
+
+/**
+ * Sentinel value a readiness probe may return to signal HTTP 403 (authenticated caller lacks
+ * permission to inspect a specific sub-resource — degrades to `null` + `unverified` rather
+ * than falsely marking the deployment unready).
+ */
+export const READINESS_PROBE_FORBIDDEN = Symbol.for('krusch.readiness.forbidden');
+
+function normalizeReadinessProbes(probes) {
+    if (Array.isArray(probes)) {
+        return probes
+            .filter((p) => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim())
+            .map((p) => ({
+                name: p.name.trim(),
+                check: p.check,
+                blockerMessage: p.blockerMessage || null,
+                unverifiedMessage: p.unverifiedMessage || null,
+                required: p.required !== false,
+                allow403Degrade: p.allow403Degrade === true,
+            }));
+    }
+    if (probes && typeof probes === 'object') {
+        const list = [];
+        for (const [key, val] of Object.entries(probes)) {
+            if (!key.trim()) continue;
+            if (typeof val === 'function') {
+                list.push({
+                    name: key.trim(),
+                    check: val,
+                    blockerMessage: null,
+                    unverifiedMessage: null,
+                    required: true,
+                    allow403Degrade: false,
+                });
+            } else if (val && typeof val === 'object' && typeof val.check === 'function') {
+                list.push({
+                    name: key.trim(),
+                    check: val.check,
+                    blockerMessage: val.blockerMessage || null,
+                    unverifiedMessage: val.unverifiedMessage || null,
+                    required: val.required !== false,
+                    allow403Degrade: val.allow403Degrade === true,
+                });
+            } else {
+                // Fail closed on malformed object-map entries (matching array mode)
+                list.push({
+                    name: key.trim(),
+                    check: val?.check,
+                    blockerMessage: val?.blockerMessage || null,
+                    unverifiedMessage: val?.unverifiedMessage || null,
+                    required: val?.required !== false,
+                    allow403Degrade: val?.allow403Degrade === true,
+                });
+            }
+        }
+        return list;
+    }
+    return [];
+}
+
+function extractProbeHttpStatus(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const candidates = [
+        obj.status,
+        obj.statusCode,
+        obj.response?.status,
+        obj.details?.status,
+        obj.error?.details?.status,
+    ];
+    for (const raw of candidates) {
+        if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') continue;
+        const num = Number(raw);
+        if (Number.isInteger(num) && num >= 100 && num <= 599) return num;
+    }
+    return null;
+}
+
+/**
+ * Build a tri-state RBAC-aware composite readiness probe (`true | false | null`).
+ *
+ * Distinguishes fatal authentication failure (`401` / `UNAUTHORIZED` on required probes ->
+ * error envelope or throw) from explicit caller authorization gaps (`READINESS_PROBE_FORBIDDEN`,
+ * `{ forbidden: true }`, `err.callerForbidden === true`, or `allow403Degrade: true` on `403` ->
+ * `checks[name] = null` + `unverified[]` without falsely marking `ready: false`). Arbitrary
+ * thrown downstream IAM/SDK 403 errors fail closed (`ready: false`).
+ *
+ * @param {Array<object>|Record<string, Function|object>} probes
+ * @param {object} [options={}]
+ * @param {string} [options.tool='http.readiness']
+ * @param {boolean} [options.parallel=true]
+ * @param {boolean} [options.rethrowAuthError=false]
+ * @returns {(context?: object) => Promise<object>}
+ */
+export function createCompositeReadinessCheck(
+    probes = [],
+    { tool = 'http.readiness', parallel = true, rethrowAuthError = false } = {}
+) {
+    const normalized = normalizeReadinessProbes(probes);
+
+    async function runSingleProbe(probe, context) {
+        if (typeof probe.check !== 'function') {
+            return {
+                name: probe.name,
+                required: probe.required,
+                outcome: 'failed',
+                blocker: probe.blockerMessage || `${probe.name}: probe check is not a function`,
+                detail: null,
+            };
+        }
+
+        try {
+            const res = await probe.check(context);
+
+            if (res === READINESS_PROBE_FORBIDDEN) {
+                return {
+                    name: probe.name,
+                    required: probe.required,
+                    outcome: 'forbidden',
+                    unverified: probe.unverifiedMessage || `${probe.name}: caller not permitted to inspect (403)`,
+                    detail: { status: 403 },
+                };
+            }
+
+            if (res && typeof res === 'object') {
+                const status = extractProbeHttpStatus(res);
+                if (
+                    status === 401 ||
+                    res.unauthorized === true ||
+                    res.code === 'UNAUTHORIZED' ||
+                    res.error?.code === 'UNAUTHORIZED'
+                ) {
+                    return {
+                        name: probe.name,
+                        required: probe.required,
+                        outcome: 'unauthorized',
+                        message:
+                            res.error?.message ||
+                            res.message ||
+                            res.summary ||
+                            `Authentication required for readiness probe "${probe.name}" (401).`,
+                        status: 401,
+                    };
+                }
+                if (
+                    res.forbidden === true ||
+                    res.callerForbidden === true ||
+                    (probe.allow403Degrade &&
+                        (status === 403 || res.code === 'FORBIDDEN' || res.error?.code === 'FORBIDDEN'))
+                ) {
+                    return {
+                        name: probe.name,
+                        required: probe.required,
+                        outcome: 'forbidden',
+                        unverified:
+                            res.unverified ||
+                            probe.unverifiedMessage ||
+                            `${probe.name}: caller not permitted to inspect (403)`,
+                        detail: res.detail ?? { status: 403 },
+                    };
+                }
+                // Check explicit unready/failure BEFORE ok===true so { ok: true, ready: false }
+                // and nested createCompositeReadinessCheck envelopes fail closed.
+                if (res.ready === false || res.data?.ready === false || res.ok === false) {
+                    const nestedBlockers = Array.isArray(res.data?.blockers) && res.data.blockers.length > 0
+                        ? res.data.blockers.join('; ')
+                        : null;
+                    return {
+                        name: probe.name,
+                        required: probe.required,
+                        outcome: 'failed',
+                        blocker:
+                            res.blocker ||
+                            res.reason ||
+                            nestedBlockers ||
+                            res.error?.message ||
+                            probe.blockerMessage ||
+                            `${probe.name}: subsystem is not ready`,
+                        detail: res.detail ?? res.data ?? res.error?.details ?? null,
+                    };
+                }
+                if (res.ok === true || res.ready === true) {
+                    return {
+                        name: probe.name,
+                        required: probe.required,
+                        outcome: 'ok',
+                        detail: res.detail ?? res.data ?? null,
+                    };
+                }
+            }
+
+            if (res === true) {
+                return { name: probe.name, required: probe.required, outcome: 'ok', detail: null };
+            }
+
+            return {
+                name: probe.name,
+                required: probe.required,
+                outcome: 'failed',
+                blocker: probe.blockerMessage || `${probe.name}: subsystem reported not ready`,
+                detail: res ?? null,
+            };
+        } catch (err) {
+            const status = extractProbeHttpStatus(err);
+            const code = String(err?.code || '').toUpperCase();
+            if (status === 401 || code === 'UNAUTHORIZED') {
+                return {
+                    name: probe.name,
+                    required: probe.required,
+                    outcome: 'unauthorized',
+                    message: err?.message || `Authentication failed during readiness probe "${probe.name}" (401).`,
+                    status: 401,
+                };
+            }
+            // Only treat 403 as caller RBAC gap when explicitly marked; downstream IAM 403s fail closed
+            if (
+                err?.callerForbidden === true ||
+                (probe.allow403Degrade && (status === 403 || code === 'FORBIDDEN'))
+            ) {
+                return {
+                    name: probe.name,
+                    required: probe.required,
+                    outcome: 'forbidden',
+                    unverified: probe.unverifiedMessage || `${probe.name}: caller not permitted to inspect (403)`,
+                    detail: { status: 403 },
+                };
+            }
+            return {
+                name: probe.name,
+                required: probe.required,
+                outcome: 'failed',
+                blocker:
+                    probe.blockerMessage ||
+                    `${probe.name}: ${err instanceof Error ? err.message : String(err)}`,
+                detail: { error: err instanceof Error ? err.message : String(err), ...(status ? { status } : {}) },
+            };
+        }
+    }
+
+    return async function evaluateReadiness(context = {}) {
+        const results = parallel
+            ? await Promise.all(normalized.map((probe) => runSingleProbe(probe, context)))
+            : [];
+        if (!parallel) {
+            for (const probe of normalized) {
+                const outcome = await runSingleProbe(probe, context);
+                results.push(outcome);
+                if (outcome.outcome === 'unauthorized' && outcome.required) break;
+            }
+        }
+
+        const authFailure = results.find((r) => r.outcome === 'unauthorized' && r.required);
+        if (authFailure) {
+            if (rethrowAuthError) {
+                const err = new Error(authFailure.message);
+                err.code = 'UNAUTHORIZED';
+                err.status = 401;
+                err.probe = authFailure.name;
+                throw err;
+            }
+            return errorEnvelope(
+                'UNAUTHORIZED',
+                authFailure.message,
+                { probe: authFailure.name, status: 401 },
+                tool
+            );
+        }
+
+        const checks = {};
+        const blockers = [];
+        const unverified = [];
+        const details = {};
+        let ready = true;
+        let passedCount = 0;
+        let failedOptionalCount = 0;
+
+        for (const r of results) {
+            if (r.detail !== null && r.detail !== undefined) {
+                details[r.name] = r.detail;
+            }
+            const existing = Object.hasOwn(checks, r.name) ? checks[r.name] : undefined;
+            if (r.outcome === 'ok') {
+                passedCount += 1;
+                // Preserve failure/null precedence if duplicate probe names exist
+                if (existing === undefined) {
+                    checks[r.name] = true;
+                }
+            } else if (r.outcome === 'forbidden') {
+                if (existing !== false) {
+                    checks[r.name] = null;
+                }
+                unverified.push(r.unverified);
+            } else {
+                checks[r.name] = false;
+                if (r.required) {
+                    ready = false;
+                    blockers.push(r.blocker || r.message || `${r.name}: failed`);
+                } else {
+                    failedOptionalCount += 1;
+                    if (r.outcome === 'unauthorized') {
+                        details[r.name] = { status: 401, message: r.message };
+                    }
+                }
+            }
+        }
+
+        const parts = [`${passedCount} check(s) passed`];
+        if (unverified.length > 0) parts.push(`${unverified.length} unverified due to caller permissions`);
+        if (failedOptionalCount > 0) parts.push(`${failedOptionalCount} optional check(s) degraded`);
+        const summary = ready
+            ? `Ready (${parts.join(', ')})`
+            : `Not ready (${blockers.length} blocker(s): ${blockers.join('; ')})`;
+
+        return okEnvelope(tool, summary, {
+            ready,
+            checks,
+            blockers,
+            unverified,
+            details,
+        });
+    };
 }

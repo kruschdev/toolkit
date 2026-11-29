@@ -19,8 +19,11 @@ from krusch_toolkit.embeddings import DEFAULT_EMBED_DIMS, validate_vector_dimens
 from krusch_toolkit.fastapi_app import ok_envelope
 
 __all__ = [
+    "DEFAULT_ALLOWED_PG_FUNCTIONS",
     "assert_safe_pg_identifier",
+    "assert_safe_read_only_sql",
     "build_pg_connection_string",
+    "execute_read_only_sql",
     "format_pgvector_literal",
     "run_sql_migrations",
     "pg_vector_search",
@@ -599,4 +602,747 @@ def pg_vector_search(
         "pg.vector_search",
         f"Retrieved {len(rows)} vector match(es)",
         {"rows": rows},
+    )
+
+
+DEFAULT_ALLOWED_PG_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "pg_typeof",
+        "pg_column_size",
+        "pg_size_pretty",
+    }
+)
+
+_FORBIDDEN_READONLY_KEYWORDS_RE = re.compile(
+    r"(?<![\w$])(?:"
+    r"INSERT|UPDATE|DELETE|MERGE|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|COPY|INTO|"
+    r"CALL|DO|EXEC|EXECUTE|PREPARE|DEALLOCATE|SET|RESET|LOCK|VACUUM|REINDEX|"
+    r"CHECKPOINT|DISCARD|LISTEN|UNLISTEN|NOTIFY|PRAGMA|ATTACH|DETACH|"
+    r"TABLE|ANALYZE|BEGIN|START|COMMIT|ROLLBACK|ABORT|SAVEPOINT|RELEASE|"
+    r"DECLARE|MOVE|CLOSE|REASSIGN"
+    r")(?![\w$])",
+    re.IGNORECASE,
+)
+_FORBIDDEN_READONLY_ADMIN_CLAUSE_RE = re.compile(
+    r"(?<![\w$])(?:"
+    r"COMMENT\s+ON|REFRESH\s+MATERIALIZED|SECURITY\s+(?:LABEL|DEFINER|INVOKER)|"
+    r"CLUSTER\s+(?:VERBOSE\s+)?[A-Za-z_\"]|LOAD\s+'"
+    r")",
+    re.IGNORECASE,
+)
+_FORBIDDEN_READONLY_LOCK_CLAUSE_RE = re.compile(
+    r"(?<![\w$])FOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)(?![\w$])",
+    re.IGNORECASE,
+)
+_FORBIDDEN_READONLY_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "currval",
+        "lastval",
+        "nextval",
+        "setval",
+        "set_config",
+        "ts_stat",
+        "brin_summarize_new_values",
+        "brin_summarize_range",
+        "brin_desummarize_range",
+        "gin_clean_pending_list",
+        "xmltable",
+        "xpath",
+        "xpath_exists",
+        "query_to_xml",
+        "query_to_xmlschema",
+        "query_to_xml_and_xmlschema",
+        "cursor_to_xml",
+        "cursor_to_xmlschema",
+        "table_to_xml",
+        "table_to_xmlschema",
+        "table_to_xml_and_xmlschema",
+        "schema_to_xml",
+        "schema_to_xmlschema",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xmlschema",
+        "database_to_xml_and_xmlschema",
+    }
+)
+_FORBIDDEN_READONLY_FUNCTION_PREFIXES: tuple[str, ...] = ("pg_", "dblink", "lo_")
+_READONLY_LEAD_KEYWORDS: frozenset[str] = frozenset({"SELECT", "WITH", "VALUES"})
+_SQL_CLAUSE_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "FETCH",
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER",
+        "ON", "USING", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR", "AS",
+        "LATERAL", "ONLY", "TABLESAMPLE",
+    }
+)
+_NON_TABLE_FROM_CALLERS: frozenset[str] = frozenset(
+    {"EXTRACT", "SUBSTRING", "TRIM", "OVERLAY", "POSITION"}
+)
+_PG_PARAM_RE = re.compile(r"\$([1-9]\d*)(?![\w$])")
+
+
+def _is_sql_ident_char(ch: str) -> bool:
+    return bool(ch) and (ch.isalnum() or ch in ("_", "$"))
+
+
+def _lex_read_only_sql(trimmed: str, *, max_param_index: int | None = None) -> tuple[str, list[dict[str, Any]]]:
+    in_single_quote = False
+    in_double_quote = False
+    double_quote_buf: list[str] = []
+    paren_depth = 0
+    stripped_parts: list[str] = []
+    tokens: list[dict[str, Any]] = []
+    i = 0
+    n = len(trimmed)
+
+    while i < n:
+        ch = trimmed[i]
+        nxt = trimmed[i + 1] if i + 1 < n else ""
+
+        if in_single_quote:
+            if ch == "\\":
+                raise ValueError("[pg.read_only_sql] Backslash escapes inside string literals are disallowed.")
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single_quote = False
+            i += 1
+            continue
+
+        if in_double_quote:
+            if ch == '"' and nxt == '"':
+                double_quote_buf.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                in_double_quote = False
+                tokens.append(
+                    {"type": "ident", "value": "".join(double_quote_buf), "quoted": True, "depth": paren_depth}
+                )
+                double_quote_buf.clear()
+                stripped_parts.append(" _qident_ ")
+                i += 1
+                continue
+            double_quote_buf.append(ch)
+            i += 1
+            continue
+
+        if ch in (";", "\\") or (ch == "-" and nxt == "-") or (ch == "/" and nxt == "*") or (ch == "*" and nxt == "/"):
+            raise ValueError("[pg.read_only_sql] Multi-statement semicolons, backslashes, and SQL comments are disallowed.")
+
+        if ch == "$":
+            prev = trimmed[i - 1] if i > 0 else ""
+            if _is_sql_ident_char(prev):
+                raise ValueError("[pg.read_only_sql] Dollar-quoted strings and dollar-identifiers are disallowed.")
+            match = _PG_PARAM_RE.match(trimmed, i)
+            if not match:
+                raise ValueError("[pg.read_only_sql] Dollar-quoting or invalid $N parameter is disallowed.")
+            digits = match.group(1)
+            idx = int(digits)
+            if idx < 1 or idx > 65535:
+                raise ValueError(f"[pg.read_only_sql] SQL parameter index ${digits} out of valid range ($1..$65535).")
+            if max_param_index is not None and idx > max_param_index:
+                raise ValueError(
+                    f"[pg.read_only_sql] Out-of-range SQL parameter ${idx} (only {max_param_index} param(s) supplied)."
+                )
+            tokens.append({"type": "param", "value": f"${digits}", "depth": paren_depth})
+            stripped_parts.append(f" ${digits} ")
+            i += len(digits) + 1
+            continue
+
+        if ch == "'":
+            prev = trimmed[i - 1] if i > 0 else ""
+            if prev and (prev.isalnum() or prev in ("_", "&")):
+                raise ValueError("[pg.read_only_sql] Prefixed string literals (e.g. E'...') are disallowed.")
+            in_single_quote = True
+            tokens.append({"type": "string", "value": "", "depth": paren_depth})
+            stripped_parts.append(" ")
+            i += 1
+            continue
+
+        if ch == '"':
+            prev = trimmed[i - 1] if i > 0 else ""
+            if prev and (prev.isalnum() or prev in ("_", "&")):
+                raise ValueError("[pg.read_only_sql] Prefixed or Unicode-escaped identifiers are disallowed.")
+            in_double_quote = True
+            double_quote_buf.clear()
+            i += 1
+            continue
+
+        if ch == "(":
+            tokens.append({"type": "punct", "value": "(", "depth": paren_depth})
+            paren_depth += 1
+            stripped_parts.append(ch)
+            i += 1
+            continue
+
+        if ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                raise ValueError("[pg.read_only_sql] Unbalanced parentheses in SQL.")
+            tokens.append({"type": "punct", "value": ")", "depth": paren_depth})
+            stripped_parts.append(ch)
+            i += 1
+            continue
+
+        if ch in (",", "."):
+            tokens.append({"type": "punct", "value": ch, "depth": paren_depth})
+            stripped_parts.append(ch)
+            i += 1
+            continue
+
+        if ch.isdigit():
+            end = i + 1
+            while end < n and (trimmed[end].isdigit() or trimmed[end] in (".", "_")):
+                end += 1
+            num_text = trimmed[i:end]
+            tokens.append({"type": "number", "value": num_text, "depth": paren_depth})
+            stripped_parts.append(num_text)
+            i = end
+            continue
+
+        if ch.isalpha() or ch == "_":
+            end = i + 1
+            while end < n and (trimmed[end].isalnum() or trimmed[end] == "_"):
+                end += 1
+            word = trimmed[i:end]
+            tokens.append({"type": "word", "value": word, "quoted": False, "depth": paren_depth})
+            stripped_parts.append(word)
+            i = end
+            continue
+
+        if not ch.isspace():
+            tokens.append({"type": "op", "value": ch, "depth": paren_depth})
+        stripped_parts.append(ch)
+        i += 1
+
+    if in_single_quote or in_double_quote or paren_depth != 0:
+        raise ValueError("[pg.read_only_sql] Unclosed quote or unbalanced parentheses in SQL.")
+
+    return "".join(stripped_parts), tokens
+
+
+def _skip_balanced_parens(tokens: list[dict[str, Any]], open_idx: int) -> int:
+    n = len(tokens)
+    if open_idx >= n or tokens[open_idx]["type"] != "punct" or tokens[open_idx]["value"] != "(":
+        return open_idx
+    open_depth = tokens[open_idx]["depth"]
+    cursor = open_idx + 1
+    while cursor < n and not (
+        tokens[cursor]["type"] == "punct"
+        and tokens[cursor]["value"] == ")"
+        and tokens[cursor]["depth"] == open_depth
+    ):
+        cursor += 1
+    return cursor + 1 if cursor < n else cursor
+
+
+def _fold_pg_identifier(tok: dict[str, Any]) -> str:
+    return tok["value"] if tok.get("quoted") else tok["value"].lower()
+
+
+def _read_qualified_table_at(tokens: list[dict[str, Any]], start_idx: int) -> dict[str, Any] | None:
+    idx = start_idx
+    n = len(tokens)
+    unwrapped_only = False
+    if idx < n and tokens[idx]["type"] == "word" and tokens[idx]["value"].upper() == "ONLY":
+        idx += 1
+        if idx < n and tokens[idx]["type"] == "punct" and tokens[idx]["value"] == "(":
+            unwrapped_only = True
+            idx += 1
+    if idx >= n or tokens[idx]["type"] not in ("word", "ident"):
+        return None
+    first = tokens[idx]
+    if not first.get("quoted") and first["value"].upper() in _SQL_CLAUSE_STOP_WORDS:
+        return None
+    folded_parts = [_fold_pg_identifier(first)]
+    lower_parts = [first["value"].lower()]
+    idx += 1
+    while (
+        idx + 1 < n
+        and tokens[idx]["type"] == "punct"
+        and tokens[idx]["value"] == "."
+        and tokens[idx + 1]["type"] in ("word", "ident")
+    ):
+        folded_parts.append(_fold_pg_identifier(tokens[idx + 1]))
+        lower_parts.append(tokens[idx + 1]["value"].lower())
+        idx += 2
+
+    if not unwrapped_only and idx < n and tokens[idx]["type"] == "punct" and tokens[idx]["value"] == "(":
+        next_idx = _skip_balanced_parens(tokens, idx)
+        if (
+            next_idx + 1 < n
+            and tokens[next_idx]["type"] == "word"
+            and tokens[next_idx]["value"].upper() == "WITH"
+            and tokens[next_idx + 1]["type"] == "word"
+            and tokens[next_idx + 1]["value"].upper() == "ORDINALITY"
+        ):
+            next_idx += 2
+        return {"is_function": True, "next_idx": next_idx}
+
+    if unwrapped_only and idx < n and tokens[idx]["type"] == "punct" and tokens[idx]["value"] == ")":
+        idx += 1
+
+    # PostgreSQL inheritance wildcard: `FROM table_name *`
+    if idx < n and tokens[idx]["type"] == "op" and tokens[idx]["value"] == "*":
+        idx += 1
+
+    return {
+        "is_function": False,
+        "full_name": ".".join(lower_parts),
+        "table_name": lower_parts[-1],
+        "folded_table_name": folded_parts[-1],
+        "schema_name": lower_parts[-2] if len(lower_parts) >= 2 else None,
+        "next_idx": idx,
+    }
+
+
+def _extract_referenced_tables(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    refs: list[dict[str, Any]] = []
+    call_stack: list[tuple[str, int]] = []
+    cte_scopes_by_depth: dict[int, set[str]] = {}
+    pending_cte_activation: dict[int, list[tuple[int, str]]] = {}
+    n = len(tokens)
+
+    def add_cte(depth: int, folded_name: str) -> None:
+        cte_scopes_by_depth.setdefault(depth, set()).add(folded_name)
+
+    def is_cte_visible(folded_name: str, current_depth: int) -> bool:
+        return any(d <= current_depth and folded_name in names for d, names in cte_scopes_by_depth.items())
+
+    def clear_deeper(depth: int) -> None:
+        for d in [k for k in cte_scopes_by_depth if k > depth]:
+            del cte_scopes_by_depth[d]
+
+    for i, tok in enumerate(tokens):
+        if tok["type"] != "word" or tok["value"].upper() != "WITH":
+            continue
+        next_upper = tokens[i + 1]["value"].upper() if i + 1 < n and tokens[i + 1]["type"] == "word" else ""
+        if next_upper in ("TIME", "ORDINALITY", "TIES"):
+            continue
+        with_depth = tok["depth"]
+        cursor = i + 1
+        is_recursive = False
+        if cursor < n and tokens[cursor]["type"] == "word" and tokens[cursor]["value"].upper() == "RECURSIVE":
+            is_recursive = True
+            cursor += 1
+        while cursor < n and tokens[cursor]["depth"] >= with_depth:
+            name_tok = tokens[cursor]
+            if name_tok["type"] not in ("word", "ident"):
+                break
+            cte_name = _fold_pg_identifier(name_tok)
+            cursor += 1
+            if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                cursor = _skip_balanced_parens(tokens, cursor)
+            if cursor >= n or tokens[cursor]["type"] != "word" or tokens[cursor]["value"].upper() != "AS":
+                break
+            cursor += 1
+            if cursor < n and tokens[cursor]["type"] == "word" and tokens[cursor]["value"].upper() == "NOT":
+                cursor += 1
+            if cursor < n and tokens[cursor]["type"] == "word" and tokens[cursor]["value"].upper() == "MATERIALIZED":
+                cursor += 1
+            if cursor >= n or tokens[cursor]["type"] != "punct" or tokens[cursor]["value"] != "(":
+                break
+            body_open_idx = cursor
+            after_body_idx = _skip_balanced_parens(tokens, body_open_idx)
+            body_close_idx = after_body_idx - 1
+            act_idx = body_open_idx if is_recursive else body_close_idx
+            pending_cte_activation.setdefault(act_idx, []).append((with_depth, cte_name))
+            cursor = after_body_idx
+            if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == ",":
+                cursor += 1
+                continue
+            break
+
+    def scan_from_or_join_item(start_idx: int, base_depth: int) -> int | None:
+        cursor = start_idx
+        if cursor < n and tokens[cursor]["type"] == "word" and tokens[cursor]["value"].upper() == "LATERAL":
+            cursor += 1
+        if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+            inner_idx = cursor + 1
+            inner_lead = (
+                tokens[inner_idx]["value"].upper()
+                if inner_idx < n and tokens[inner_idx]["type"] == "word"
+                else ""
+            )
+            if inner_lead not in ("SELECT", "WITH", "VALUES"):
+                scan_from_or_join_item(inner_idx, tokens[cursor]["depth"] + 1)
+            cursor = _skip_balanced_parens(tokens, cursor)
+        else:
+            parsed = _read_qualified_table_at(tokens, cursor)
+            if parsed is None:
+                return None
+            if not parsed["is_function"]:
+                if not (parsed["schema_name"] is None and is_cte_visible(parsed["folded_table_name"], base_depth)):
+                    refs.append(parsed)
+            cursor = parsed["next_idx"]
+
+        for _ in range(3):
+            if cursor >= n or tokens[cursor]["depth"] != base_depth:
+                break
+            cur_tok = tokens[cursor]
+            if cur_tok["type"] == "word" and cur_tok["value"].upper() == "TABLESAMPLE":
+                cursor += 2
+                if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                    cursor = _skip_balanced_parens(tokens, cursor)
+                if cursor < n and tokens[cursor]["type"] == "word" and tokens[cursor]["value"].upper() == "REPEATABLE":
+                    cursor += 1
+                    if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                        cursor = _skip_balanced_parens(tokens, cursor)
+                continue
+            if cur_tok["type"] == "word" and cur_tok["value"].upper() == "AS":
+                cursor += 1
+                if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                    cursor = _skip_balanced_parens(tokens, cursor)
+                elif cursor < n and tokens[cursor]["type"] in ("word", "ident"):
+                    cursor += 1
+                    if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                        cursor = _skip_balanced_parens(tokens, cursor)
+                continue
+            if cur_tok["type"] in ("word", "ident") and not (
+                cur_tok["type"] == "word" and cur_tok["value"].upper() in _SQL_CLAUSE_STOP_WORDS
+            ):
+                cursor += 1
+                if cursor < n and tokens[cursor]["type"] == "punct" and tokens[cursor]["value"] == "(":
+                    cursor = _skip_balanced_parens(tokens, cursor)
+                continue
+            break
+
+        return cursor
+
+    for i, tok in enumerate(tokens):
+        if tok["type"] == "punct" and tok["value"] == "(":
+            prev = tokens[i - 1] if i > 0 else None
+            caller = prev["value"].upper() if prev and prev["type"] in ("word", "ident") else ""
+            call_stack.append((caller, tok["depth"]))
+            for d, name in pending_cte_activation.get(i, ()):
+                add_cte(d, name)
+            continue
+        if tok["type"] == "punct" and tok["value"] == ")":
+            if call_stack:
+                call_stack.pop()
+            clear_deeper(tok["depth"])
+            for d, name in pending_cte_activation.get(i, ()):
+                add_cte(d, name)
+            continue
+
+        if tok["type"] != "word":
+            continue
+        kw = tok["value"].upper()
+        if kw not in ("FROM", "JOIN"):
+            continue
+
+        if kw == "FROM" and call_stack:
+            top_caller, top_depth = call_stack[-1]
+            if top_caller in _NON_TABLE_FROM_CALLERS and tok["depth"] == top_depth + 1:
+                continue
+
+        base_depth = tok["depth"]
+        cursor = i + 1
+        while cursor < n:
+            next_cursor = scan_from_or_join_item(cursor, base_depth)
+            if next_cursor is None:
+                break
+            cursor = next_cursor
+
+            if (
+                kw == "FROM"
+                and cursor < n
+                and tokens[cursor]["type"] == "punct"
+                and tokens[cursor]["value"] == ","
+                and tokens[cursor]["depth"] == base_depth
+            ):
+                cursor += 1
+                continue
+            break
+
+    return refs
+
+
+def _normalize_table_identifier(raw_entry: Any) -> str:
+    clean = str(raw_entry or "").strip()
+    if not clean:
+        return ""
+    return ".".join(
+        seg.strip().strip('"').lower()
+        for seg in clean.split(".")
+        if seg.strip().strip('"')
+    )
+
+
+_LIMIT_TERMINATING_WORDS: frozenset[str] = frozenset({"OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"})
+
+
+def _inspect_top_level_limit(tokens: list[dict[str, Any]]) -> tuple[str | None, int | None]:
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok["type"] != "word" or tok["depth"] != 0:
+            continue
+        upper = tok["value"].upper()
+        prev = tokens[i - 1] if i > 0 else None
+        if prev and (
+            (prev["type"] == "word" and prev["value"].upper() == "AS")
+            or (prev["type"] == "punct" and prev["value"] == ".")
+        ):
+            continue
+        if upper == "LIMIT":
+            nxt = tokens[i + 1] if i + 1 < n else None
+            after = tokens[i + 2] if i + 2 < n else None
+            cleanly_terminated = after is None or (
+                after["type"] == "word" and after["value"].upper() in _LIMIT_TERMINATING_WORDS
+            )
+            if nxt and nxt["type"] == "number" and nxt["value"].isdigit() and cleanly_terminated:
+                return "limit", int(nxt["value"])
+            return "limit", None
+        if upper == "FETCH":
+            nxt = tokens[i + 1] if i + 1 < n else None
+            if nxt and nxt["type"] == "word" and nxt["value"].upper() in ("FIRST", "NEXT"):
+                cnt = tokens[i + 2] if i + 2 < n else None
+                row_tok = tokens[i + 3] if i + 3 < n else None
+                mode_tok = tokens[i + 4] if i + 4 < n else None
+                row_word = row_tok["value"].upper() if row_tok and row_tok["type"] == "word" else ""
+                mode_word = mode_tok["value"].upper() if mode_tok and mode_tok["type"] == "word" else ""
+                if (
+                    cnt
+                    and cnt["type"] == "number"
+                    and cnt["value"].isdigit()
+                    and row_word in ("ROW", "ROWS")
+                    and mode_word == "ONLY"
+                ):
+                    return "fetch", int(cnt["value"])
+                return "fetch", None
+    return None, None
+
+
+def assert_safe_read_only_sql(
+    sql: str,
+    *,
+    allowed_tables: Sequence[str] | set[str] | frozenset[str] | None = None,
+    max_rows: int | None = None,
+    require_select_or_with: bool = True,
+    allowed_pg_functions: Sequence[str] | set[str] | frozenset[str] | None = None,
+    default_schema: str | None = "public",
+    max_param_index: int | None = None,
+) -> str:
+    """
+    Validate that *sql* is a single read-only `SELECT`/`WITH` statement free of CTE-embedded DML,
+    row locks, multi-statements, comments, dollar-quoting, and read-only-bypassing PostgreSQL
+    functions (`pg_*`, `dblink*`, `lo_*`, `ts_stat`, `brin_*`, `gin_*`, `setval`, `set_config`,
+    `query_to_xml*`, `xmltable`/`xpath*`), with lexical CTE-scoped `allowed_tables` allow-listing
+    and hard outer `LIMIT` enforcement.
+    """
+    if not isinstance(sql, str):
+        raise ValueError(f"[pg.read_only_sql] SQL must be a string, got {type(sql).__name__}.")
+    if "\x00" in sql:
+        raise ValueError("[pg.read_only_sql] Null byte disallowed in SQL.")
+
+    trimmed = re.sub(r";\s*$", "", sql.strip()).strip()
+    if not trimmed:
+        raise ValueError("[pg.read_only_sql] SQL must be a non-empty SELECT or WITH query.")
+
+    stripped, tokens = _lex_read_only_sql(trimmed, max_param_index=max_param_index)
+
+    first = tokens[0] if tokens else None
+    lead = first["value"].upper() if first and first["type"] == "word" else ""
+    if require_select_or_with:
+        if lead not in ("SELECT", "WITH"):
+            raise ValueError(
+                f'[pg.read_only_sql] Only SELECT or WITH read-only statements are allowed (got "{first["value"] if first else ""}").'
+            )
+    elif lead not in _READONLY_LEAD_KEYWORDS:
+        raise ValueError(
+            f'[pg.read_only_sql] Statement must begin with a read-only keyword (SELECT, WITH, VALUES; got "{first["value"] if first else ""}").'
+        )
+
+    kw_match = _FORBIDDEN_READONLY_KEYWORDS_RE.search(stripped)
+    if kw_match:
+        raise ValueError(
+            f'[pg.read_only_sql] Disallowed mutating or administrative SQL keyword: "{kw_match.group(0)}".'
+        )
+
+    admin_match = _FORBIDDEN_READONLY_ADMIN_CLAUSE_RE.search(stripped)
+    if admin_match:
+        raise ValueError(
+            f'[pg.read_only_sql] Disallowed administrative SQL clause: "{admin_match.group(0)}".'
+        )
+
+    if _FORBIDDEN_READONLY_LOCK_CLAUSE_RE.search(stripped):
+        raise ValueError("[pg.read_only_sql] Row-locking clauses (FOR UPDATE / FOR SHARE) are disallowed.")
+
+    allowed_pg = set(DEFAULT_ALLOWED_PG_FUNCTIONS)
+    if allowed_pg_functions is not None:
+        if isinstance(allowed_pg_functions, (str, bytes)):
+            raise TypeError("[pg.read_only_sql] allowed_pg_functions must be a sequence or set of strings, not str/bytes.")
+        for fn in allowed_pg_functions:
+            if isinstance(fn, str) and fn.strip():
+                allowed_pg.add(fn.strip().lower())
+
+    for idx in range(len(tokens) - 1):
+        tok = tokens[idx]
+        nxt = tokens[idx + 1]
+        if tok["type"] in ("word", "ident") and nxt["type"] == "punct" and nxt["value"] == "(":
+            fn_name = tok["value"].lower()
+            is_forbidden = fn_name in _FORBIDDEN_READONLY_FUNCTIONS or (
+                fn_name.startswith(_FORBIDDEN_READONLY_FUNCTION_PREFIXES) and fn_name not in allowed_pg
+            )
+            if is_forbidden:
+                raise ValueError(
+                    f'[pg.read_only_sql] Disallowed SQL function "{tok["value"]}" (can bypass read-only transactions).'
+                )
+
+    if allowed_tables is not None:
+        if isinstance(allowed_tables, (str, bytes)):
+            raise TypeError("[pg.read_only_sql] allowed_tables must be a sequence or set of table names, not str/bytes.")
+        clean_default_schema = (
+            default_schema.strip().strip('"').lower()
+            if isinstance(default_schema, str) and default_schema.strip()
+            else None
+        )
+        exact_allowed: set[str] = set()
+        default_schema_unqualified: set[str] = set()
+        bare_allowed: set[str] = set()
+        for raw_entry in allowed_tables:
+            clean = _normalize_table_identifier(raw_entry)
+            if not clean:
+                continue
+            exact_allowed.add(clean)
+            if "." in clean:
+                parts = clean.split(".")
+                entry_schema = ".".join(parts[:-1])
+                entry_table = parts[-1]
+                if clean_default_schema and entry_schema == clean_default_schema:
+                    default_schema_unqualified.add(entry_table)
+            else:
+                bare_allowed.add(clean)
+
+        referenced = _extract_referenced_tables(tokens)
+        unapproved: list[str] = []
+        for ref in referenced:
+            if ref["schema_name"]:
+                permitted = ref["full_name"] in exact_allowed or (
+                    bool(clean_default_schema)
+                    and ref["schema_name"] == clean_default_schema
+                    and ref["table_name"] in bare_allowed
+                )
+            else:
+                permitted = (
+                    ref["table_name"] in exact_allowed
+                    or ref["table_name"] in default_schema_unqualified
+                )
+            if not permitted and ref["full_name"] not in unapproved:
+                unapproved.append(ref["full_name"])
+        if unapproved:
+            raise ValueError(
+                f"[pg.read_only_sql] Unretrieved or disallowed table(s) referenced: {', '.join(unapproved)}."
+            )
+
+    if max_rows is not None:
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0:
+            raise ValueError(f"[pg.read_only_sql] max_rows must be a positive int, got {max_rows!r}.")
+        limit_kind, limit_val = _inspect_top_level_limit(tokens)
+        if limit_kind is None:
+            return f"{trimmed} LIMIT {max_rows}"
+        if limit_val is None or limit_val > max_rows:
+            return f"SELECT * FROM ({trimmed}) AS _ro_cap LIMIT {max_rows}"
+
+    return trimmed
+
+
+def execute_read_only_sql(
+    conn_or_engine: Any,
+    sql: str,
+    *,
+    params: Sequence[Any] = (),
+    allowed_tables: Sequence[str] | set[str] | frozenset[str] | None = None,
+    max_rows: int | None = 100,
+    timeout_ms: int = 30000,
+    allowed_pg_functions: Sequence[str] | set[str] | frozenset[str] | None = None,
+    default_schema: str | None = "public",
+    enforce_pg_session: bool = True,
+) -> dict[str, Any]:
+    """
+    Execute a validated read-only SQL query under `SET TRANSACTION READ ONLY` and
+    `SET LOCAL statement_timeout`, wrapping in `LIMIT (max_rows + 1)` so `truncated`
+    is accurate and rolling back unconditionally in `finally`.
+    """
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+        raise ValueError(f"[pg.read_only_query] timeout_ms must be a positive int, got {timeout_ms!r}.")
+    if isinstance(params, (str, bytes)) or not isinstance(params, Sequence):
+        raise TypeError("[pg.read_only_query] params must be a sequence (not str/bytes).")
+
+    base_safe_sql = assert_safe_read_only_sql(
+        sql,
+        allowed_tables=allowed_tables,
+        max_rows=None,
+        allowed_pg_functions=allowed_pg_functions,
+        default_schema=default_schema,
+    )
+    reported_sql = (
+        assert_safe_read_only_sql(
+            sql,
+            allowed_tables=allowed_tables,
+            max_rows=max_rows,
+            allowed_pg_functions=allowed_pg_functions,
+            default_schema=default_schema,
+        )
+        if max_rows is not None
+        else base_safe_sql
+    )
+    exec_sql = (
+        f"SELECT * FROM ({base_safe_sql}) AS _ro_cap LIMIT {max_rows + 1}"
+        if max_rows is not None
+        else base_safe_sql
+    )
+    param_tuple = tuple(params) if params else ()
+
+    conn, owns_conn = _acquire_dbapi_connection(conn_or_engine, "pg.read_only_query")
+    rollback_fn = getattr(conn, "rollback", None)
+    try:
+        cur = conn.cursor()
+        try:
+            if enforce_pg_session:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+            if param_tuple:
+                cur.execute(exec_sql, param_tuple)
+            else:
+                cur.execute(exec_sql)
+            raw_rows = cur.fetchall() or []
+            description = getattr(cur, "description", None)
+        finally:
+            _close_quietly(cur)
+    finally:
+        if callable(rollback_fn):
+            with contextlib.suppress(Exception):
+                rollback_fn()
+        if owns_conn:
+            _close_quietly(conn)
+
+    if description:
+        col_names = [
+            str(col[0] if isinstance(col, (tuple, list)) else getattr(col, "name", col[0]))
+            for col in description
+        ]
+    else:
+        col_names = []
+
+    mapped: list[dict[str, Any]] = [
+        dict(row)
+        if isinstance(row, Mapping)
+        else (dict(zip(col_names, row, strict=False)) if col_names else {"values": list(row)})
+        for row in raw_rows
+    ]
+    truncated = max_rows is not None and len(mapped) > max_rows
+    rows = mapped[:max_rows] if truncated and max_rows is not None else mapped
+
+    return ok_envelope(
+        "pg.read_only_query",
+        f"Executed read-only query ({len(rows)} row(s))",
+        {
+            "sql": reported_sql,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+        },
     )

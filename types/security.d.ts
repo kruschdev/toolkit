@@ -226,3 +226,128 @@ export declare function readJsonWithTimeout<T = unknown>(
     res: ReadableResponseInput,
     timeoutMs?: number
 ): Promise<T>;
+
+export declare const DEFAULT_NON_SECRET_ENV_KEYS: ReadonlySet<string>;
+
+export interface SecretEnvFieldDescriptor {
+    key: string;
+    value: string;
+    secret?: boolean;
+}
+
+export interface ExtractSecretEnvOptions {
+    nonSecretKeys?: Iterable<string> | null;
+}
+
+export interface CreateSecretValueMaskerOptions {
+    minLength?: number;
+    nonSecretKeys?: Iterable<string> | null;
+    anonymousLabel?: string;
+}
+
+export type SecretValueMasker = (text: unknown) => string;
+
+export declare function extractSecretEnv(
+    env: Record<string, unknown> | ReadonlyMap<string, unknown> | null | undefined,
+    fields?: ReadonlyArray<SecretEnvFieldDescriptor>,
+    options?: ExtractSecretEnvOptions
+): Record<string, string>;
+
+export declare function createSecretValueMasker(
+    envOrValues:
+        | Record<string, unknown>
+        | ReadonlyMap<string, unknown>
+        | Iterable<string>
+        | string
+        | null
+        | undefined,
+    options?: CreateSecretValueMaskerOptions
+): SecretValueMasker;
+
+export declare class MaskedExecutionError extends Error {
+    readonly code: unknown;
+    constructor(original: unknown, mask: SecretValueMasker, message?: string);
+}
+
+export declare const PORTAL_ONLY_ACTIONS: ReadonlySet<string>;
+export declare const MODEL_ATTRIBUTION_PURPOSES: ReadonlySet<string>;
+
+export interface NarrowedCapabilityAuthorityResult<TClaims extends Record<string, any> = Record<string, any>> {
+    claims: TClaims;
+    strippedPortalActions: string[];
+    authorityNarrowed: boolean;
+}
+
+export interface MintCapabilityTokenOptions {
+    ttlMs?: number;
+    allowNonExpiring?: boolean;
+    compress?: boolean;
+    compressThresholdBytes?: number;
+    maxClaimsBytes?: number;
+    rejectPortalOnlyActions?: boolean;
+    nowMs?: number;
+}
+
+export interface VerifyCapabilityTokenOptions {
+    expectedAudience?: string;
+    allowNonExpiring?: boolean;
+    rejectPortalOnlyActions?: boolean;
+    maxClaimsBytes?: number;
+    clockSkewSeconds?: number;
+    nowMs?: number;
+}
+
+export interface VerifiedCapabilityTokenResult<TClaims extends Record<string, any> = Record<string, any>> {
+    ok: boolean;
+    claims: TClaims | null;
+    kid: string | null;
+    compressed: boolean;
+    error: string | null;
+}
+
+export interface ModelRequestContext {
+    sessionId?: string;
+    actorId?: string;
+    scopeId?: string;
+    origin?: string;
+    purpose?: string;
+}
+
+export interface BuildModelAttributionHeadersOptions {
+    apiKeyHeader?: string;
+    hashAllScopes?: boolean;
+    allowedPurposes?: Iterable<string>;
+}
+
+export declare function deriveSigningKeyId(secret: string): string;
+
+export declare function narrowCapabilityAuthority<TClaims extends Record<string, any> = Record<string, any>>(
+    claims: TClaims
+): NarrowedCapabilityAuthorityResult<TClaims>;
+
+export declare function mintCapabilityToken(
+    claims: Record<string, any>,
+    secret: string,
+    options?: MintCapabilityTokenOptions
+): string;
+
+export declare function verifyCapabilityToken<TClaims extends Record<string, any> = Record<string, any>>(
+    token: unknown,
+    secretOrSecrets: string | ReadonlyArray<string>,
+    options?: VerifyCapabilityTokenOptions
+): VerifiedCapabilityTokenResult<TClaims>;
+
+export declare function hashAttributionActor(principalId: string, secret: string): string;
+
+export declare function buildModelAttributionHeaders(
+    context?: ModelRequestContext | null,
+    secret?: string | null,
+    options?: BuildModelAttributionHeadersOptions
+): Record<string, string>;
+
+export declare function withModelRequestContext<T>(
+    context: ModelRequestContext,
+    fn: () => T
+): T;
+
+export declare function getModelRequestContext(): ModelRequestContext;

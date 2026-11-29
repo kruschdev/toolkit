@@ -5,6 +5,8 @@
  *   (arXiv: 2609.14857 - Wu, Ren, Li et al., September 2026)
  * - "Self-Improvement Memory Enables Continual Recursive Self-Improvement"
  *   (arXiv: 2611.18856 - Yu, Xia, Pan et al., November 2026)
+ * - "GUARD: Stabilizing Recursive Self-Improvement with Regret Guidance"
+ *   (arXiv: 2611.23476 - Zhang, Kang, Ming et al., November 2026)
  *
  * Decomposes agent harnesses into 5 independently evolvable functional modules:
  * 1. AgentLoop: execution pacing, step quotas, loop detection, and retry policies.
@@ -13,10 +15,11 @@
  * 4. ContextManagement: lifecycle transitions, memory retrieval gating, and budget enforcement.
  * 5. TaskCompletionDetection: outcome verification, stopping criteria audits, and premature termination prevention.
  *
- * Pairs contrastive trajectory attribution with Self-Improvement Memory (SIM) so outer-loop
- * harness optimizers (Proposer & Selector) retain root-cause diagnoses, edit rationales,
- * pre/post-eval counterfactual outcomes (predicted vs. fixed/missed), and provenance across
- * cross-dataset and cross-model Continual RSI (CRSI) transitions without retraining weights.
+ * Pairs contrastive trajectory attribution with Self-Improvement Memory (SIM) and
+ * GUARD's deterministic stabilization primitives (paired directional criterion regret,
+ * Soft-HURT non-regressive promotion gating, and bounded deduplicated rejection ledgers)
+ * so outer-loop harness optimizers retain provenance and prevent regression/forgetting
+ * across continual transitions without retraining weights.
  */
 
 /**
@@ -560,10 +563,668 @@ export function createSelfImprovementMemory(initialState = {}) {
 }
 
 /**
- * Creates a ModularRSI Harness instance with integrated Self-Improvement Memory (SIM).
+ * Soft-HURT promotion gate decisions from GUARD (arXiv:2611.23476 §4.4).
+ */
+export const SOFT_HURT_DECISIONS = Object.freeze({
+    PROMOTE: 'PROMOTE',
+    REPAIR_IFF: 'REPAIR_IFF',
+    REJECT: 'REJECT'
+});
+
+/**
+ * Default constants from GUARD (arXiv:2611.23476 §4.3–§4.4, Appendix B).
+ */
+export const GUARD_DEFAULTS = Object.freeze({
+    noiseFloor: 15,
+    maxHurt: 1,
+    minMargin: 1.5,
+    maxRepairHurt: 2,
+    maxLedgerEntries: 40,
+    hurtWeight: 3.5,
+    helpWeight: 1.5
+});
+
+const NUMERIC_EPSILON = 1e-12;
+
+function clampUnit(value) {
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return null;
+    if (num <= 0) return 0;
+    if (num >= 1) return 1;
+    return num;
+}
+
+function cleanZero(value) {
+    return Math.abs(value) < NUMERIC_EPSILON ? 0 : value;
+}
+
+function canonicalStringify(value) {
+    if (value === null || value === undefined) return 'null';
+    if (typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        return `[${value.map((item) => canonicalStringify(item)).join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`).join(',')}}`;
+}
+
+function fnv1a64(text, seedHex) {
+    let hash = BigInt(seedHex);
+    const prime = 0x100000001b3n;
+    const mask = 0xffffffffffffffffn;
+    for (let i = 0; i < text.length; i += 1) {
+        hash ^= BigInt(text.charCodeAt(i));
+        hash = (hash * prime) & mask;
+    }
+    return hash.toString(16).padStart(16, '0');
+}
+
+function computeDeterministicFingerprint(text) {
+    const normalized = String(text || '');
+    return `${fnv1a64(normalized, '0xcbf29ce484222325')}${fnv1a64(`guard:${normalized}`, '0xaf63dc4c8601ec8c')}`;
+}
+
+function scrubTaskIdentifiers(text) {
+    return String(text || '').replace(/\b(?:task|episode|eval)[-_#: ]?\d+\b/gi, '<TASK_ID>');
+}
+
+/**
+ * Normalizes criterion verdicts from either a map `{ [criterionId]: bool|num|Array }`
+ * or an array `[{ criterionId, passed }]` into `{ [criterionId]: { obey, count } }`.
+ */
+function normalizeCriterionVerdictMap(input) {
+    const buckets = new Map();
+    if (!input || typeof input !== 'object') {
+        return buckets;
+    }
+
+    const pushVal = (rawId, rawVerdict) => {
+        const id = String(rawId || '').trim();
+        if (!id) return;
+        const unit = clampUnit(rawVerdict);
+        if (unit === null) return;
+        if (!buckets.has(id)) {
+            buckets.set(id, { sum: 0, count: 0 });
+        }
+        const entry = buckets.get(id);
+        entry.sum += unit;
+        entry.count += 1;
+    };
+
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (!item || typeof item !== 'object') continue;
+            const id = item.criterionId ?? item.criterion ?? item.id;
+            const verdict = item.passed ?? item.obey ?? item.verdict ?? item.score;
+            if (Array.isArray(verdict)) {
+                for (const v of verdict) pushVal(id, v);
+            } else {
+                pushVal(id, verdict);
+            }
+        }
+    } else {
+        for (const [id, raw] of Object.entries(input)) {
+            if (Array.isArray(raw)) {
+                for (const v of raw) pushVal(id, v);
+            } else if (raw && typeof raw === 'object' && ('passed' in raw || 'obey' in raw)) {
+                pushVal(id, raw.passed ?? raw.obey);
+            } else {
+                pushVal(id, raw);
+            }
+        }
+    }
+
+    const out = new Map();
+    for (const [id, stat] of buckets.entries()) {
+        if (stat.count > 0) {
+            out.set(id, {
+                obey: cleanZero(stat.sum / stat.count),
+                count: stat.count
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * Normalizes task scores on `[0, 100]` from either a map `{ [taskId]: number|number[] }`
+ * or an array `[{ taskId, score }]` into `Map<string, number>` (replicate mean per Eq. 7).
+ */
+function normalizeTaskScoreMap(input) {
+    const buckets = new Map();
+    if (!input || typeof input !== 'object') {
+        return new Map();
+    }
+
+    const pushScore = (rawId, rawScore) => {
+        const id = String(rawId || '').trim();
+        if (!id) return;
+        const num = Number(rawScore);
+        if (!Number.isFinite(num)) return;
+        if (!buckets.has(id)) {
+            buckets.set(id, { sum: 0, count: 0 });
+        }
+        const entry = buckets.get(id);
+        entry.sum += num;
+        entry.count += 1;
+    };
+
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (!item || typeof item !== 'object') continue;
+            const id = item.taskId ?? item.id;
+            const score = item.score ?? item.value;
+            if (Array.isArray(score)) {
+                for (const s of score) pushScore(id, s);
+            } else {
+                pushScore(id, score);
+            }
+        }
+    } else {
+        for (const [id, raw] of Object.entries(input)) {
+            if (Array.isArray(raw)) {
+                for (const s of raw) pushScore(id, s);
+            } else if (raw && typeof raw === 'object' && 'score' in raw) {
+                pushScore(id, raw.score);
+            } else {
+                pushScore(id, raw);
+            }
+        }
+    }
+
+    const out = new Map();
+    for (const [id, stat] of buckets.entries()) {
+        if (stat.count > 0) {
+            out.set(id, stat.sum / stat.count);
+        }
+    }
+    return out;
+}
+
+/**
+ * Computes GUARD Paired Directional Criterion Regret (arXiv:2611.23476 §4.2, Eq. 3–4, Prop. 1).
+ *
+ * Separates newly broken criteria (`deltaHurt > 0`, requesting `[iff]` precondition scoping)
+ * from persistent unsolved gaps (`deltaHurt === 0 && deltaGap > 0`) and mastered invariants
+ * (`priority === 0`, pinned against overwrite).
+ *
+ * After a rejected round (`W_{t-1} = W_{t-2}`), pass `options.rejectedCandidateVerdicts` so
+ * `deltaHurt` measures what the refused edit broke relative to the incumbent while `deltaGap`
+ * and `masteredPinned` remain anchored to `currVerdicts` (incumbent).
+ *
+ * @param {Object|Array|null} prevVerdicts - Prior incumbent verdicts (`W_{t-2}`), or null on Round 1.
+ * @param {Object|Array} currVerdicts - Current incumbent verdicts (`W_{t-1}`).
+ * @param {Object} [options={}]
+ * @param {Object|Array|null} [options.rejectedCandidateVerdicts=null] - Rejected winner verdicts when last round rejected.
+ * @returns {Object} Regret partitions, ranked criteria, `priorityMap`, and summary stats.
+ */
+export function computePairedCriterionRegret(prevVerdicts = null, currVerdicts = {}, options = {}) {
+    const prevMap = normalizeCriterionVerdictMap(prevVerdicts);
+    const currMap = normalizeCriterionVerdictMap(currVerdicts);
+    const rejectedMap = options?.rejectedCandidateVerdicts
+        ? normalizeCriterionVerdictMap(options.rejectedCandidateVerdicts)
+        : null;
+
+    const regressed = [];
+    const unsolvedGaps = [];
+    const masteredPinned = [];
+    const priorityMap = {};
+    let obeySum = 0;
+
+    for (const [criterionId, currStat] of currMap.entries()) {
+        const currObey = currStat.obey;
+        obeySum += currObey;
+
+        let prevObey = null;
+        let deltaHurt = 0;
+
+        if (rejectedMap) {
+            const rejectedStat = rejectedMap.get(criterionId);
+            prevObey = currObey;
+            deltaHurt = rejectedStat ? cleanZero(Math.max(0, currObey - rejectedStat.obey)) : 0;
+        } else if (prevMap.has(criterionId)) {
+            prevObey = prevMap.get(criterionId).obey;
+            deltaHurt = cleanZero(Math.max(0, prevObey - currObey));
+        }
+
+        const deltaGap = cleanZero(Math.max(0, 1 - currObey));
+        const priority = cleanZero(deltaHurt + deltaGap);
+        priorityMap[criterionId] = priority;
+
+        const action = deltaHurt > 0
+            ? 'wrap_in_iff_guard'
+            : (deltaGap > 0 ? 'add_method_and_check' : 'pin_mastered');
+
+        const record = {
+            criterionId,
+            prevObey,
+            currObey,
+            deltaHurt,
+            deltaGap,
+            priority,
+            count: currStat.count,
+            action
+        };
+
+        if (deltaHurt > 0) {
+            regressed.push(record);
+        } else if (deltaGap > 0) {
+            unsolvedGaps.push(record);
+        } else {
+            masteredPinned.push(record);
+        }
+    }
+
+    const sortByPriority = (a, b) =>
+        (b.priority - a.priority) ||
+        (b.deltaHurt - a.deltaHurt) ||
+        a.criterionId.localeCompare(b.criterionId);
+
+    regressed.sort(sortByPriority);
+    unsolvedGaps.sort(sortByPriority);
+    masteredPinned.sort((a, b) => a.criterionId.localeCompare(b.criterionId));
+
+    const ranked = [...regressed, ...unsolvedGaps, ...masteredPinned];
+    const totalCriteria = currMap.size;
+
+    return {
+        regressed,
+        unsolvedGaps,
+        masteredPinned,
+        ranked,
+        priorityMap,
+        summary: {
+            totalCriteria,
+            regressedCount: regressed.length,
+            unsolvedGapCount: unsolvedGaps.length,
+            masteredCount: masteredPinned.length,
+            meanObey: totalCriteria > 0 ? cleanZero(obeySum / totalCriteria) : 0
+        }
+    };
+}
+
+/**
+ * Evaluates GUARD's Soft-HURT Non-Regressive Promotion Gate (arXiv:2611.23476 §4.4, Eq. 7, 11–13, Thm. 1).
+ *
+ * Promotes a candidate harness only when:
+ * 1. Hurt task count `|Q^-| <= maxHurt`,
+ * 2. When any task is hurt (`|Q^-| > 0`), at least `minHelpedWhenHurt` tasks improve (`|Q^+| >= 1`), and
+ * 3. Net mean gain strictly exceeds `max(Hurt(W_tilde, W_{t-1}), minMargin * I[|Q^-| > 0])`.
+ *
+ * When a candidate fails solely due to isolated regressions (`1 <= |Q^-| <= maxRepairHurt`) while
+ * showing positive progress (`|Q^+| > 0` or `meanGain > 0`) and `isRepaired !== true`, returns
+ * `REPAIR_IFF` to trigger at most one in-round `[iff <precondition>]` scope-guard repair pass.
+ *
+ * @param {Object|Array} incumbentTaskScores - Incumbent task scores on `[0, 100]` (`{ [taskId]: num|num[] }`).
+ * @param {Object|Array} candidateTaskScores - Candidate task scores on `[0, 100]` (`{ [taskId]: num|num[] }`).
+ * @param {Object} [options={}]
+ * @returns {Object} Gate decision, hurt/help attribution, and per-task deltas.
+ */
+export function evaluateSoftHurtGate(incumbentTaskScores, candidateTaskScores, options = {}) {
+    const noiseFloor = Number.isFinite(Number(options.noiseFloor))
+        ? Math.max(0, Number(options.noiseFloor))
+        : GUARD_DEFAULTS.noiseFloor;
+    const maxHurt = Number.isInteger(options.maxHurt) && options.maxHurt >= 0
+        ? options.maxHurt
+        : GUARD_DEFAULTS.maxHurt;
+    const isRepaired = Boolean(options.isRepaired);
+    const rawMinMargin = Number.isFinite(Number(options.minMargin))
+        ? Math.max(0, Number(options.minMargin))
+        : GUARD_DEFAULTS.minMargin;
+    const effectiveMinMargin = isRepaired ? 0 : rawMinMargin;
+    const maxRepairHurt = Number.isInteger(options.maxRepairHurt) && options.maxRepairHurt >= 0
+        ? options.maxRepairHurt
+        : GUARD_DEFAULTS.maxRepairHurt;
+    const requireHelpedWhenHurt = options.requireHelpedWhenHurt !== false;
+    const minHelpedWhenHurt = Number.isInteger(options.minHelpedWhenHurt) && options.minHelpedWhenHurt >= 1
+        ? options.minHelpedWhenHurt
+        : 1;
+
+    const incMap = normalizeTaskScoreMap(incumbentTaskScores);
+    const candMap = normalizeTaskScoreMap(candidateTaskScores);
+    const sharedIds = [...incMap.keys()].filter((id) => candMap.has(id)).sort();
+
+    const config = {
+        noiseFloor,
+        maxHurt,
+        minMargin: effectiveMinMargin,
+        maxRepairHurt,
+        isRepaired,
+        requireHelpedWhenHurt,
+        minHelpedWhenHurt
+    };
+
+    if (sharedIds.length === 0) {
+        return {
+            decision: SOFT_HURT_DECISIONS.REJECT,
+            promoted: false,
+            needsIffRepair: false,
+            reason: 'EMPTY_SHARED_BUFFER',
+            sharedTaskCount: 0,
+            incumbentMean: 0,
+            candidateMean: 0,
+            meanGain: 0,
+            hurtPenalty: 0,
+            requiredGain: 0,
+            helpedIds: [],
+            hurtIds: [],
+            taskDeltas: {},
+            config
+        };
+    }
+
+    let incSum = 0;
+    let candSum = 0;
+    let hurtDropSum = 0;
+    const helpedIds = [];
+    const hurtIds = [];
+    const taskDeltas = {};
+
+    for (const taskId of sharedIds) {
+        const inc = incMap.get(taskId);
+        const cand = candMap.get(taskId);
+        const delta = cleanZero(cand - inc);
+        incSum += inc;
+        candSum += cand;
+
+        let status = 'neutral';
+        if (delta > noiseFloor + NUMERIC_EPSILON) {
+            status = 'helped';
+            helpedIds.push(taskId);
+        } else if (-delta > noiseFloor + NUMERIC_EPSILON) {
+            status = 'hurt';
+            hurtIds.push(taskId);
+            hurtDropSum += (inc - cand);
+        }
+
+        taskDeltas[taskId] = {
+            incumbent: inc,
+            candidate: cand,
+            delta,
+            status
+        };
+    }
+
+    const n = sharedIds.length;
+    const incumbentMean = cleanZero(incSum / n);
+    const candidateMean = cleanZero(candSum / n);
+    const meanGain = cleanZero(candidateMean - incumbentMean);
+    const hurtPenalty = cleanZero(hurtDropSum / n);
+    const requiredGain = cleanZero(
+        Math.max(hurtPenalty, hurtIds.length > 0 ? effectiveMinMargin : 0)
+    );
+
+    const withinHurtBudget = hurtIds.length <= maxHurt;
+    const helpedClearsBudget = hurtIds.length === 0
+        || !requireHelpedWhenHurt
+        || helpedIds.length >= minHelpedWhenHurt;
+    const gainClearsThreshold = meanGain > requiredGain + NUMERIC_EPSILON;
+
+    let decision = SOFT_HURT_DECISIONS.REJECT;
+    let reason = 'NO_POSITIVE_GAIN';
+
+    if (withinHurtBudget && helpedClearsBudget && gainClearsThreshold) {
+        decision = SOFT_HURT_DECISIONS.PROMOTE;
+        reason = hurtIds.length === 0 ? 'CLEAN_PROMOTION' : 'NET_POSITIVE_SOFT_HURT_PROMOTION';
+    } else if (
+        !isRepaired &&
+        hurtIds.length >= 1 &&
+        hurtIds.length <= maxRepairHurt &&
+        (helpedIds.length > 0 || meanGain > NUMERIC_EPSILON)
+    ) {
+        decision = SOFT_HURT_DECISIONS.REPAIR_IFF;
+        reason = !withinHurtBudget
+            ? 'ISOLATED_HURTS_EXCEED_BUDGET_REPAIR_IFF'
+            : (!helpedClearsBudget
+                ? 'HURT_WITHOUT_MIN_HELPED_REPAIR_IFF'
+                : 'GAIN_BELOW_HURT_MARGIN_REPAIR_IFF');
+    } else if (hurtIds.length > maxRepairHurt) {
+        reason = 'WIDESPREAD_REGRESSION_EXCEEDS_REPAIR_BUDGET';
+    } else if (isRepaired && hurtIds.length > 0) {
+        reason = 'POST_REPAIR_REGRESSION_REJECTED';
+    } else if (hurtIds.length > 0 && helpedIds.length === 0 && meanGain <= NUMERIC_EPSILON) {
+        reason = 'PURE_REGRESSION_REJECTED';
+    } else if (!gainClearsThreshold) {
+        reason = meanGain <= NUMERIC_EPSILON ? 'NO_POSITIVE_GAIN' : 'GAIN_BELOW_REQUIRED_MARGIN';
+    }
+
+    return {
+        decision,
+        promoted: decision === SOFT_HURT_DECISIONS.PROMOTE,
+        needsIffRepair: decision === SOFT_HURT_DECISIONS.REPAIR_IFF,
+        reason,
+        sharedTaskCount: n,
+        incumbentMean,
+        candidateMean,
+        meanGain,
+        hurtPenalty,
+        requiredGain,
+        helpedIds,
+        hurtIds,
+        taskDeltas,
+        config
+    };
+}
+
+/**
+ * Creates a bounded, deduplicated JSONL-backed Rejection Ledger (GUARD §4.4).
+ *
+ * Keeps proposer/distiller prompt overhead `O(1)` in round count `T` via a fixed read-back
+ * window (`maxEntries`, default 40) while preventing verbatim repetition of refused edits
+ * and allowing narrowed `[iff <precondition>]` refinements (distinct fingerprint).
+ *
+ * @param {Object} [options={}]
+ * @param {number} [options.maxEntries=40]
+ * @param {Array<Object>} [options.initialEntries=[]]
+ * @returns {Object} RejectionLedger instance.
+ */
+export function createRejectionLedger(options = {}) {
+    const maxEntries = Number.isInteger(options.maxEntries) && options.maxEntries >= 1
+        ? options.maxEntries
+        : GUARD_DEFAULTS.maxLedgerEntries;
+
+    const entries = [];
+
+    function buildFingerprint(candidate = {}) {
+        if (typeof candidate === 'string') {
+            return candidate.trim();
+        }
+        if (candidate.fingerprint && typeof candidate.fingerprint === 'string') {
+            return candidate.fingerprint.trim();
+        }
+        const hasStructuredPatch = candidate.patch !== undefined && candidate.patch !== null;
+        const keyPayload = {
+            moduleName: String(candidate.moduleName || 'global').trim(),
+            rootCause: normalizeRootCauseKey(candidate.rootCause || ''),
+            patch: hasStructuredPatch ? candidate.patch : null,
+            ruleExcerpt: hasStructuredPatch
+                ? ''
+                : scrubTaskIdentifiers(String(candidate.ruleExcerpt || '').trim()).replace(/\s+/g, ' ').toLowerCase(),
+            iffCondition: String(candidate.iffCondition || '').trim().replace(/\s+/g, ' ').toLowerCase()
+        };
+        return computeDeterministicFingerprint(canonicalStringify(keyPayload));
+    }
+
+    function trimToWindow() {
+        if (entries.length > maxEntries) {
+            entries.splice(0, entries.length - maxEntries);
+        }
+    }
+
+    function recordRejection(raw = {}) {
+        if (!raw || typeof raw !== 'object') {
+            throw new Error('[RejectionLedger] recordRejection requires an entry object.');
+        }
+
+        const fingerprint = buildFingerprint(raw);
+        const now = raw.timestamp ? String(raw.timestamp) : new Date().toISOString();
+        const round = Number.isInteger(raw.round) ? raw.round : 0;
+        const scrubbedExcerpt = scrubTaskIdentifiers(String(raw.ruleExcerpt || raw.rationale || '').trim()).slice(0, 400);
+        const hurtIds = uniqueStringList(raw.hurtIds || raw.gateResult?.hurtIds);
+        const helpedIds = uniqueStringList(raw.helpedIds || raw.gateResult?.helpedIds);
+        const meanGain = Number.isFinite(Number(raw.meanGain ?? raw.gateResult?.meanGain))
+            ? Number(raw.meanGain ?? raw.gateResult?.meanGain)
+            : null;
+        const hurtPenalty = Number.isFinite(Number(raw.hurtPenalty ?? raw.gateResult?.hurtPenalty))
+            ? Number(raw.hurtPenalty ?? raw.gateResult?.hurtPenalty)
+            : null;
+
+        const existingIdx = entries.findIndex((e) => e.fingerprint === fingerprint);
+        if (existingIdx !== -1) {
+            const existing = entries.splice(existingIdx, 1)[0];
+            existing.rejectCount += 1;
+            existing.lastRound = Math.max(existing.lastRound, round);
+            existing.lastTimestamp = now;
+            if (raw.reason || raw.gateResult?.reason) {
+                existing.reason = String(raw.reason || raw.gateResult?.reason);
+            }
+            if (raw.decision || raw.gateResult?.decision) {
+                existing.decision = String(raw.decision || raw.gateResult?.decision);
+            }
+            if (meanGain !== null) existing.meanGain = meanGain;
+            if (hurtPenalty !== null) existing.hurtPenalty = hurtPenalty;
+            if (hurtIds.length > 0) existing.hurtIds = hurtIds;
+            if (helpedIds.length > 0) existing.helpedIds = helpedIds;
+            entries.push(existing);
+            trimToWindow();
+            return {
+                recorded: true,
+                deduplicated: true,
+                fingerprint,
+                entry: cloneJson(existing),
+                activeCount: entries.length
+            };
+        }
+
+        const record = {
+            fingerprint,
+            moduleName: String(raw.moduleName || 'global').trim(),
+            rootCause: String(raw.rootCause || '').trim(),
+            patch: raw.patch !== undefined ? cloneJson(raw.patch) : null,
+            iffCondition: raw.iffCondition ? String(raw.iffCondition).trim() : null,
+            ruleExcerpt: scrubbedExcerpt,
+            decision: String(raw.decision || raw.gateResult?.decision || SOFT_HURT_DECISIONS.REJECT),
+            reason: String(raw.reason || raw.gateResult?.reason || 'REJECTED'),
+            meanGain,
+            hurtPenalty,
+            hurtCount: hurtIds.length,
+            helpedCount: helpedIds.length,
+            hurtIds,
+            helpedIds,
+            firstRound: round,
+            lastRound: round,
+            rejectCount: Number.isInteger(raw.rejectCount) && raw.rejectCount >= 1 ? raw.rejectCount : 1,
+            firstTimestamp: raw.firstTimestamp ? String(raw.firstTimestamp) : now,
+            lastTimestamp: raw.lastTimestamp ? String(raw.lastTimestamp) : now
+        };
+
+        entries.push(record);
+        trimToWindow();
+
+        return {
+            recorded: true,
+            deduplicated: false,
+            fingerprint,
+            entry: cloneJson(record),
+            activeCount: entries.length
+        };
+    }
+
+    if (Array.isArray(options.initialEntries)) {
+        for (const item of options.initialEntries) {
+            if (item && typeof item === 'object') {
+                recordRejection(item);
+            }
+        }
+    } else if (Array.isArray(options.entries)) {
+        for (const item of options.entries) {
+            if (item && typeof item === 'object') {
+                recordRejection(item);
+            }
+        }
+    }
+
+    return {
+        computeFingerprint: buildFingerprint,
+        recordRejection,
+
+        hasRejected(candidateOrFingerprint) {
+            if (!candidateOrFingerprint) return false;
+            const fp = buildFingerprint(candidateOrFingerprint);
+            return entries.some((e) => e.fingerprint === fp);
+        },
+
+        getActiveEntries(limit = maxEntries) {
+            const cap = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, maxEntries) : maxEntries;
+            if (cap === 0) return [];
+            return cloneJson(entries.slice(-cap));
+        },
+
+        formatForPrompt(limit = maxEntries) {
+            const active = this.getActiveEntries(limit);
+            if (active.length === 0) {
+                return '## Active Rejection Ledger (0 entries)\n- None.';
+            }
+            const lines = active.map((e, idx) => {
+                const gainStr = e.meanGain === null ? 'n/a' : `${e.meanGain >= 0 ? '+' : ''}${e.meanGain.toFixed(2)}`;
+                const hurtStr = e.hurtPenalty === null ? 'n/a' : e.hurtPenalty.toFixed(2);
+                const scopeTag = e.iffCondition ? ` [iff ${e.iffCondition}]` : '';
+                return `${idx + 1}. [${e.moduleName}${scopeTag}] ${e.decision} (${e.reason}, gain=${gainStr}, hurt=${hurtStr}, count=${e.rejectCount}): ${e.ruleExcerpt || canonicalStringify(e.patch)}`;
+            });
+            return `## Active Rejection Ledger (${active.length}/${maxEntries} active; do not re-emit verbatim)\n${lines.join('\n')}`;
+        },
+
+        toJsonl() {
+            return entries.map((e) => JSON.stringify(e)).join('\n') + (entries.length > 0 ? '\n' : '');
+        },
+
+        loadJsonl(jsonlText) {
+            let loaded = 0;
+            let skipped = 0;
+            const rawLines = String(jsonlText || '').split(/\r?\n/);
+            for (const rawLine of rawLines) {
+                const line = rawLine.trim();
+                if (!line) continue;
+                try {
+                    const parsed = JSON.parse(line);
+                    if (parsed && typeof parsed === 'object') {
+                        recordRejection(parsed);
+                        loaded += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                } catch {
+                    skipped += 1;
+                }
+            }
+            return { loaded, skipped, activeCount: entries.length };
+        },
+
+        getSummary() {
+            return {
+                activeCount: entries.length,
+                maxEntries,
+                totalRejections: entries.reduce((sum, e) => sum + e.rejectCount, 0),
+                modules: [...new Set(entries.map((e) => e.moduleName))]
+            };
+        },
+
+        toJSON() {
+            return {
+                maxEntries,
+                entries: cloneJson(entries)
+            };
+        }
+    };
+}
+
+/**
+ * Creates a ModularRSI Harness instance with integrated Self-Improvement Memory (SIM)
+ * and GUARD Soft-HURT promotion gating + deduplicated rejection ledger.
  *
  * @param {Object} [initialSpecs={}] - Optional custom initial module specs.
- * @param {Object} [options={}] - Optional CRSI/SIM context (`{ sim, domain, benchmark, policyModel }`).
+ * @param {Object} [options={}] - Optional CRSI/SIM/GUARD context (`{ sim, rejectionLedger, domain, benchmark, policyModel }`).
  * @returns {Object} ModularRsiHarness instance.
  */
 export function createModularRsiHarness(initialSpecs = {}, options = {}) {
@@ -584,6 +1245,10 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
     const sim = options.sim && typeof options.sim.recordAttempt === 'function'
         ? options.sim
         : createSelfImprovementMemory(options.sim || {});
+
+    const rejectionLedger = options.rejectionLedger && typeof options.rejectionLedger.recordRejection === 'function'
+        ? options.rejectionLedger
+        : createRejectionLedger(options.rejectionLedger || {});
 
     const evolutionHistory = [];
 
@@ -892,6 +1557,121 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
         },
 
         /**
+         * Evaluates a candidate module patch against the active Rejection Ledger and
+         * (when score buffers are provided) GUARD's Soft-HURT promotion gate before mutating specs.
+         *
+         * Blocks verbatim retries of previously rejected patches (while allowing `[iff]` scoped
+         * refinements with a distinct `iffCondition`), records new rejections into the bounded
+         * ledger, and mutates `moduleSpecs` only on `PROMOTE` (or when no score buffers are supplied).
+         *
+         * @param {string} moduleName
+         * @param {Object} [patchConfig={}]
+         * @param {string} [rationale='']
+         * @param {Object|null} [simMeta=null]
+         * @param {Object|null} [gateInput=null] - `{ incumbentScores, candidateScores, gateOptions, iffCondition, allowPreviouslyRejected, recordRejectedInSim }`
+         * @returns {Object} Gate & application outcome.
+         */
+        evaluateAndApplyRsiPatch(moduleName, patchConfig = {}, rationale = '', simMeta = null, gateInput = null) {
+            if (!moduleSpecs[moduleName]) {
+                throw new Error(`[ModularRSI] Cannot patch unknown module: "${moduleName}"`);
+            }
+
+            const rootCause = String(simMeta?.rootCause || simMeta?.name || `${moduleName}_deficiency`).trim();
+            const iffCondition = gateInput?.iffCondition ? String(gateInput.iffCondition).trim() : null;
+            const candidateIdentity = {
+                moduleName,
+                rootCause,
+                patch: patchConfig,
+                iffCondition
+            };
+
+            if (!gateInput?.allowPreviouslyRejected && rejectionLedger.hasRejected(candidateIdentity)) {
+                const rejectionEntry = rejectionLedger.recordRejection({
+                    ...candidateIdentity,
+                    ruleExcerpt: rationale,
+                    round: Number.isInteger(simMeta?.round) ? simMeta.round : 0,
+                    decision: SOFT_HURT_DECISIONS.REJECT,
+                    reason: 'PREVIOUSLY_REJECTED_IN_LEDGER'
+                });
+                return {
+                    applied: false,
+                    decision: SOFT_HURT_DECISIONS.REJECT,
+                    reason: 'PREVIOUSLY_REJECTED_IN_LEDGER',
+                    gateResult: null,
+                    rejectionEntry,
+                    patchResult: null
+                };
+            }
+
+            const hasScores = Boolean(
+                gateInput &&
+                gateInput.incumbentScores &&
+                gateInput.candidateScores
+            );
+
+            if (!hasScores) {
+                const patchResult = this.applyRsiPatch(moduleName, patchConfig, rationale, simMeta);
+                return {
+                    applied: true,
+                    decision: SOFT_HURT_DECISIONS.PROMOTE,
+                    reason: 'UNGATED_DIRECT_APPLY',
+                    gateResult: null,
+                    rejectionEntry: null,
+                    patchResult
+                };
+            }
+
+            const gateResult = evaluateSoftHurtGate(
+                gateInput.incumbentScores,
+                gateInput.candidateScores,
+                gateInput.gateOptions || {}
+            );
+
+            if (gateResult.promoted) {
+                const patchResult = this.applyRsiPatch(moduleName, patchConfig, rationale, simMeta);
+                return {
+                    applied: true,
+                    decision: gateResult.decision,
+                    reason: gateResult.reason,
+                    gateResult,
+                    rejectionEntry: null,
+                    patchResult
+                };
+            }
+
+            const rejectionEntry = rejectionLedger.recordRejection({
+                ...candidateIdentity,
+                ruleExcerpt: rationale,
+                round: Number.isInteger(simMeta?.round) ? simMeta.round : 0,
+                gateResult
+            });
+
+            if (gateInput.recordRejectedInSim && simMeta && typeof simMeta === 'object') {
+                sim.recordAttempt({
+                    ...simMeta,
+                    rootCause,
+                    accepted: false,
+                    includeRejected: true,
+                    what: simMeta.what || `Rejected ${moduleName} patch (${gateResult.decision}: ${gateResult.reason}): ${JSON.stringify(patchConfig)}`,
+                    rationale: simMeta.rationale || rationale,
+                    domain: simMeta.domain || harnessContext.domain,
+                    benchmark: simMeta.benchmark ?? harnessContext.benchmark,
+                    policyModel: simMeta.policyModel ?? harnessContext.policyModel,
+                    moduleName
+                });
+            }
+
+            return {
+                applied: false,
+                decision: gateResult.decision,
+                reason: gateResult.reason,
+                gateResult,
+                rejectionEntry,
+                patchResult: null
+            };
+        },
+
+        /**
          * Gets the full audit trail of recursive self-improvement patches.
          * @returns {Array<Object>}
          */
@@ -905,6 +1685,14 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
          */
         getSim() {
             return sim;
+        },
+
+        /**
+         * Gets the attached GUARD Rejection Ledger instance.
+         * @returns {Object}
+         */
+        getRejectionLedger() {
+            return rejectionLedger;
         },
 
         /**
@@ -930,9 +1718,13 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
             const nextSpecs = mode === SIM_TRANSFER_MODES.COLD_START
                 ? seedSpecs
                 : this.getAllSpecs();
+            const nextRejectionLedger = (mode === SIM_TRANSFER_MODES.COLD_START || mode === SIM_TRANSFER_MODES.HARNESS_TRANSFER)
+                ? createRejectionLedger({ maxEntries: rejectionLedger.toJSON().maxEntries })
+                : createRejectionLedger(rejectionLedger.toJSON());
 
             return createModularRsiHarness(nextSpecs, {
                 sim: transferredSim,
+                rejectionLedger: nextRejectionLedger,
                 domain,
                 benchmark,
                 policyModel

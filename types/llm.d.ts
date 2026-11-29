@@ -54,6 +54,8 @@ export interface ChatOptions {
     disableAutoToolConfigNone?: boolean;
     messages?: LLMChatMessage[];
     returnFullResponse?: boolean;
+    retryRejectedField?: boolean;
+    fetchImpl?: typeof fetch;
     [key: string]: unknown;
 }
 

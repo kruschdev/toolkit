@@ -35,9 +35,11 @@ export const RUNTIME_BRICKS = Object.freeze([
             'createCorsHeaders',
             'createExpressBricks',
             'createApiServer',
-            'attachGracefulShutdown'
+            'attachGracefulShutdown',
+            'READINESS_PROBE_FORBIDDEN',
+            'createCompositeReadinessCheck'
         ],
-        summary: 'Zero-Express HTTP router, Express middleware bricks, 413-safe JSON body reader, deterministic envelopes, and graceful signal teardown.',
+        summary: 'Zero-Express HTTP router, Express middleware bricks, 413-safe JSON body reader, tri-state RBAC-aware composite readiness probes, deterministic envelopes, and graceful signal teardown.',
         snippet: `import { createApiServer, attachGracefulShutdown, okEnvelope } from '@krusch/toolkit/http';
 
 const server = createApiServer({
@@ -68,6 +70,7 @@ sse.done({ ok: true, tool: 'chat.stream', summary: 'Complete', data: {} });`,
         importPath: '@krusch/toolkit/mcp',
         exports: [
             'defineMcpTool',
+            'defineReadinessMcpTool',
             'okMcpResult',
             'errorMcpResult',
             'validateToolArgs',
@@ -97,12 +100,16 @@ await createMcpServer('demo-mcp', '0.1.0', tools, async (name) => okMcpResult(na
         runtime: 'node',
         importPath: '@krusch/toolkit/pg',
         exports: [
+            'DEFAULT_ALLOWED_PG_FUNCTIONS',
+            'assertSafePgIdentifier',
+            'assertSafeReadOnlySql',
             'buildPgConnectionString',
             'createPgPool',
             'runSqlMigrations',
-            'pgVectorSearch'
+            'pgVectorSearch',
+            'executeReadOnlySql'
         ],
-        summary: 'PostgreSQL connection pool wrapper, transactional schema migration runner, and SQL-injection-guarded pgvector cosine search.',
+        summary: 'PostgreSQL connection pool wrapper, transactional schema migration runner, SQL-injection-guarded pgvector cosine search, and hardened read-only SQL gate.',
         snippet: `import { createPgPool, runSqlMigrations, pgVectorSearch } from '@krusch/toolkit/pg';
 
 const db = createPgPool({ host: '127.0.0.1', port: 5432, database: 'appdb' });
@@ -195,7 +202,11 @@ const vec = await embed(' statutory compliance rule ', {
             'rerankCandidateWindows',
             'assembleReaderEvidence',
             'auditRagBaselineConfig',
-            'normalizeAppendOnlyWriteOp'
+            'normalizeAppendOnlyWriteOp',
+            'escapeUntrustedPromptText',
+            'quoteUntrustedBlock',
+            'fuseHeterogeneousRecall',
+            'computeRecallDelta'
         ],
         summary: 'Zero-LLM 256/32-token source-preserving episodic RAG index with Top-128 recall, Top-15 reranking, and ADD/NONE append-only writes.',
         snippet: `import { createRawRagIndex } from '@krusch/toolkit/raw-rag';
@@ -243,7 +254,19 @@ const verdict = await decide({
         id: 'auth',
         runtime: 'node',
         importPath: '@krusch/toolkit/auth',
-        exports: ['createAuth'],
+        exports: [
+            'createAuth',
+            'PORTAL_ONLY_ACTIONS',
+            'MODEL_ATTRIBUTION_PURPOSES',
+            'deriveSigningKeyId',
+            'narrowCapabilityAuthority',
+            'mintCapabilityToken',
+            'verifyCapabilityToken',
+            'hashAttributionActor',
+            'buildModelAttributionHeaders',
+            'withModelRequestContext',
+            'getModelRequestContext'
+        ],
         summary: 'Closure-based JWT token signing, httpOnly cookie helpers, and Express authentication middlewares.',
         snippet: `import { createAuth } from '@krusch/toolkit/auth';
 
@@ -444,7 +467,21 @@ const ranked = fuseRrfResults([ftsHits, vectorHits], { k: 60, idKey: 'id', limit
             'scrubSensitiveData',
             'scrubPrivateNetworkStrings',
             'readTextWithTimeout',
-            'readJsonWithTimeout'
+            'readJsonWithTimeout',
+            'DEFAULT_NON_SECRET_ENV_KEYS',
+            'extractSecretEnv',
+            'createSecretValueMasker',
+            'MaskedExecutionError',
+            'PORTAL_ONLY_ACTIONS',
+            'MODEL_ATTRIBUTION_PURPOSES',
+            'deriveSigningKeyId',
+            'narrowCapabilityAuthority',
+            'mintCapabilityToken',
+            'verifyCapabilityToken',
+            'hashAttributionActor',
+            'buildModelAttributionHeaders',
+            'withModelRequestContext',
+            'getModelRequestContext'
         ],
         summary: 'DNS-rebinding-safe SSRF IP/URL validator, redirect-checking safeFetch, post-header stream timeout readers, cycle-safe secret/private-network scrubber, and bounded Map rate limiter.',
         snippet: `import { safeFetch, readJsonWithTimeout, scrubSensitiveData, createRateLimiter } from '@krusch/toolkit/security';
@@ -492,13 +529,16 @@ res = await dispatch_mcp_tool(TOOLS, lambda name, args: ok_mcp_result(name, "Rea
         runtime: 'python',
         importPath: 'krusch_toolkit.pg',
         exports: [
+            'DEFAULT_ALLOWED_PG_FUNCTIONS',
             'assert_safe_pg_identifier',
+            'assert_safe_read_only_sql',
             'build_pg_connection_string',
             'format_pgvector_literal',
             'run_sql_migrations',
-            'pg_vector_search'
+            'pg_vector_search',
+            'execute_read_only_sql'
         ],
-        summary: 'SQL-injection-guarded PostgreSQL identifier checks, URL-encoded DSN builder, 1024d pgvector literal formatter, migrations, and cosine search.',
+        summary: 'SQL-injection-guarded PostgreSQL identifier checks, URL-encoded DSN builder, 1024d pgvector literal formatter, migrations, cosine search, and hardened read-only SQL gate.',
         snippet: `from krusch_toolkit.pg import build_pg_connection_string, pg_vector_search
 
 dsn = build_pg_connection_string({"host": "127.0.0.1", "database": "lawdb"})
@@ -514,7 +554,21 @@ hits = pg_vector_search(conn, table="statutes", vector=query_vec, select_columns
             'verify_webhook_hmac',
             'verify_bearer_token',
             'is_private_or_reserved_ip',
-            'validate_outbound_url'
+            'validate_outbound_url',
+            'DEFAULT_NON_SECRET_ENV_KEYS',
+            'extract_secret_env',
+            'create_secret_value_masker',
+            'MaskedExecutionError',
+            'PORTAL_ONLY_ACTIONS',
+            'MODEL_ATTRIBUTION_PURPOSES',
+            'derive_signing_key_id',
+            'narrow_capability_authority',
+            'mint_capability_token',
+            'verify_capability_token',
+            'hash_attribution_actor',
+            'build_model_attribution_headers',
+            'with_model_request_context',
+            'get_model_request_context'
         ],
         summary: 'Stdlib constant-time HMAC-SHA256 webhook verifier, length-hiding SHA-256 Bearer auth, and IPv4/IPv6/6to4/Teredo/DNS SSRF URL validator.',
         snippet: `from krusch_toolkit.security import validate_outbound_url, verify_bearer_token

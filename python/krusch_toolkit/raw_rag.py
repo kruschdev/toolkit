@@ -130,6 +130,8 @@ __all__ = [
     "evaluate_conditional_path_retention",
     "RawRagIndex",
     "create_raw_rag_index",
+    "build_corpus_information_index",
+    "rerank_with_information_theoretic_relevance",
 ]
 
 
@@ -1525,3 +1527,619 @@ class RawRagIndex:
 def create_raw_rag_index(**kwargs: Any) -> RawRagIndex:
     """Factory helper mirroring `@krusch/toolkit/raw-rag` `createRawRagIndex`."""
     return RawRagIndex(**kwargs)
+
+
+# ============================================================================
+# Harvested QM Patterns: Prompt-Injection-Safe Untrusted Block Framing,
+# Multi-Source Round-Robin Recall Fusion & Cross-Turn Recall-Delta Tracking
+# ============================================================================
+
+_RECALL_DENIED_CODES = frozenset(
+    {"denied", "disabled", "forbidden", "unauthorized", "access_denied", "revoked", "withheld"}
+)
+_UNICODE_LINEBREAK_RE = re.compile(r"\r\n?|[\u0085\u2028\u2029]")
+_COLLAPSE_WS_RE = re.compile(r"[\s\u0085\u2028\u2029]+")
+_UNSAFE_FENCE_CHARS_RE = re.compile(r"[`\s\r\n<>]")
+
+
+def _short_fact_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_recall_claim(text: Any) -> str:
+    return _COLLAPSE_WS_RE.sub(" ", "" if text is None else str(text)).strip().lower()
+
+
+def escape_untrusted_prompt_text(value: Any) -> str:
+    """
+    Neutralize prompt-escape vectors inside untrusted text:
+    - Replaces triple backticks with modifier apostrophes (`ʼʼʼ`)
+    - Normalizes CR, CRLF, and Unicode line breaks to `\\n`
+    - Escapes XML closing tags (`</` -> `<\\/`)
+    """
+    if value is None:
+        return ""
+    text = str(value).replace("```", "\u02bc\u02bc\u02bc")
+    text = _UNICODE_LINEBREAK_RE.sub("\n", text)
+    return text.replace("</", "<\\/")
+
+
+def quote_untrusted_block(value: Any, fence_label: str = "untrusted-data") -> str:
+    """Quote untrusted text inside a fenced block, neutralizing fences, XML close tags, and Markdown headings."""
+    safe_fence = _UNSAFE_FENCE_CHARS_RE.sub("", fence_label.strip()) if isinstance(fence_label, str) else ""
+    if not safe_fence:
+        safe_fence = "untrusted-data"
+    escaped = escape_untrusted_prompt_text(value)
+    lines: list[str] = []
+    for line in escaped.split("\n"):
+        trimmed = line.lstrip()
+        if trimmed.startswith("#") and (len(trimmed) == 1 or trimmed[1] in "# \t"):
+            lines.append("\\" + line)
+        else:
+            lines.append(line)
+    return "\n".join([f"```{safe_fence}", *lines, "```"])
+
+
+def _format_recall_heading(scope: str, provider: str, labels: Mapping[str, str] | None) -> str:
+    raw_scope = labels.get(scope, scope) if isinstance(labels, Mapping) else scope
+    clean_scope = _COLLAPSE_WS_RE.sub(" ", escape_untrusted_prompt_text(raw_scope)).strip() or "default"
+    if provider and provider != "default":
+        clean_prov = _COLLAPSE_WS_RE.sub(" ", escape_untrusted_prompt_text(provider)).strip()
+        return f"### {clean_scope} · {clean_prov}"
+    return f"### {clean_scope}"
+
+
+def _render_grouped_recall_blocks(
+    facts: Sequence[Mapping[str, Any]],
+    labels: Mapping[str, str] | None,
+    fence_label: str,
+) -> str:
+    blocks: dict[tuple[str, str], list[str]] = {}
+    for fact in facts:
+        scope = str(fact.get("scope") or "default")
+        provider = str(fact.get("provider") or "default")
+        blocks.setdefault((scope, provider), []).append(str(fact.get("text") or ""))
+    rendered_parts = [
+        f"{_format_recall_heading(scope, provider, labels)}\n{quote_untrusted_block('\n'.join(rows), fence_label)}"
+        for (scope, provider), rows in blocks.items()
+    ]
+    return "\n\n".join(rendered_parts)
+
+
+def fuse_heterogeneous_recall(
+    entries: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    max_chars: int = 12_000,
+    labels: Mapping[str, str] | None = None,
+    fence_label: str = "untrusted-data",
+    include_also_suffix: bool = False,
+) -> dict[str, Any]:
+    """
+    Fuse recalled facts from heterogeneous scopes/providers WITHOUT comparing raw similarity scores:
+    deduplicates normalized claims (preferring canonical ID-bearing rows), interleaves round-robin
+    across `(scope, provider)` buckets, and enforces exact framed `max_chars` budget.
+    """
+    budget = max(0, int(max_chars)) if isinstance(max_chars, int) and not isinstance(max_chars, bool) else 12_000
+    if not entries or budget == 0:
+        return {"selected": [], "rendered": "", "total_chars": 0, "dropped_count": len(entries or [])}
+
+    normalized: list[dict[str, Any]] = []
+    for raw in entries:
+        if not isinstance(raw, Mapping):
+            continue
+        raw_text = raw.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        scope = str(raw.get("scope") or "default")
+        provider = str(raw.get("provider") or "default")
+        raw_id = raw.get("id")
+        fact_id = str(raw_id) if raw_id is not None and str(raw_id) else None
+        raw_ref = raw.get("ref")
+        ref = str(raw_ref) if raw_ref is not None and str(raw_ref) else None
+        claim_key = _normalize_recall_claim(raw.get("claim") if raw.get("claim") is not None else raw_text)
+        if not claim_key:
+            continue
+        normalized.append(
+            {
+                "scope": scope,
+                "provider": provider,
+                "id": fact_id,
+                "ref": ref,
+                "claim_key": claim_key,
+                "text": raw_text.strip(),
+                "has_claim": raw.get("claim") is not None,
+            }
+        )
+
+    by_claim: dict[str, list[dict[str, Any]]] = {}
+    for row in normalized:
+        by_claim.setdefault(row["claim_key"], []).append(row)
+
+    kept_ids: set[int] = set()
+    for group in by_claim.values():
+        canonical = next((r for r in group if r["id"] is not None), group[0])
+        kept_ids.add(id(canonical))
+
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in normalized:
+        if id(row) not in kept_ids:
+            continue
+        buckets.setdefault((row["scope"], row["provider"]), []).append(row)
+
+    bucket_lists = list(buckets.values())
+    max_rounds = max((len(lst) for lst in bucket_lists), default=0)
+    ordered_groups: list[list[dict[str, Any]]] = []
+    for r_idx in range(max_rounds):
+        for lst in bucket_lists:
+            if r_idx < len(lst):
+                primary = lst[r_idx]
+                copies = [c for c in by_claim[primary["claim_key"]] if c is not primary]
+                ordered_groups.append([primary, *copies])
+
+    block_frame_len = len(quote_untrusted_block("", fence_label))
+
+    def _quoted_body_len(text: str) -> int:
+        return len(quote_untrusted_block(text, fence_label)) - block_frame_len
+
+    def _fmt_addr(row: Mapping[str, Any]) -> str:
+        if row.get("ref"):
+            return str(row["ref"])
+        if row["provider"] != "default" and row["id"] is not None:
+            return f"{row['provider']}:{row['id']}"
+        if row["id"] is not None:
+            return f"[{row['scope']}] #{row['id']}"
+        return f"{row['provider']}@{row['scope']}"
+
+    selected: list[dict[str, Any]] = []
+    opened_blocks: set[tuple[str, str]] = set()
+    used_chars = 0
+    dropped_count = 0
+
+    for group in ordered_groups:
+        placed = False
+
+        for candidate in group:
+            cand_addr = _fmt_addr(candidate)
+            also: list[str] = []
+            for copy in group:
+                if copy is candidate:
+                    continue
+                addr = _fmt_addr(copy)
+                if addr != cand_addr and addr not in also:
+                    also.append(addr)
+
+            b_key = (candidate["scope"], candidate["provider"])
+            heading_str = _format_recall_heading(candidate["scope"], candidate["provider"], labels)
+            overhead = (
+                1
+                if b_key in opened_blocks
+                else (2 if opened_blocks else 0) + len(heading_str) + 1 + block_frame_len
+            )
+            room = max(0, budget - used_chars - overhead)
+            if room <= 0:
+                continue
+
+            base_text = (
+                f"{candidate['text']} (also {', '.join(also)})"
+                if include_also_suffix and also
+                else candidate["text"]
+            )
+            text_to_place = base_text
+            if _quoted_body_len(base_text) > room:
+                if candidate["id"] is not None or candidate["has_claim"]:
+                    continue
+                clipped = base_text[:room]
+                escaped_len = _quoted_body_len(clipped)
+                while clipped and escaped_len > room:
+                    excess = escaped_len - room
+                    clipped = clipped[: max(0, len(clipped) - excess)]
+                    escaped_len = _quoted_body_len(clipped)
+                text_to_place = clipped.strip()
+                if not text_to_place:
+                    continue
+
+            cost = _quoted_body_len(text_to_place) + overhead
+            if used_chars + cost > budget:
+                continue
+
+            used_chars += cost
+            opened_blocks.add(b_key)
+            item: dict[str, Any] = {
+                "scope": candidate["scope"],
+                "provider": candidate["provider"],
+                "text": text_to_place,
+                "also": also,
+            }
+            if candidate["id"] is not None:
+                item["id"] = candidate["id"]
+            selected.append(item)
+            placed = True
+            break
+        if not placed:
+            dropped_count += 1
+
+    rendered = _render_grouped_recall_blocks(selected, labels, fence_label)
+    return {
+        "selected": selected,
+        "rendered": rendered,
+        "total_chars": len(rendered),
+        "dropped_count": dropped_count,
+    }
+
+
+def compute_recall_delta(
+    current_facts: Sequence[Mapping[str, Any]] | None = None,
+    previous_snapshot: Mapping[str, Any] | None = None,
+    *,
+    held: Mapping[str, Mapping[str, Any]] | None = None,
+    outcomes: Sequence[Mapping[str, Any]] | None = None,
+    labels: Mapping[str, str] | None = None,
+    fence_label: str = "untrusted-data",
+) -> dict[str, Any]:
+    """
+    Compute cross-turn recall delta: emits only newly recalled/updated facts, reports per-scope
+    withdrawn/consolidated counts, and raises an authorization-revocation notice when a prior
+    scope or provider becomes denied or withheld.
+    """
+    current_norm: list[dict[str, Any]] = []
+    for f in current_facts or []:
+        if not isinstance(f, Mapping):
+            continue
+        raw_text = f.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        entry: dict[str, Any] = {
+            "scope": str(f.get("scope") or "default"),
+            "provider": str(f.get("provider") or "default"),
+            "text": raw_text.strip(),
+        }
+        if f.get("id") is not None and str(f["id"]):
+            entry["id"] = str(f["id"])
+        current_norm.append(entry)
+
+    current_shown = [
+        {
+            "scope": f["scope"],
+            "provider": f["provider"],
+            **({"id": f["id"]} if "id" in f else {}),
+            "hash": _short_fact_hash(f["text"]),
+        }
+        for f in current_norm
+    ]
+
+    def _entry_key(s: Mapping[str, Any]) -> tuple[str, str | None, str, str]:
+        return (str(s.get("scope")), s.get("id"), str(s.get("provider") or "default"), str(s.get("hash")))
+
+    if not isinstance(previous_snapshot, Mapping) or not isinstance(previous_snapshot.get("shown"), list):
+        rendered = _render_grouped_recall_blocks(current_norm, labels, fence_label)
+        return {
+            "text": rendered,
+            "snapshot": {"shown": current_shown},
+            "added_count": len(current_norm),
+            "withdrawn_by_scope": {},
+            "unauthorized": False,
+        }
+
+    prev_map = {_entry_key(s): s for s in previous_snapshot["shown"] if isinstance(s, Mapping)}
+    curr_set = {_entry_key(s) for s in current_shown}
+    curr_id_set = {(s["scope"], s["id"]) for s in current_shown if "id" in s}
+
+    added_facts = [
+        fact for idx, fact in enumerate(current_norm) if _entry_key(current_shown[idx]) not in prev_map
+    ]
+    added_text = _render_grouped_recall_blocks(added_facts, labels, fence_label)
+
+    answered_by_source: dict[tuple[str, str], int] = {}
+    for s in current_shown:
+        if "id" not in s:
+            sk = (s["scope"], s["provider"])
+            answered_by_source[sk] = answered_by_source.get(sk, 0) + 1
+
+    outcome_list = list(outcomes or [])
+
+    def _find_outcome(scope: str, provider: str) -> Mapping[str, Any] | None:
+        for o in outcome_list:
+            if isinstance(o, Mapping) and str(o.get("scope")) == scope and str(o.get("provider") or "default") == provider:
+                return o
+        return None
+
+    def _is_refused(outcome: Mapping[str, Any] | None) -> bool:
+        if not outcome:
+            return False
+        out = str(outcome.get("outcome") or "").lower()
+        code = str(outcome.get("code") or "").lower()
+        return out in ("denied", "disabled") or code in _RECALL_DENIED_CODES
+
+    next_shown = list(current_shown)
+    kept_by_source: dict[tuple[str, str], int] = {}
+    withdrawn_by_scope: dict[str, int] = {}
+    unauthorized = False
+
+    for key, prev in prev_map.items():
+        if key in curr_set:
+            continue
+        p_scope = str(prev.get("scope") or "default")
+        p_prov = str(prev.get("provider") or "default")
+        if held is not None and p_scope not in held:
+            unauthorized = True
+            continue
+        outcome = _find_outcome(p_scope, p_prov)
+        if _is_refused(outcome):
+            unauthorized = True
+            continue
+        if prev.get("id") is not None:
+            if (p_scope, str(prev["id"])) in curr_id_set:
+                continue
+            if held is not None:
+                scope_map = held.get(p_scope) or {}
+                raw_held = scope_map.get(str(prev["id"]))
+                held_text = (
+                    raw_held
+                    if isinstance(raw_held, str)
+                    else raw_held.get("text") if isinstance(raw_held, Mapping) else None
+                )
+                held_hash = _short_fact_hash(held_text) if isinstance(held_text, str) else None
+                if held_hash != prev.get("hash"):
+                    withdrawn_by_scope[p_scope] = withdrawn_by_scope.get(p_scope, 0) + 1
+                    continue
+            next_shown.append(dict(prev))
+        else:
+            if outcome_list and p_prov != "default" and outcome is None:
+                unauthorized = True
+                continue
+            sk = (p_scope, p_prov)
+            room = max(1, answered_by_source.get(sk, 0)) if outcome and outcome.get("outcome") == "ok" else float("inf")
+            kept = kept_by_source.get(sk, 0)
+            if kept < room:
+                next_shown.append(dict(prev))
+                kept_by_source[sk] = kept + 1
+
+    parts: list[str] = []
+    if added_text:
+        parts.append(f"New or updated memory facts:\n\n{added_text}")
+    if withdrawn_by_scope:
+        w_lines = []
+        for scope, count in withdrawn_by_scope.items():
+            raw_lbl = labels.get(scope, scope) if isinstance(labels, Mapping) else scope
+            clean_lbl = _COLLAPSE_WS_RE.sub(" ", escape_untrusted_prompt_text(raw_lbl)).strip() or scope
+            noun = "fact was" if count == 1 else "facts were"
+            w_lines.append(f"{clean_lbl}: {count} earlier {noun} consolidated or removed; rely only on the current list.")
+        parts.append("\n".join(w_lines))
+    if unauthorized:
+        parts.append(
+            "Some previously recalled memory sources are no longer included. Do not rely on memory from sources that are not currently authorized."
+        )
+
+    return {
+        "text": "\n\n".join(parts),
+        "snapshot": {"shown": next_shown},
+        "added_count": len(added_facts),
+        "withdrawn_by_scope": withdrawn_by_scope,
+        "unauthorized": unauthorized,
+    }
+
+
+# ── Information-Theoretic Relevance Re-Ranker (arXiv:2611.28231, Memanto) ────
+
+_INFO_TOKEN_RE = re.compile(r"[a-zA-Z0-9_'-]{2,}")
+_INFO_EXTRA_STOPWORDS = frozenset(
+    {
+        "please", "need", "needs", "want", "wants", "make", "just", "also",
+        "appropriate", "today", "right", "now", "yours", "ours", "hers",
+    }
+)
+
+
+def _tokenize_info_terms(text: Any, extra_stopwords: frozenset[str] | set[str] | None = None) -> list[str]:
+    if not isinstance(text, str) or not text:
+        return []
+    out: list[str] = []
+    for raw in _INFO_TOKEN_RE.findall(text):
+        clean = raw.lower().strip("'_-")
+        if len(clean) < 2:
+            continue
+        if clean in _STOPWORDS or clean in _INFO_EXTRA_STOPWORDS:
+            continue
+        if extra_stopwords and clean in extra_stopwords:
+            continue
+        out.append(clean)
+    return out
+
+
+def _parse_finite_float(value: Any, fallback: float | None = None) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return fallback
+    if isinstance(value, str) and not value.strip():
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) else fallback
+
+
+def _normalized_shannon_entropy(weights: Sequence[Any]) -> float:
+    if len(weights) <= 1:
+        return 0.0
+    valid = [
+        v for v in (_parse_finite_float(w, None) for w in weights)
+        if v is not None and v >= 0.0
+    ]
+    if len(valid) <= 1:
+        return 0.0
+    positives = [v for v in valid if v > 0.0]
+    if len(positives) <= 1:
+        return 0.0
+    total = sum(positives)
+    if total <= 0.0:
+        return 0.0
+    entropy = -sum((w / total) * math.log2(w / total) for w in positives)
+    return min(1.0, entropy / math.log2(len(valid)))
+
+
+def build_corpus_information_index(
+    documents: Sequence[str | Mapping[str, Any]] | None = None,
+    *,
+    stopwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Build an unsupervised corpus Shannon self-information (IDF) index (`I(w) = log2((N+1)/(df(w)+1))`)."""
+    docs = list(documents or [])
+    extra = frozenset(str(s).strip().lower() for s in stopwords if str(s).strip()) if stopwords else None
+    df: dict[str, int] = {}
+    for doc in docs:
+        if isinstance(doc, str):
+            text = doc
+        elif isinstance(doc, Mapping):
+            raw_content = doc.get("content")
+            raw_text = doc.get("text")
+            text = raw_content if isinstance(raw_content, str) else (raw_text if isinstance(raw_text, str) else "")
+        else:
+            text = ""
+        for tok in set(_tokenize_info_terms(text, extra)):
+            df[tok] = df.get(tok, 0) + 1
+    doc_count = max(1, len(docs))
+    idf = {tok: math.log2((doc_count + 1.0) / (count + 1.0)) for tok, count in df.items()}
+    return {
+        "doc_count": doc_count,
+        "default_idf": math.log2(doc_count + 1.0),
+        "idf": idf,
+    }
+
+
+def rerank_with_information_theoretic_relevance(
+    query: str,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    corpus_index: Mapping[str, Any] | None = None,
+    info_weight: float | None = 0.40,
+    top_k: int | None = None,
+    stopwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Re-rank retrieval candidates via unsupervised information-theoretic relevance (`arXiv:2611.28231`)."""
+    cand_list = list(candidates or [])
+    if not cand_list:
+        return []
+    parsed_weight = _parse_finite_float(info_weight, None)
+    weight = max(0.0, min(1.0, parsed_weight)) if parsed_weight is not None else 0.40
+    extra = frozenset(str(s).strip().lower() for s in stopwords if str(s).strip()) if stopwords else None
+
+    def _get_text(cand: Any) -> str:
+        if not isinstance(cand, Mapping):
+            return cand if isinstance(cand, str) else ""
+        raw_t = cand.get("text")
+        if isinstance(raw_t, str):
+            return raw_t
+        raw_c = cand.get("content")
+        return raw_c if isinstance(raw_c, str) else ""
+
+    if isinstance(corpus_index, Mapping) and isinstance(corpus_index.get("idf"), Mapping):
+        idx_map = corpus_index["idf"]
+        raw_def = corpus_index.get("default_idf")
+        if raw_def is None:
+            raw_def = corpus_index.get("defaultIdf")
+        parsed_def = _parse_finite_float(raw_def, None)
+        default_idf = parsed_def if parsed_def is not None else math.log2(len(cand_list) + 1.0)
+    else:
+        built = build_corpus_information_index([_get_text(c) for c in cand_list], stopwords=extra)
+        idx_map = built["idf"]
+        default_idf = float(built["default_idf"])
+
+    q_tokens = set(_tokenize_info_terms(query, extra))
+    q_total_info = sum(_parse_finite_float(idx_map.get(tok), default_idf) or default_idf for tok in q_tokens) or 1.0
+
+    pool_df: dict[str, int] = {}
+    cand_token_sets: list[set[str]] = []
+    for cand in cand_list:
+        toks = set(_tokenize_info_terms(_get_text(cand), extra))
+        cand_token_sets.append(toks)
+        for tok in toks:
+            pool_df[tok] = pool_df.get(tok, 0) + 1
+    pool_n = max(1, len(cand_list))
+
+    dense_vals: list[float] = []
+    for cand in cand_list:
+        if isinstance(cand, Mapping):
+            raw_d = cand.get("dense_score")
+            if raw_d is None:
+                raw_d = cand.get("denseScore")
+            if raw_d is None:
+                raw_d = cand.get("similarity")
+        else:
+            raw_d = 0.0
+        dense_vals.append(_parse_finite_float(raw_d, 0.0) or 0.0)
+
+    dense_mean = sum(dense_vals) / len(dense_vals)
+    dense_var = sum((v - dense_mean) ** 2 for v in dense_vals) / len(dense_vals)
+    dense_std = max(math.sqrt(dense_var), 1e-4)
+
+    scored_entries: list[tuple[int, float, dict[str, Any]]] = []
+    for idx, cand in enumerate(cand_list):
+        safe_cand: dict[str, Any] = dict(cand) if isinstance(cand, Mapping) else {"text": _get_text(cand)}
+        c_toks = cand_token_sets[idx]
+        shared = q_tokens & c_toks
+
+        corpus_info_gain = min(
+            1.0,
+            sum(_parse_finite_float(idx_map.get(tok), default_idf) or default_idf for tok in shared) / q_total_info,
+        )
+        pool_info = sum(math.log2((pool_n + 1.0) / (pool_df.get(tok, 0) + 1.0)) for tok in shared)
+        pool_denom = max(1.0, math.log2(pool_n + 1.0) * max(1.0, min(len(q_tokens), 4)))
+        pool_info_gain = min(1.0, pool_info / pool_denom)
+
+        token_len = max(12, len(c_toks))
+        info_density = min(1.0, (corpus_info_gain * 18.0) / math.log2(token_len + 2.0))
+
+        raw_channels = safe_cand.get("channel_scores", safe_cand.get("channelScores"))
+        signal_consensus = 0.5
+        if isinstance(raw_channels, Sequence) and not isinstance(raw_channels, (str, bytes)) and len(raw_channels) > 0:
+            valid_channels = [
+                v for v in (_parse_finite_float(c, None) for c in raw_channels)
+                if v is not None and v >= 0.0
+            ]
+            if valid_channels:
+                active = sum(1 for v in valid_channels if v > 0.0)
+                signal_consensus = (active / len(valid_channels)) * (0.5 + 0.5 * _normalized_shannon_entropy(valid_channels))
+
+        z_dense = max(-6.0, min(6.0, (dense_vals[idx] - dense_mean) / dense_std))
+        dense_surprisal = 1.0 / (1.0 + math.exp(-z_dense))
+
+        info_rel = round(
+            max(
+                0.0,
+                min(
+                    1.0,
+                    0.35 * corpus_info_gain
+                    + 0.25 * pool_info_gain
+                    + 0.15 * info_density
+                    + 0.15 * signal_consensus
+                    + 0.10 * dense_surprisal,
+                ),
+            ),
+            6,
+        )
+
+        raw_base = None
+        for key in ("base_score", "baseScore", "rerank_score", "rerankScore", "score"):
+            if key in safe_cand and safe_cand[key] is not None:
+                raw_base = safe_cand[key]
+                break
+        parsed_base = _parse_finite_float(raw_base, dense_vals[idx])
+        base_score = max(0.0, min(1.0, parsed_base if parsed_base is not None else dense_vals[idx]))
+
+        blended_score = round(max(0.0, min(1.0, (1.0 - weight) * base_score + weight * info_rel)), 6)
+        safe_cand["info_relevance_score"] = info_rel
+        safe_cand["blended_score"] = blended_score
+        safe_cand["info_breakdown"] = {
+            "corpus_info_gain": round(corpus_info_gain, 6),
+            "pool_info_gain": round(pool_info_gain, 6),
+            "info_density": round(info_density, 6),
+            "signal_consensus": round(signal_consensus, 6),
+            "dense_surprisal": round(dense_surprisal, 6),
+        }
+        scored_entries.append((idx, dense_vals[idx], safe_cand))
+
+    scored_entries.sort(key=lambda entry: (-float(entry[2]["blended_score"]), -entry[1], entry[0]))
+    scored = [entry[2] for entry in scored_entries]
+    if isinstance(top_k, int) and not isinstance(top_k, bool) and top_k > 0:
+        return scored[:top_k]
+    return scored

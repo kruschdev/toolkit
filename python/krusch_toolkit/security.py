@@ -7,14 +7,22 @@ Imports cleanly in bare Python 3.11+ using stdlib only and emits INV-LEGO-01 env
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import contextvars
 import hashlib
 import hmac
 import ipaddress
+import json
+import math
 import re
 import socket
-from collections.abc import Callable, Sequence
+import time
+import zlib
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from krusch_toolkit.fastapi_app import error_envelope, ok_envelope
 
@@ -24,6 +32,20 @@ __all__ = [
     "verify_bearer_token",
     "is_private_or_reserved_ip",
     "validate_outbound_url",
+    "DEFAULT_NON_SECRET_ENV_KEYS",
+    "extract_secret_env",
+    "create_secret_value_masker",
+    "MaskedExecutionError",
+    "PORTAL_ONLY_ACTIONS",
+    "MODEL_ATTRIBUTION_PURPOSES",
+    "derive_signing_key_id",
+    "narrow_capability_authority",
+    "mint_capability_token",
+    "verify_capability_token",
+    "hash_attribution_actor",
+    "build_model_attribution_headers",
+    "with_model_request_context",
+    "get_model_request_context",
 ]
 
 _MAX_HEADER_LENGTH = 4096
@@ -549,3 +571,665 @@ def validate_outbound_url(
         )
     except Exception:
         return error_envelope("SSRF_INVALID_URL", "Invalid or malformed outbound URL", tool=safe_tool)
+
+
+# ============================================================================
+# Harvested QM Security Primitives: Multi-Encoding Secret Masking,
+# Zero-Dependency HMAC Capability Tokens & Privacy-Preserving Attribution
+# ============================================================================
+
+DEFAULT_NON_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "PWD",
+        "OLDPWD",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TZ",
+        "NODE_ENV",
+        "HOSTNAME",
+        "AGENT_API_URL",
+        "MODEL_GATEWAY_URL",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "PYTHONUNBUFFERED",
+        "NO_PROXY",
+        "no_proxy",
+        "NODE_USE_ENV_PROXY",
+        "GIT_HTTP_PROXY_AUTHMETHOD",
+    }
+)
+
+_DEFAULT_MIN_MASKABLE_LENGTH = 8
+_CAPABILITY_MAX_CLAIMS_BYTES = 1024 * 1024
+_CAPABILITY_COMPRESS_THRESHOLD_BYTES = 4096
+_CAPABILITY_MAX_TOKEN_BYTES = 1536 * 1024
+_CAPABILITY_TOKEN_TYP = "krusch-cap+jwt"
+_STRICT_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_ATTRIBUTION_HEADER_VALUE_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
+_RESERVED_ATTRIBUTION_HEADERS = frozenset(
+    {
+        "x-actor-hash",
+        "x-scope-hash",
+        "x-scope-id",
+        "x-session-id",
+        "x-origin",
+        "x-purpose",
+        "x-qm-actor",
+        "x-qm-scope",
+        "x-qm-session-id",
+        "x-qm-origin",
+        "x-qm-purpose",
+    }
+)
+
+PORTAL_ONLY_ACTIONS: frozenset[str] = frozenset(
+    {"admin_grant", "impersonate", "approve_command"}
+)
+
+MODEL_ATTRIBUTION_PURPOSES: frozenset[str] = frozenset(
+    {
+        "turn",
+        "detect",
+        "compaction",
+        "title",
+        "judge",
+        "ambient_judge",
+        "approval_summary",
+        "security_screen",
+        "memory_capture",
+        "memory_classification",
+        "embedding",
+        "decision",
+        "browser",
+        "probe",
+        "sandbox",
+    }
+)
+
+
+def _normalize_non_secret_keys(custom_keys: Iterable[str] | None, *, use_default: bool = True) -> set[str]:
+    if custom_keys is None:
+        return set(DEFAULT_NON_SECRET_ENV_KEYS) if use_default else set()
+    base = set(DEFAULT_NON_SECRET_ENV_KEYS) if use_default else set()
+    for k in custom_keys:
+        base.add(str(k))
+    return base
+
+
+def extract_secret_env(
+    env: Mapping[str, Any] | None,
+    fields: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    non_secret_keys: Iterable[str] | None = None,
+    clear_default_non_secrets: bool = False,
+) -> dict[str, str]:
+    """Extract secret-bearing env entries while stripping non-secret keys and honoring field descriptors."""
+    non_secrets = _normalize_non_secret_keys(non_secret_keys, use_default=not clear_default_non_secrets)
+    raw_map: dict[str, str] = {}
+    if isinstance(env, Mapping):
+        for k, v in env.items():
+            if isinstance(v, str):
+                raw_map[str(k)] = v
+
+    secrets = {k: v for k, v in raw_map.items() if k not in non_secrets}
+    if fields:
+        injected = [
+            f
+            for f in fields
+            if isinstance(f, Mapping)
+            and isinstance(f.get("key"), str)
+            and isinstance(f.get("value"), str)
+            and raw_map.get(f["key"]) == f["value"]
+        ]
+        for field in injected:
+            if field.get("secret") is False:
+                secrets.pop(field["key"], None)
+        for field in injected:
+            if field.get("secret") is not False:
+                secrets[field["key"]] = field["value"]
+    return secrets
+
+
+def create_secret_value_masker(
+    env_or_values: Mapping[str, Any] | Iterable[str] | str | None,
+    *,
+    min_length: int = _DEFAULT_MIN_MASKABLE_LENGTH,
+    non_secret_keys: Iterable[str] | None = None,
+    clear_default_non_secrets: bool = False,
+    anonymous_label: str = "credential",
+) -> Callable[[Any], str]:
+    """
+    Build a zero-regex, longest-first secret value masker covering raw UTF-8,
+    percent-encoded, form-encoded (`+`), unpadded base64, and unpadded base64url variants.
+    """
+    effective_min = min_length if isinstance(min_length, int) and not isinstance(min_length, bool) and min_length >= 1 else _DEFAULT_MIN_MASKABLE_LENGTH
+    non_secrets = _normalize_non_secret_keys(non_secret_keys, use_default=not clear_default_non_secrets)
+    anon = anonymous_label.strip() if isinstance(anonymous_label, str) and anonymous_label.strip() else "credential"
+
+    pairs: list[tuple[str, str]] = []
+    if isinstance(env_or_values, str):
+        if len(env_or_values) >= effective_min:
+            pairs.append((anon, env_or_values))
+    elif isinstance(env_or_values, Mapping):
+        for k, v in env_or_values.items():
+            key = str(k)
+            if key not in non_secrets and isinstance(v, str) and len(v) >= effective_min:
+                pairs.append((key, v))
+    elif env_or_values is not None:
+        for v in env_or_values:
+            if isinstance(v, str) and len(v) >= effective_min:
+                pairs.append((anon, v))
+
+    def _sanitize_label(raw: Any) -> str:
+        cleaned = _SAFE_LABEL_RE.sub("_", str(raw or "")).strip("_")
+        return cleaned or "credential"
+
+    variant_map: dict[str, str] = {}
+
+    def _register(needle: str, label: str) -> None:
+        if len(needle) >= effective_min and needle not in variant_map:
+            variant_map[needle] = label
+
+    for key, value in pairs:
+        safe_label = _sanitize_label(key)
+        _register(value, safe_label)
+        uri = quote(value, safe="-_.~")
+        if uri != value:
+            _register(uri, safe_label)
+        form_enc = quote_plus(value)
+        if form_enc != value:
+            _register(form_enc, safe_label)
+        json_esc = json.dumps(value, ensure_ascii=False)[1:-1]
+        if json_esc != value:
+            _register(json_esc, safe_label)
+        json_esc_ascii = json.dumps(value, ensure_ascii=True)[1:-1]
+        if json_esc_ascii != value:
+            _register(json_esc_ascii, safe_label)
+        raw_bytes = value.encode("utf-8")
+        b64 = base64.b64encode(raw_bytes).decode("ascii").rstrip("=")
+        b64url = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+        _register(b64, safe_label)
+        _register(b64url, safe_label)
+
+    if not variant_map:
+        return lambda text: "" if text is None else str(text)
+
+    ordered_variants = sorted(variant_map.items(), key=lambda item: len(item[0]), reverse=True)
+
+    def _mask(text: Any) -> str:
+        if text is None:
+            return ""
+        out = str(text)
+        if len(out) < effective_min:
+            return out
+        matches: list[tuple[int, int, str]] = []
+        for needle, label in ordered_variants:
+            start = out.find(needle)
+            n_len = len(needle)
+            while start != -1:
+                matches.append((start, start + n_len, label))
+                start = out.find(needle, start + 1)
+        if not matches:
+            return out
+        matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        merged: list[list[Any]] = []
+        for start, end, label in matches:
+            if not merged or start >= merged[-1][1]:
+                merged.append([start, end, [label]])
+            elif end > merged[-1][1]:
+                merged[-1][1] = end
+                if label not in merged[-1][2]:
+                    merged[-1][2].append(label)
+        parts: list[str] = []
+        cursor = 0
+        for start, end, labels in merged:
+            if start > cursor:
+                parts.append(out[cursor:start])
+            parts.append(f"<redacted:{'+'.join(labels)}>")
+            cursor = end
+        if cursor < len(out):
+            parts.append(out[cursor:])
+        return "".join(parts)
+
+    return _mask
+
+
+class MaskedExecutionError(RuntimeError):
+    """Execution error wrapper scrubbing message, traceback, name, and code while suppressing raw exception chaining."""
+
+    def __init__(
+        self,
+        original: Any,
+        mask: Callable[[Any], str],
+        message: str | None = None,
+        *,
+        traceback_text: str | None = None,
+    ) -> None:
+        apply_mask = mask if callable(mask) else (lambda t: "" if t is None else str(t))
+        raw_message = (
+            str(message)
+            if message is not None
+            else str(original) if original is not None else "Execution failed"
+        )
+        super().__init__(apply_mask(raw_message))
+        self.__suppress_context__ = True
+        self.__cause__ = None
+        orig_name = type(original).__name__ if isinstance(original, BaseException) else "Error"
+        self.original_name = apply_mask(orig_name)
+        raw_code = getattr(original, "code", None)
+        self.code = apply_mask(raw_code) if isinstance(raw_code, str) else raw_code
+        self.masked_traceback = apply_mask(traceback_text) if isinstance(traceback_text, str) else None
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64url_decode_strict(encoded: str) -> bytes | None:
+    if (
+        not isinstance(encoded, str)
+        or not encoded
+        or len(encoded) % 4 == 1
+        or not _STRICT_BASE64URL_RE.fullmatch(encoded)
+    ):
+        return None
+    pad = (-len(encoded)) % 4
+    try:
+        raw = base64.urlsafe_b64decode(encoded + ("=" * pad))
+    except Exception:
+        return None
+    if _b64url_encode(raw) != encoded:
+        return None
+    return raw
+
+
+def _derive_capability_signing_key(secret: str) -> bytes:
+    return hmac.new(secret.encode("utf-8"), b"krusch-capability-token:v1", hashlib.sha256).digest()
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {val}")
+
+
+def derive_signing_key_id(secret: str) -> str:
+    """Derive a deterministic 8-character base64url key identifier (`kid`) from a secret."""
+    if not isinstance(secret, str) or not secret:
+        raise TypeError("derive_signing_key_id requires a non-empty secret string.")
+    digest = hmac.new(secret.encode("utf-8"), b"krusch-signing-key-id", hashlib.sha256).digest()
+    return _b64url_encode(digest)[:8]
+
+
+def narrow_capability_authority(claims: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Narrow capability claims once at token-mint time:
+    - Strips truthy `personAuthority` (`False`) whenever `internalAudience is not True`
+    - Rejects non-list/tuple `actions`/`capabilities` fail-closed and strips case-insensitive `PORTAL_ONLY_ACTIONS`
+    """
+    if not isinstance(claims, Mapping):
+        raise TypeError("narrow_capability_authority requires a mapping of claims.")
+    copy = dict(claims)
+    authority_narrowed = False
+    stripped_portal: list[str] = []
+
+    if copy.get("internalAudience") is not True and bool(copy.get("personAuthority")):
+        copy["personAuthority"] = False
+        authority_narrowed = True
+
+    for field in ("actions", "capabilities"):
+        val = copy.get(field)
+        if val is None:
+            continue
+        if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+            raise TypeError(f"Capability claim '{field}' must be a list or tuple of strings.")
+        kept: list[str] = []
+        for entry in val:
+            if not isinstance(entry, str):
+                raise TypeError(f"Capability claim '{field}' entries must be strings.")
+            name = entry.strip()
+            if not name:
+                continue
+            low = name.lower()
+            if low in PORTAL_ONLY_ACTIONS:
+                if low not in stripped_portal:
+                    stripped_portal.append(low)
+            else:
+                kept.append(name)
+        copy[field] = kept
+
+    return {
+        "claims": copy,
+        "stripped_portal_actions": stripped_portal,
+        "authority_narrowed": authority_narrowed,
+    }
+
+
+def mint_capability_token(
+    claims: Mapping[str, Any],
+    secret: str,
+    *,
+    ttl_ms: int = 3_600_000,
+    allow_non_expiring: bool = False,
+    compress: bool = False,
+    compress_threshold_bytes: int = _CAPABILITY_COMPRESS_THRESHOLD_BYTES,
+    max_claims_bytes: int = _CAPABILITY_MAX_CLAIMS_BYTES,
+    reject_portal_only_actions: bool = True,
+    now_ms: int | float | None = None,
+) -> str:
+    """Mint a compact stdlib-only HS256 capability token with domain-separated key, `typ`, `kid`, optional raw-DEFLATE, and portal-only wall."""
+    if not isinstance(secret, str) or not secret:
+        raise TypeError("mint_capability_token requires a non-empty secret.")
+    if not isinstance(claims, Mapping):
+        raise TypeError("mint_capability_token requires a claims mapping.")
+    if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, (int, float)) or not math.isfinite(ttl_ms) or ttl_ms < 0:
+        raise ValueError("Capability token ttl_ms must be a non-negative finite number.")
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, (int, float)) or not math.isfinite(now_ms) or now_ms < 0):
+        raise ValueError("Capability token now_ms must be a non-negative finite number.")
+
+    narrowed_res = narrow_capability_authority(claims)
+    narrowed = narrowed_res["claims"]
+    stripped = narrowed_res["stripped_portal_actions"]
+    if reject_portal_only_actions and stripped:
+        raise ValueError(f"Portal-only actions cannot be granted in a capability token: {', '.join(stripped)}")
+
+    now_val = float(now_ms) if now_ms is not None else time.time() * 1000.0
+    exp = narrowed.get("exp")
+    if exp is None:
+        if ttl_ms == 0:
+            if not allow_non_expiring:
+                raise ValueError("Non-expiring capability tokens require allow_non_expiring=True.")
+            exp = 0
+        else:
+            exp = int((now_val + ttl_ms) // 1000)
+    elif isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp) or exp < 0:
+        raise TypeError("Capability token exp must be a non-negative finite number.")
+    elif exp == 0 and not allow_non_expiring:
+        raise ValueError("Non-expiring capability tokens (exp=0) require allow_non_expiring=True.")
+
+    nbf = narrowed.get("nbf")
+    if nbf is not None and (isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or not math.isfinite(nbf) or nbf < 0):
+        raise TypeError("Capability token nbf must be a non-negative finite number.")
+
+    payload_obj = {**narrowed, "iat": narrowed.get("iat", int(now_val // 1000)), "exp": exp}
+    cap_bytes = min(_CAPABILITY_MAX_CLAIMS_BYTES, max(1, int(max_claims_bytes)))
+    raw_bytes = json.dumps(payload_obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(raw_bytes) > cap_bytes:
+        raise ValueError(f"Capability claims ({len(raw_bytes)} bytes) exceed {cap_bytes}-byte limit.")
+
+    should_compress = bool(compress) and len(raw_bytes) > max(0, int(compress_threshold_bytes))
+    header: dict[str, Any] = {
+        "alg": "HS256",
+        "typ": _CAPABILITY_TOKEN_TYP,
+        "kid": derive_signing_key_id(secret),
+    }
+    if should_compress:
+        header["zip"] = "DEF"
+        comp = zlib.compressobj(level=zlib.Z_DEFAULT_COMPRESSION, wbits=-zlib.MAX_WBITS)
+        body_bytes = comp.compress(raw_bytes) + comp.flush()
+    else:
+        body_bytes = raw_bytes
+
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    payload_b64 = _b64url_encode(body_bytes)
+    signing_input = f"{header_b64}.{payload_b64}"
+    signing_key = _derive_capability_signing_key(secret)
+    sig_bytes = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig_bytes)}"
+
+
+def verify_capability_token(
+    token: Any,
+    secret_or_secrets: Any,
+    *,
+    expected_audience: str | None = None,
+    allow_non_expiring: bool = False,
+    reject_portal_only_actions: bool = True,
+    max_claims_bytes: int = _CAPABILITY_MAX_CLAIMS_BYTES,
+    clock_skew_seconds: int = 0,
+    now_ms: int | float | None = None,
+) -> dict[str, Any]:
+    """Verify a compact HS256 capability token fail-closed with canonical base64url, domain-separated HMAC, and safe raw-DEFLATE."""
+
+    def _fail(err: str, kid: str | None = None, compressed: bool = False) -> dict[str, Any]:
+        return {"ok": False, "claims": None, "kid": kid, "compressed": compressed, "error": err}
+
+    if not isinstance(token, str) or not token or len(token) > _CAPABILITY_MAX_TOKEN_BYTES:
+        return _fail("INVALID_TOKEN_FORMAT")
+    if any(ch.isspace() or ch == "\x00" for ch in token):
+        return _fail("INVALID_TOKEN_FORMAT")
+
+    if isinstance(secret_or_secrets, str):
+        raw_secrets: list[Any] = [secret_or_secrets]
+    elif isinstance(secret_or_secrets, (list, tuple)):
+        raw_secrets = list(secret_or_secrets)
+    else:
+        return _fail("MISSING_VERIFY_SECRET")
+    secrets = [s for s in raw_secrets if isinstance(s, str) and s]
+    if not secrets:
+        return _fail("MISSING_VERIFY_SECRET")
+
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, (int, float)) or not math.isfinite(now_ms) or now_ms < 0):
+        return _fail("INVALID_CLOCK_OPTIONS")
+    if isinstance(clock_skew_seconds, bool) or not isinstance(clock_skew_seconds, (int, float)) or not math.isfinite(clock_skew_seconds) or clock_skew_seconds < 0:
+        return _fail("INVALID_CLOCK_OPTIONS")
+
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return _fail("INVALID_TOKEN_FORMAT")
+    header_b64, payload_b64, sig_b64 = parts
+
+    header_bytes = _b64url_decode_strict(header_b64)
+    raw_payload = _b64url_decode_strict(payload_b64)
+    received_sig = _b64url_decode_strict(sig_b64)
+    if header_bytes is None or raw_payload is None or received_sig is None:
+        return _fail("INVALID_TOKEN_FORMAT")
+
+    try:
+        header = json.loads(header_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except Exception:
+        return _fail("MALFORMED_HEADER")
+    if not isinstance(header, dict):
+        return _fail("MALFORMED_HEADER")
+    if header.get("alg") != "HS256":
+        return _fail("UNSUPPORTED_ALGORITHM")
+    if header.get("typ") != _CAPABILITY_TOKEN_TYP:
+        return _fail("INVALID_TOKEN_TYPE")
+    if header.get("zip") not in (None, "DEF"):
+        return _fail("UNSUPPORTED_COMPRESSION")
+
+    kid = header.get("kid") if isinstance(header.get("kid"), str) and header.get("kid") else None
+    compressed = header.get("zip") == "DEF"
+
+    if len(received_sig) != 32:
+        return _fail("INVALID_SIGNATURE", kid, compressed)
+
+    # Evaluate all candidate secrets without early exit to avoid key-slot timing leakage
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    matched = False
+    for secret in secrets:
+        expected_sig = hmac.new(_derive_capability_signing_key(secret), signing_input, hashlib.sha256).digest()
+        matched |= hmac.compare_digest(received_sig, expected_sig)
+    if not matched:
+        return _fail("INVALID_SIGNATURE", kid, compressed)
+
+    if isinstance(max_claims_bytes, bool) or not isinstance(max_claims_bytes, (int, float)) or not math.isfinite(max_claims_bytes) or max_claims_bytes <= 0:
+        cap_bytes = _CAPABILITY_MAX_CLAIMS_BYTES
+    else:
+        cap_bytes = min(_CAPABILITY_MAX_CLAIMS_BYTES, max(1, int(max_claims_bytes)))
+
+    try:
+        if compressed:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            payload_bytes = decomp.decompress(raw_payload, cap_bytes + 1)
+            if len(payload_bytes) > cap_bytes or decomp.unconsumed_tail:
+                return _fail("CLAIMS_TOO_LARGE", kid, compressed)
+            if not decomp.eof or decomp.unused_data:
+                return _fail("DECOMPRESS_FAILED", kid, compressed)
+        else:
+            if len(raw_payload) > cap_bytes:
+                return _fail("CLAIMS_TOO_LARGE", kid, compressed)
+            payload_bytes = raw_payload
+    except Exception:
+        return _fail("DECOMPRESS_FAILED", kid, compressed)
+
+    try:
+        claims = json.loads(payload_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except Exception:
+        return _fail("MALFORMED_CLAIMS", kid, compressed)
+    if not isinstance(claims, dict):
+        return _fail("MALFORMED_CLAIMS", kid, compressed)
+
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp) or exp < 0:
+        return _fail("INVALID_EXPIRY", kid, compressed)
+    now_sec = int((float(now_ms) if now_ms is not None else time.time() * 1000.0) // 1000)
+    skew = int(clock_skew_seconds)
+    if exp == 0:
+        if not allow_non_expiring:
+            return _fail("NON_EXPIRING_FORBIDDEN", kid, compressed)
+    elif now_sec > exp + skew:
+        return _fail("TOKEN_EXPIRED", kid, compressed)
+
+    if "nbf" in claims and claims["nbf"] is not None:
+        nbf = claims["nbf"]
+        if isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or not math.isfinite(nbf) or nbf < 0:
+            return _fail("INVALID_NBF", kid, compressed)
+        if now_sec + skew < nbf:
+            return _fail("TOKEN_NOT_YET_VALID", kid, compressed)
+
+    if expected_audience is not None:
+        if not isinstance(expected_audience, str) or not expected_audience:
+            return _fail("AUDIENCE_MISMATCH", kid, compressed)
+        aud = claims.get("aud")
+        aud_ok = (expected_audience in aud) if isinstance(aud, list) else (aud == expected_audience)
+        if not aud_ok:
+            return _fail("AUDIENCE_MISMATCH", kid, compressed)
+
+    if claims.get("internalAudience") is not True and bool(claims.get("personAuthority")):
+        return _fail("PERSON_AUTHORITY_AUDIENCE_VIOLATION", kid, compressed)
+
+    if reject_portal_only_actions:
+        for field in ("actions", "capabilities"):
+            vals = claims.get(field)
+            if vals is None:
+                continue
+            if not isinstance(vals, list):
+                return _fail("INVALID_ACTIONS_SHAPE", kid, compressed)
+            for act in vals:
+                if not isinstance(act, str):
+                    return _fail("INVALID_ACTIONS_SHAPE", kid, compressed)
+                if act.strip().lower() in PORTAL_ONLY_ACTIONS:
+                    return _fail("PORTAL_ONLY_ACTION_FORBIDDEN", kid, compressed)
+
+    return {"ok": True, "claims": claims, "kid": kid, "compressed": compressed, "error": None}
+
+
+def hash_attribution_actor(principal_id: str, secret: str) -> str:
+    """Compute a domain-separated, privacy-preserving 32-hex HMAC-SHA256 actor hash."""
+    if not isinstance(principal_id, str) or not principal_id.strip():
+        raise TypeError("hash_attribution_actor requires a non-empty principal_id.")
+    if not isinstance(secret, str) or not secret:
+        raise TypeError("hash_attribution_actor requires a non-empty secret.")
+    msg = f"krusch-attr-actor:v1:{principal_id.strip()}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _hash_attribution_scope(scope_id: str, secret: str) -> str:
+    msg = f"krusch-attr-scope:v1:{scope_id.strip()}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def _safe_attr_val(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    trimmed = val.strip()
+    return trimmed if _ATTRIBUTION_HEADER_VALUE_RE.fullmatch(trimmed) else None
+
+
+def build_model_attribution_headers(
+    context: Mapping[str, Any] | None = None,
+    secret: str | None = None,
+    *,
+    api_key_header: str | None = None,
+    hash_all_scopes: bool = False,
+    allowed_purposes: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """
+    Build validated ASCII model/proxy attribution headers without leaking raw user identities.
+    Defaults to active `get_model_request_context()` when `context` is `None`.
+    """
+    if isinstance(api_key_header, str) and api_key_header.strip().lower() in _RESERVED_ATTRIBUTION_HEADERS:
+        raise ValueError(f"api_key_header '{api_key_header}' collides with a reserved attribution header.")
+
+    if context is None:
+        ctx: Mapping[str, Any] = get_model_request_context()
+    elif isinstance(context, Mapping):
+        ctx = context
+    else:
+        ctx = {}
+
+    headers: dict[str, str] = {}
+    has_secret = isinstance(secret, str) and len(secret) > 0
+
+    session_id = _safe_attr_val(ctx.get("session_id") or ctx.get("sessionId"))
+    if session_id:
+        headers["x-session-id"] = session_id
+
+    actor_id = ctx.get("actor_id") or ctx.get("actorId")
+    if isinstance(actor_id, str) and actor_id.strip():
+        if not has_secret:
+            raise ValueError("Attribution secret is required when actor_id is present.")
+        headers["x-actor-hash"] = hash_attribution_actor(actor_id, secret)  # type: ignore[arg-type]
+
+    scope_id = ctx.get("scope_id") or ctx.get("scopeId")
+    if isinstance(scope_id, str) and scope_id.strip():
+        raw_scope = scope_id.strip()
+        if raw_scope.lower().startswith("personal:") or hash_all_scopes:
+            if not has_secret:
+                raise ValueError("Attribution secret is required to hash personal or private scope_id.")
+            headers["x-scope-hash"] = _hash_attribution_scope(raw_scope, secret)  # type: ignore[arg-type]
+        else:
+            safe_scope = _safe_attr_val(raw_scope)
+            if safe_scope:
+                headers["x-scope-id"] = safe_scope
+
+    origin = _safe_attr_val(ctx.get("origin"))
+    if origin:
+        headers["x-origin"] = origin
+
+    purpose_raw = ctx.get("purpose")
+    if isinstance(purpose_raw, str) and purpose_raw.strip():
+        purpose = purpose_raw.strip()
+        allowlist = {str(p) for p in allowed_purposes} if allowed_purposes is not None else MODEL_ATTRIBUTION_PURPOSES
+        if purpose in allowlist and _ATTRIBUTION_HEADER_VALUE_RE.fullmatch(purpose):
+            headers["x-purpose"] = purpose
+
+    return headers
+
+
+_MODEL_REQUEST_CONTEXT: contextvars.ContextVar[Mapping[str, Any]] = contextvars.ContextVar(
+    "krusch_model_request_context",
+    default=MappingProxyType({}),
+)
+
+
+@contextlib.contextmanager
+def with_model_request_context(context: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Context manager propagating model attribution context across sync/async call stacks."""
+    parent = dict(_MODEL_REQUEST_CONTEXT.get())
+    merged = MappingProxyType({**parent, **(dict(context) if isinstance(context, Mapping) else {})})
+    token = _MODEL_REQUEST_CONTEXT.set(merged)
+    try:
+        yield merged
+    finally:
+        _MODEL_REQUEST_CONTEXT.reset(token)
+
+
+def get_model_request_context() -> Mapping[str, Any]:
+    """Return the currently active model request attribution context."""
+    return _MODEL_REQUEST_CONTEXT.get()

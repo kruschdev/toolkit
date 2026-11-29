@@ -327,3 +327,144 @@ export declare function evaluateConditionalPathRetention(
 };
 
 export declare function createRawRagIndex(options?: RawRagIndexOptions): RawRagIndex;
+
+export interface HeterogeneousRecallEntry {
+    scope?: string;
+    provider?: string;
+    id?: string;
+    ref?: string;
+    claim?: string;
+    text: string;
+}
+
+export interface FuseHeterogeneousRecallOptions {
+    maxChars?: number;
+    labels?: ReadonlyMap<string, string> | Record<string, string> | null;
+    fenceLabel?: string;
+    includeAlsoSuffix?: boolean;
+}
+
+export interface FusedRecallFact {
+    scope: string;
+    provider: string;
+    id?: string;
+    text: string;
+    also: string[];
+}
+
+export interface FusedHeterogeneousRecallResult {
+    selected: FusedRecallFact[];
+    rendered: string;
+    totalChars: number;
+    droppedCount: number;
+}
+
+export interface ShownRecallItem {
+    scope: string;
+    provider: string;
+    id?: string;
+    hash: string;
+}
+
+export interface RecallDeltaSnapshot {
+    shown: ShownRecallItem[];
+}
+
+export interface RecallProviderOutcome {
+    scope: string;
+    provider?: string;
+    outcome: string;
+    code?: string;
+}
+
+export interface ComputeRecallDeltaOptions {
+    held?:
+        | ReadonlyMap<string, ReadonlyMap<string, string | { text: string }>>
+        | Record<string, Record<string, string | { text: string }>>
+        | null;
+    outcomes?: ReadonlyArray<RecallProviderOutcome>;
+    labels?: ReadonlyMap<string, string> | Record<string, string> | null;
+    fenceLabel?: string;
+}
+
+export interface RecallDeltaResult {
+    text: string;
+    snapshot: RecallDeltaSnapshot;
+    addedCount: number;
+    withdrawnByScope: Record<string, number>;
+    unauthorized: boolean;
+}
+
+export declare function escapeUntrustedPromptText(value: unknown): string;
+
+export declare function quoteUntrustedBlock(value: unknown, fenceLabel?: string): string;
+
+export declare function fuseHeterogeneousRecall(
+    entries?: ReadonlyArray<HeterogeneousRecallEntry>,
+    options?: FuseHeterogeneousRecallOptions
+): FusedHeterogeneousRecallResult;
+
+export declare function computeRecallDelta(
+    currentFacts?: ReadonlyArray<HeterogeneousRecallEntry>,
+    previousSnapshot?: RecallDeltaSnapshot | null,
+    options?: ComputeRecallDeltaOptions
+): RecallDeltaResult;
+
+export interface CorpusInformationIndex {
+    docCount: number;
+    defaultIdf: number;
+    default_idf?: number;
+    idf: Map<string, number> | Record<string, number>;
+}
+
+export interface CorpusInformationIndexOptions {
+    stopwords?: Set<string> | ReadonlyArray<string>;
+}
+
+export interface InformationTheoreticCandidateInput {
+    text?: string;
+    content?: string;
+    baseScore?: number;
+    base_score?: number;
+    rerankScore?: number;
+    rerank_score?: number;
+    score?: number;
+    denseScore?: number;
+    dense_score?: number;
+    similarity?: number;
+    channelScores?: ReadonlyArray<number>;
+    channel_scores?: ReadonlyArray<number>;
+    [key: string]: unknown;
+}
+
+export interface InformationTheoreticBreakdown {
+    corpusInfoGain: number;
+    poolInfoGain: number;
+    infoDensity: number;
+    signalConsensus: number;
+    denseSurprisal: number;
+}
+
+export interface InformationTheoreticRerankedCandidate extends InformationTheoreticCandidateInput {
+    infoRelevanceScore: number;
+    blendedScore: number;
+    infoBreakdown: InformationTheoreticBreakdown;
+}
+
+export interface InformationTheoreticRerankOptions {
+    corpusIndex?: CorpusInformationIndex;
+    infoWeight?: number;
+    topK?: number;
+    stopwords?: Set<string> | ReadonlyArray<string>;
+}
+
+export declare function buildCorpusInformationIndex(
+    documents?: ReadonlyArray<string | { text?: string; content?: string }>,
+    options?: CorpusInformationIndexOptions
+): CorpusInformationIndex;
+
+export declare function rerankWithInformationTheoreticRelevance<T extends InformationTheoreticCandidateInput>(
+    query: string,
+    candidates?: ReadonlyArray<T>,
+    options?: InformationTheoreticRerankOptions
+): Array<T & InformationTheoreticRerankedCandidate>;

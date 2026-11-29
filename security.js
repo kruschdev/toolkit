@@ -6,6 +6,9 @@
 
 import net from 'node:net';
 import dns from 'node:dns';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { okEnvelope, errorEnvelope } from './http.js';
 import { edgeErrorResponse } from './edge.js';
 
@@ -1752,4 +1755,882 @@ export async function readJsonWithTimeout(res, timeoutMs = 5_000) {
             clearTimeout(timer);
         }
     }
+}
+
+// ============================================================================
+// Harvested QM Security Primitives: Multi-Encoding Secret Masking,
+// Zero-Dependency HMAC Capability Tokens & Privacy-Preserving Attribution
+// ============================================================================
+
+/**
+ * Default non-secret environment variable keys skipped by `createSecretValueMasker`
+ * and `extractSecretEnv` so benign runtime flags are never redacted.
+ */
+export const DEFAULT_NON_SECRET_ENV_KEYS = Object.freeze(
+    new Set([
+        'PATH',
+        'HOME',
+        'USER',
+        'SHELL',
+        'PWD',
+        'OLDPWD',
+        'LANG',
+        'LC_ALL',
+        'TERM',
+        'TZ',
+        'NODE_ENV',
+        'HOSTNAME',
+        'AGENT_API_URL',
+        'MODEL_GATEWAY_URL',
+        'AWS_REGION',
+        'AWS_DEFAULT_REGION',
+        'PYTHONUNBUFFERED',
+        'NO_PROXY',
+        'no_proxy',
+        'NODE_USE_ENV_PROXY',
+        'GIT_HTTP_PROXY_AUTHMETHOD',
+    ])
+);
+
+const DEFAULT_MIN_MASKABLE_LENGTH = 8;
+
+function normalizeNonSecretSet(customKeys) {
+    if (customKeys === null) return new Set();
+    if (
+        customKeys &&
+        typeof customKeys !== 'string' &&
+        typeof /** @type {any} */ (customKeys)[Symbol.iterator] === 'function'
+    ) {
+        return new Set([...DEFAULT_NON_SECRET_ENV_KEYS, ...customKeys].map((k) => String(k)));
+    }
+    return DEFAULT_NON_SECRET_ENV_KEYS;
+}
+
+/**
+ * Extract secret-bearing entries from an environment map while stripping known
+ * non-secret runtime variables and honoring explicit `{ key, value, secret }` descriptors.
+ *
+ * @param {Record<string, unknown>|Map<string, unknown>|null|undefined} env
+ * @param {Array<{ key: string, value: string, secret?: boolean }>} [fields=[]]
+ * @param {{ nonSecretKeys?: Iterable<string>|null }} [options={}]
+ * @returns {Record<string, string>}
+ */
+export function extractSecretEnv(env, fields = [], options = {}) {
+    const nonSecrets = normalizeNonSecretSet(options?.nonSecretKeys);
+    /** @type {Record<string, string>} */
+    const rawMap = {};
+    if (env instanceof Map) {
+        for (const [k, v] of env.entries()) {
+            if (typeof v === 'string') rawMap[String(k)] = v;
+        }
+    } else if (env && typeof env === 'object') {
+        for (const [k, v] of Object.entries(env)) {
+            if (typeof v === 'string') rawMap[k] = v;
+        }
+    }
+
+    /** @type {Record<string, string>} */
+    const secrets = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+        if (!nonSecrets.has(k)) {
+            secrets[k] = v;
+        }
+    }
+
+    if (Array.isArray(fields)) {
+        const injected = fields.filter(
+            (f) => f && typeof f.key === 'string' && typeof f.value === 'string' && rawMap[f.key] === f.value
+        );
+        for (const field of injected) {
+            if (field.secret === false) {
+                delete secrets[field.key];
+            }
+        }
+        for (const field of injected) {
+            if (field.secret !== false) {
+                secrets[field.key] = field.value;
+            }
+        }
+    }
+
+    return secrets;
+}
+
+/**
+ * Build a zero-regex, longest-first secret value masker covering raw UTF-8,
+ * URI-encoded, form-encoded (`+`), unpadded `base64`, and unpadded `base64url`
+ * variants of every injected secret.
+ *
+ * Accepts either a `{ KEY: value }` env map, a `Map<string, string>`, a single secret
+ * string, or an iterable of raw secret strings.
+ *
+ * @param {Record<string, unknown>|Map<string, unknown>|Iterable<string>|string|null|undefined} envOrValues
+ * @param {object} [options={}]
+ * @param {number} [options.minLength=8] - Minimum secret length eligible for masking
+ * @param {Iterable<string>|null} [options.nonSecretKeys] - Extra non-secret env keys to ignore
+ * @param {string} [options.anonymousLabel='credential'] - Label used for nameless secret lists
+ * @returns {(text: unknown) => string}
+ */
+export function createSecretValueMasker(envOrValues, options = {}) {
+    const minLength =
+        typeof options?.minLength === 'number' && Number.isInteger(options.minLength) && options.minLength >= 1
+            ? options.minLength
+            : DEFAULT_MIN_MASKABLE_LENGTH;
+    const nonSecrets = normalizeNonSecretSet(options?.nonSecretKeys);
+    const anonLabel =
+        typeof options?.anonymousLabel === 'string' && options.anonymousLabel.trim()
+            ? options.anonymousLabel.trim()
+            : 'credential';
+
+    /** @type {Array<{ key: string, value: string }>} */
+    const pairs = [];
+    if (typeof envOrValues === 'string') {
+        if (envOrValues.length >= minLength) {
+            pairs.push({ key: anonLabel, value: envOrValues });
+        }
+    } else if (envOrValues instanceof Map) {
+        for (const [k, v] of envOrValues.entries()) {
+            const key = String(k);
+            if (!nonSecrets.has(key) && typeof v === 'string' && v.length >= minLength) {
+                pairs.push({ key, value: v });
+            }
+        }
+    } else if (envOrValues && typeof envOrValues[Symbol.iterator] === 'function') {
+        for (const v of envOrValues) {
+            if (typeof v === 'string' && v.length >= minLength) {
+                pairs.push({ key: anonLabel, value: v });
+            }
+        }
+    } else if (envOrValues && typeof envOrValues === 'object') {
+        for (const [key, v] of Object.entries(envOrValues)) {
+            if (!nonSecrets.has(key) && typeof v === 'string' && v.length >= minLength) {
+                pairs.push({ key, value: v });
+            }
+        }
+    }
+
+    const sanitizeLabel = (raw) => {
+        const cleaned = String(raw ?? '').replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^_+|_+$/g, '');
+        return cleaned || 'credential';
+    };
+
+    /** @type {Map<string, string>} */
+    const variantMap = new Map();
+    const registerVariant = (needle, label) => {
+        if (typeof needle === 'string' && needle.length >= minLength && !variantMap.has(needle)) {
+            variantMap.set(needle, label);
+        }
+    };
+
+    for (const { key, value } of pairs) {
+        const safeLabel = sanitizeLabel(key);
+        registerVariant(value, safeLabel);
+        const uri = encodeURIComponent(value);
+        if (uri !== value) {
+            registerVariant(uri, safeLabel);
+        }
+        const formEncoded = new URLSearchParams([['', value]]).toString().slice(1);
+        if (formEncoded !== value) {
+            registerVariant(formEncoded, safeLabel);
+        }
+        const jsonEscaped = JSON.stringify(value).slice(1, -1);
+        if (jsonEscaped !== value) {
+            registerVariant(jsonEscaped, safeLabel);
+        }
+        const buf = Buffer.from(value, 'utf8');
+        const b64 = buf.toString('base64').replace(/=+$/, '');
+        const b64url = buf.toString('base64url');
+        registerVariant(b64, safeLabel);
+        registerVariant(b64url, safeLabel);
+    }
+
+    if (variantMap.size === 0) {
+        return (text) => (text === null || text === undefined ? '' : String(text));
+    }
+
+    const variants = [...variantMap.entries()]
+        .map(([needle, label]) => ({ needle, label }))
+        .sort((a, b) => b.needle.length - a.needle.length);
+
+    return function maskSecretText(text) {
+        if (text === null || text === undefined) return '';
+        const out = String(text);
+        if (out.length < minLength) return out;
+
+        // Single-pass interval scan with overlapping-span merging so emitted <redacted:...>
+        // tags are never re-scanned and overlapping secrets never leak unmasked tails
+        /** @type {Array<{ start: number, end: number, label: string }>} */
+        const matches = [];
+        for (const { needle, label } of variants) {
+            let idx = out.indexOf(needle);
+            while (idx !== -1) {
+                matches.push({ start: idx, end: idx + needle.length, label });
+                idx = out.indexOf(needle, idx + 1);
+            }
+        }
+        if (matches.length === 0) return out;
+
+        matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+        /** @type {Array<{ start: number, end: number, labels: string[] }>} */
+        const merged = [];
+        for (const m of matches) {
+            const last = merged[merged.length - 1];
+            if (!last || m.start >= last.end) {
+                merged.push({ start: m.start, end: m.end, labels: [m.label] });
+            } else {
+                if (m.end > last.end) {
+                    last.end = m.end;
+                    if (!last.labels.includes(m.label)) last.labels.push(m.label);
+                }
+            }
+        }
+
+        const parts = [];
+        let cursor = 0;
+        for (const span of merged) {
+            if (span.start > cursor) parts.push(out.slice(cursor, span.start));
+            parts.push(`<redacted:${span.labels.join('+')}>`);
+            cursor = span.end;
+        }
+        if (cursor < out.length) parts.push(out.slice(cursor));
+        return parts.join('');
+    };
+}
+
+/**
+ * Execution error wrapper that scrubs `message`, `stack`, `name`, and string `code`
+ * through a secret masker (including cross-realm Error-like objects).
+ */
+export class MaskedExecutionError extends Error {
+    /**
+     * @param {unknown} original - Underlying error or thrown value
+     * @param {(text: unknown) => string} mask - Secret masker function
+     * @param {string} [message] - Optional override message (also masked)
+     */
+    constructor(original, mask, message) {
+        const applyMask = typeof mask === 'function' ? mask : (t) => String(t ?? '');
+        const isObj = original !== null && typeof original === 'object';
+        const origMsg = isObj && typeof /** @type {any} */ (original).message === 'string'
+            ? /** @type {any} */ (original).message
+            : null;
+        const rawMessage =
+            message !== undefined
+                ? String(message)
+                : origMsg !== null
+                    ? origMsg
+                    : String(original ?? 'Execution failed');
+        super(applyMask(rawMessage));
+        const origName = isObj && typeof /** @type {any} */ (original).name === 'string' && /** @type {any} */ (original).name
+            ? /** @type {any} */ (original).name
+            : 'Error';
+        this.name = applyMask(origName);
+        const rawCode = isObj && 'code' in /** @type {any} */ (original) ? /** @type {any} */ (original).code : undefined;
+        this.code = typeof rawCode === 'string' ? applyMask(rawCode) : rawCode;
+        const origStack = isObj && typeof /** @type {any} */ (original).stack === 'string'
+            ? /** @type {any} */ (original).stack
+            : null;
+        if (origStack !== null) {
+            this.stack = applyMask(origStack);
+        } else if (typeof this.stack === 'string') {
+            this.stack = applyMask(this.stack);
+        }
+    }
+}
+
+/**
+ * Actions that are strictly portal-only (human-interactive UI) and physically forbidden
+ * inside agent-minted capability tokens to prevent prompt-injected privilege escalation.
+ */
+export const PORTAL_ONLY_ACTIONS = Object.freeze(
+    new Set(['admin_grant', 'impersonate', 'approve_command'])
+);
+
+/**
+ * Canonical model/proxy attribution purposes for spend and telemetry accounting.
+ */
+export const MODEL_ATTRIBUTION_PURPOSES = Object.freeze(
+    new Set([
+        'turn',
+        'detect',
+        'compaction',
+        'title',
+        'judge',
+        'ambient_judge',
+        'approval_summary',
+        'security_screen',
+        'memory_capture',
+        'memory_classification',
+        'embedding',
+        'decision',
+        'browser',
+        'probe',
+        'sandbox',
+    ])
+);
+
+const CAPABILITY_MAX_CLAIMS_BYTES = 1024 * 1024; // 1 MiB hard cap
+const CAPABILITY_COMPRESS_THRESHOLD_BYTES = 4096;
+const CAPABILITY_MAX_TOKEN_BYTES = 1536 * 1024; // 1.5 MiB envelope cap
+const CAPABILITY_TOKEN_TYP = 'krusch-cap+jwt';
+const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const ATTRIBUTION_HEADER_VALUE_RE = /^[\x21-\x7e]{1,256}$/;
+const RESERVED_ATTRIBUTION_HEADERS = Object.freeze(
+    new Set([
+        'x-actor-hash',
+        'x-scope-hash',
+        'x-scope-id',
+        'x-session-id',
+        'x-origin',
+        'x-purpose',
+        'x-qm-actor',
+        'x-qm-scope',
+        'x-qm-session-id',
+        'x-qm-origin',
+        'x-qm-purpose',
+    ])
+);
+
+function deriveCapabilitySigningKey(secret) {
+    return crypto.createHmac('sha256', secret).update('krusch-capability-token:v1').digest();
+}
+
+function decodeBase64UrlStrict(encoded) {
+    if (
+        typeof encoded !== 'string' ||
+        encoded.length === 0 ||
+        encoded.length % 4 === 1 ||
+        !STRICT_BASE64URL_RE.test(encoded)
+    ) {
+        return null;
+    }
+    const buf = Buffer.from(encoded, 'base64url');
+    if (buf.toString('base64url') !== encoded) {
+        return null;
+    }
+    return buf;
+}
+
+/**
+ * Derive a deterministic 8-character base64url key identifier (`kid`) from a signing secret
+ * without exposing raw secret bytes.
+ *
+ * @param {string} secret
+ * @returns {string}
+ */
+export function deriveSigningKeyId(secret) {
+    if (typeof secret !== 'string' || secret.length === 0) {
+        throw new TypeError('deriveSigningKeyId requires a non-empty secret string.');
+    }
+    return crypto
+        .createHmac('sha256', secret)
+        .update('krusch-signing-key-id')
+        .digest('base64url')
+        .slice(0, 8);
+}
+
+function constantTimeBufferEqual(a, b) {
+    if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b) || a.length === 0 || a.length !== b.length) {
+        return false;
+    }
+    return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Narrow capability claims once at token-mint time:
+ * - Whenever `internalAudience !== true`, strips any truthy `personAuthority` (`false`).
+ * - Rejects non-array `actions`/`capabilities` fail-closed, validates string entries,
+ *   strips any case-insensitive `PORTAL_ONLY_ACTIONS`, and canonicalizes trimmed entries.
+ * Never mutates the caller's object.
+ *
+ * @param {Record<string, any>} claims
+ * @returns {{ claims: Record<string, any>, strippedPortalActions: string[], authorityNarrowed: boolean }}
+ */
+export function narrowCapabilityAuthority(claims) {
+    if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+        throw new TypeError('narrowCapabilityAuthority requires a claims object.');
+    }
+    const copy = { ...claims };
+    let authorityNarrowed = false;
+    /** @type {string[]} */
+    const strippedPortalActions = [];
+
+    if (copy.internalAudience !== true && Boolean(copy.personAuthority)) {
+        copy.personAuthority = false;
+        authorityNarrowed = true;
+    }
+
+    for (const field of ['actions', 'capabilities']) {
+        if (copy[field] === undefined || copy[field] === null) continue;
+        if (!Array.isArray(copy[field])) {
+            throw new TypeError(`Capability claim "${field}" must be an array of strings.`);
+        }
+        const kept = [];
+        for (const entry of copy[field]) {
+            if (typeof entry !== 'string') {
+                throw new TypeError(`Capability claim "${field}" entries must be strings.`);
+            }
+            const name = entry.trim();
+            if (!name) continue;
+            if (PORTAL_ONLY_ACTIONS.has(name.toLowerCase())) {
+                strippedPortalActions.push(name.toLowerCase());
+            } else {
+                kept.push(name);
+            }
+        }
+        copy[field] = kept;
+    }
+
+    return {
+        claims: copy,
+        strippedPortalActions: [...new Set(strippedPortalActions)],
+        authorityNarrowed,
+    };
+}
+
+/**
+ * Mint a compact, zero-dependency HS256 capability token with domain-separated HMAC subkey,
+ * explicit `typ: 'krusch-cap+jwt'`, key-ID (`kid`) header, optional raw-DEFLATE compression
+ * above threshold, audience-narrowed authority, and fail-closed portal-only action rejection.
+ *
+ * @param {Record<string, any>} claims
+ * @param {string} secret
+ * @param {object} [options={}]
+ * @returns {string} Compact `header.payload.signature` token
+ */
+export function mintCapabilityToken(claims, secret, options = {}) {
+    if (typeof secret !== 'string' || secret.length === 0) {
+        throw new TypeError('mintCapabilityToken requires a non-empty secret.');
+    }
+    if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+        throw new TypeError('mintCapabilityToken requires a claims object.');
+    }
+
+    const rejectPortalOnly = options?.rejectPortalOnlyActions !== false;
+    const { claims: narrowed, strippedPortalActions } = narrowCapabilityAuthority(claims);
+    if (rejectPortalOnly && strippedPortalActions.length > 0) {
+        const err = new Error(
+            `Portal-only actions cannot be granted in a capability token: ${strippedPortalActions.join(', ')}`
+        );
+        /** @type {any} */ (err).code = 'PORTAL_ONLY_ACTION_FORBIDDEN';
+        throw err;
+    }
+
+    let nowMs = Date.now();
+    if (options?.nowMs !== undefined) {
+        if (typeof options.nowMs !== 'number' || !Number.isFinite(options.nowMs) || options.nowMs < 0) {
+            throw new TypeError('Capability token nowMs must be a non-negative finite number.');
+        }
+        nowMs = options.nowMs;
+    }
+    const allowNonExpiring = options?.allowNonExpiring === true;
+    let ttlMs = 3_600_000;
+    if (options?.ttlMs !== undefined) {
+        if (typeof options.ttlMs !== 'number' || !Number.isFinite(options.ttlMs) || options.ttlMs < 0) {
+            throw new RangeError('Capability token ttlMs must be a non-negative finite number.');
+        }
+        ttlMs = options.ttlMs;
+    }
+
+    let exp = narrowed.exp;
+    if (exp === undefined || exp === null) {
+        if (ttlMs === 0) {
+            if (!allowNonExpiring) {
+                throw new Error('Non-expiring capability tokens require allowNonExpiring: true.');
+            }
+            exp = 0;
+        } else {
+            exp = Math.floor((nowMs + ttlMs) / 1000);
+        }
+    } else if (typeof exp !== 'number' || !Number.isFinite(exp) || exp < 0) {
+        throw new TypeError('Capability token exp must be a non-negative finite number.');
+    } else if (exp === 0 && !allowNonExpiring) {
+        throw new Error('Non-expiring capability tokens (exp: 0) require allowNonExpiring: true.');
+    }
+
+    if (narrowed.nbf !== undefined && narrowed.nbf !== null) {
+        if (typeof narrowed.nbf !== 'number' || !Number.isFinite(narrowed.nbf) || narrowed.nbf < 0) {
+            throw new TypeError('Capability token nbf must be a non-negative finite number.');
+        }
+    }
+
+    const payloadObj = {
+        ...narrowed,
+        iat: narrowed.iat ?? Math.floor(nowMs / 1000),
+        exp,
+    };
+
+    const maxClaimsBytes =
+        typeof options?.maxClaimsBytes === 'number' && options.maxClaimsBytes > 0
+            ? Math.min(CAPABILITY_MAX_CLAIMS_BYTES, Math.floor(options.maxClaimsBytes))
+            : CAPABILITY_MAX_CLAIMS_BYTES;
+
+    const rawBytes = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+    if (rawBytes.length > maxClaimsBytes) {
+        const err = new Error(`Capability claims (${rawBytes.length} bytes) exceed ${maxClaimsBytes}-byte limit.`);
+        /** @type {any} */ (err).code = 'CAPABILITY_CLAIMS_TOO_LARGE';
+        throw err;
+    }
+
+    const compressThreshold =
+        typeof options?.compressThresholdBytes === 'number' && options.compressThresholdBytes >= 0
+            ? Math.floor(options.compressThresholdBytes)
+            : CAPABILITY_COMPRESS_THRESHOLD_BYTES;
+    const shouldCompress = options?.compress === true && rawBytes.length > compressThreshold;
+
+    const header = {
+        alg: 'HS256',
+        typ: CAPABILITY_TOKEN_TYP,
+        kid: deriveSigningKeyId(secret),
+        ...(shouldCompress ? { zip: 'DEF' } : {}),
+    };
+
+    const bodyBytes = shouldCompress ? zlib.deflateRawSync(rawBytes) : rawBytes;
+    const headerB64 = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+    const payloadB64 = bodyBytes.toString('base64url');
+    const signingInput = `${headerB64}.${payloadB64}`;
+    const signingKey = deriveCapabilitySigningKey(secret);
+    const sigB64 = crypto.createHmac('sha256', signingKey).update(signingInput).digest('base64url');
+    return `${signingInput}.${sigB64}`;
+}
+
+/**
+ * Verify a compact HS256 capability token fail-closed:
+ * - Enforces canonical base64url on all 3 segments (zero signature malleability)
+ * - Enforces `typ === 'krusch-cap+jwt'` and domain-separated HMAC subkey (no JWT confusion)
+ * - Evaluates all rotated candidate secrets in constant time without early exit
+ * - Verifies HMAC-SHA256 **before** inflating compressed payloads (zip-bomb immune)
+ * - Enforces `exp`, `nbf`, `expectedAudience` (including empty string), `personAuthority`,
+ *   and portal-only action walls without throwing on untrusted inputs
+ *
+ * @param {unknown} token
+ * @param {string|string[]} secretOrSecrets
+ * @param {object} [options={}]
+ * @returns {{ ok: boolean, claims: Record<string, any>|null, kid: string|null, compressed: boolean, error: string|null }}
+ */
+export function verifyCapabilityToken(token, secretOrSecrets, options = {}) {
+    const fail = (error, kid = null, compressed = false) => ({
+        ok: false,
+        claims: null,
+        kid,
+        compressed,
+        error,
+    });
+
+    if (typeof token !== 'string' || token.length === 0 || token.length > CAPABILITY_MAX_TOKEN_BYTES) {
+        return fail('INVALID_TOKEN_FORMAT');
+    }
+    if (/[\s\x00]/.test(token)) {
+        return fail('INVALID_TOKEN_FORMAT');
+    }
+
+    let rawSecretList = [];
+    if (typeof secretOrSecrets === 'string') {
+        rawSecretList = [secretOrSecrets];
+    } else if (Array.isArray(secretOrSecrets)) {
+        rawSecretList = secretOrSecrets;
+    } else {
+        return fail('MISSING_VERIFY_SECRET');
+    }
+    const secrets = rawSecretList.filter((s) => typeof s === 'string' && s.length > 0);
+    if (secrets.length === 0) {
+        return fail('MISSING_VERIFY_SECRET');
+    }
+
+    if (options?.nowMs !== undefined && (typeof options.nowMs !== 'number' || !Number.isFinite(options.nowMs) || options.nowMs < 0)) {
+        return fail('INVALID_CLOCK_OPTIONS');
+    }
+    if (
+        options?.clockSkewSeconds !== undefined &&
+        (typeof options.clockSkewSeconds !== 'number' || !Number.isFinite(options.clockSkewSeconds) || options.clockSkewSeconds < 0)
+    ) {
+        return fail('INVALID_CLOCK_OPTIONS');
+    }
+
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+        return fail('INVALID_TOKEN_FORMAT');
+    }
+    const [headerB64, payloadB64, sigB64] = parts;
+
+    const headerBuf = decodeBase64UrlStrict(headerB64);
+    const rawPayload = decodeBase64UrlStrict(payloadB64);
+    const receivedSig = decodeBase64UrlStrict(sigB64);
+    if (!headerBuf || !rawPayload || !receivedSig) {
+        return fail('INVALID_TOKEN_FORMAT');
+    }
+
+    let header;
+    try {
+        header = JSON.parse(headerBuf.toString('utf8'));
+    } catch {
+        return fail('MALFORMED_HEADER');
+    }
+    if (!header || typeof header !== 'object' || Array.isArray(header)) {
+        return fail('MALFORMED_HEADER');
+    }
+    if (header.alg !== 'HS256') {
+        return fail('UNSUPPORTED_ALGORITHM');
+    }
+    if (header.typ !== CAPABILITY_TOKEN_TYP) {
+        return fail('INVALID_TOKEN_TYPE');
+    }
+    if (header.zip !== undefined && header.zip !== 'DEF') {
+        return fail('UNSUPPORTED_COMPRESSION');
+    }
+
+    const kid = typeof header.kid === 'string' && header.kid.length > 0 ? header.kid : null;
+    const compressed = header.zip === 'DEF';
+
+    if (receivedSig.length !== 32) {
+        return fail('INVALID_SIGNATURE', kid, compressed);
+    }
+
+    // Constant-time evaluation across all candidate secrets (no key-slot timing early exit)
+    const signingInput = `${headerB64}.${payloadB64}`;
+    let matchedBits = 0;
+    for (const secret of secrets) {
+        const expectedSig = crypto
+            .createHmac('sha256', deriveCapabilitySigningKey(secret))
+            .update(signingInput)
+            .digest();
+        matchedBits |= Number(constantTimeBufferEqual(receivedSig, expectedSig));
+    }
+    if (matchedBits === 0) {
+        return fail('INVALID_SIGNATURE', kid, compressed);
+    }
+
+    // Authenticate-before-inflate: only decode/decompress after signature is verified
+    const maxClaimsBytes =
+        typeof options?.maxClaimsBytes === 'number' && Number.isFinite(options.maxClaimsBytes) && options.maxClaimsBytes > 0
+            ? Math.min(CAPABILITY_MAX_CLAIMS_BYTES, Math.floor(options.maxClaimsBytes))
+            : CAPABILITY_MAX_CLAIMS_BYTES;
+
+    let payloadBytes;
+    try {
+        if (compressed) {
+            const inflated = zlib.inflateRawSync(rawPayload, { maxOutputLength: maxClaimsBytes, info: true });
+            if (inflated.engine.bytesWritten !== rawPayload.length) {
+                return fail('DECOMPRESS_FAILED', kid, compressed);
+            }
+            payloadBytes = inflated.buffer;
+        } else {
+            if (rawPayload.length > maxClaimsBytes) {
+                return fail('CLAIMS_TOO_LARGE', kid, compressed);
+            }
+            payloadBytes = rawPayload;
+        }
+    } catch (err) {
+        const code = err && typeof err === 'object' && 'code' in err ? /** @type {any} */ (err).code : '';
+        if (code === 'ERR_BUFFER_TOO_LARGE') {
+            return fail('CLAIMS_TOO_LARGE', kid, compressed);
+        }
+        return fail('DECOMPRESS_FAILED', kid, compressed);
+    }
+
+    let claims;
+    try {
+        claims = JSON.parse(payloadBytes.toString('utf8'));
+    } catch {
+        return fail('MALFORMED_CLAIMS', kid, compressed);
+    }
+    if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+        return fail('MALFORMED_CLAIMS', kid, compressed);
+    }
+
+    // Expiry & Not-Before checks
+    const allowNonExpiring = options?.allowNonExpiring === true;
+    const nowSec = Math.floor((options?.nowMs !== undefined ? options.nowMs : Date.now()) / 1000);
+    const skewSec = options?.clockSkewSeconds ?? 0;
+
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp < 0) {
+        return fail('INVALID_EXPIRY', kid, compressed);
+    }
+    if (claims.exp === 0) {
+        if (!allowNonExpiring) {
+            return fail('NON_EXPIRING_FORBIDDEN', kid, compressed);
+        }
+    } else if (nowSec > claims.exp + skewSec) {
+        return fail('TOKEN_EXPIRED', kid, compressed);
+    }
+
+    if (claims.nbf !== undefined && claims.nbf !== null) {
+        if (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf) || claims.nbf < 0) {
+            return fail('INVALID_NBF', kid, compressed);
+        }
+        if (nowSec + skewSec < claims.nbf) {
+            return fail('TOKEN_NOT_YET_VALID', kid, compressed);
+        }
+    }
+
+    // Audience check (fails closed even on empty string expectedAudience)
+    if (options?.expectedAudience !== undefined && options?.expectedAudience !== null) {
+        const expectedAud = options.expectedAudience;
+        if (typeof expectedAud !== 'string' || expectedAud.length === 0) {
+            return fail('AUDIENCE_MISMATCH', kid, compressed);
+        }
+        const aud = claims.aud;
+        const audMatches = Array.isArray(aud)
+            ? aud.includes(expectedAud)
+            : aud === expectedAud;
+        if (!audMatches) {
+            return fail('AUDIENCE_MISMATCH', kid, compressed);
+        }
+    }
+
+    // Audience-narrowed personAuthority invariant
+    if (claims.internalAudience !== true && Boolean(claims.personAuthority)) {
+        return fail('PERSON_AUTHORITY_AUDIENCE_VIOLATION', kid, compressed);
+    }
+
+    // Portal-only wall enforcement (rejects non-array shapes and case-insensitive matches)
+    if (options?.rejectPortalOnlyActions !== false) {
+        for (const field of ['actions', 'capabilities']) {
+            if (claims[field] === undefined || claims[field] === null) continue;
+            if (!Array.isArray(claims[field])) {
+                return fail('INVALID_ACTIONS_SHAPE', kid, compressed);
+            }
+            for (const action of claims[field]) {
+                if (typeof action !== 'string') {
+                    return fail('INVALID_ACTIONS_SHAPE', kid, compressed);
+                }
+                if (PORTAL_ONLY_ACTIONS.has(action.trim().toLowerCase())) {
+                    return fail('PORTAL_ONLY_ACTION_FORBIDDEN', kid, compressed);
+                }
+            }
+        }
+    }
+
+    return { ok: true, claims, kid, compressed, error: null };
+}
+
+/**
+ * Compute a domain-separated, privacy-preserving 32-hex-character HMAC-SHA256 hash of a
+ * principal/actor ID so downstream model gateways can attribute spend without seeing raw identities.
+ *
+ * @param {string} principalId
+ * @param {string} secret
+ * @returns {string}
+ */
+export function hashAttributionActor(principalId, secret) {
+    if (typeof principalId !== 'string' || !principalId.trim()) {
+        throw new TypeError('hashAttributionActor requires a non-empty principalId.');
+    }
+    if (typeof secret !== 'string' || secret.length === 0) {
+        throw new TypeError('hashAttributionActor requires a non-empty secret.');
+    }
+    return crypto
+        .createHmac('sha256', secret)
+        .update(`krusch-attr-actor:v1:${principalId.trim()}`)
+        .digest('hex')
+        .slice(0, 32);
+}
+
+function hashAttributionScope(scopeId, secret) {
+    return crypto
+        .createHmac('sha256', secret)
+        .update(`krusch-attr-scope:v1:${scopeId.trim()}`)
+        .digest('hex')
+        .slice(0, 32);
+}
+
+function safeAttributionHeaderValue(value) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!ATTRIBUTION_HEADER_VALUE_RE.test(trimmed)) return null;
+    return trimmed;
+}
+
+/**
+ * Build privacy-preserving model/proxy attribution headers (`x-actor-hash`, `x-scope-hash`,
+ * `x-scope-id`, `x-session-id`, `x-origin`, `x-purpose`) for local routers and gateways.
+ * - Defaults `context` to active `withModelRequestContext()` when omitted.
+ * - Throws if `actorId` or a personal/hashed scope is supplied without a `secret`.
+ * - Never emits unhashed plaintext under `x-scope-hash` (unhashed public scopes use `x-scope-id`).
+ *
+ * @param {object|null|undefined} context
+ * @param {string|null|undefined} secret - HMAC key for hashing actor/personal scopes
+ * @param {object} [options={}]
+ * @returns {Record<string, string>}
+ */
+export function buildModelAttributionHeaders(context = undefined, secret = null, options = {}) {
+    if (typeof options?.apiKeyHeader === 'string' && options.apiKeyHeader.trim()) {
+        if (RESERVED_ATTRIBUTION_HEADERS.has(options.apiKeyHeader.trim().toLowerCase())) {
+            throw new Error(`apiKeyHeader "${options.apiKeyHeader}" collides with a reserved attribution header.`);
+        }
+    }
+
+    const effectiveCtx =
+        context === undefined || context === null
+            ? getModelRequestContext()
+            : typeof context === 'object'
+                ? context
+                : {};
+
+    /** @type {Record<string, string>} */
+    const headers = {};
+    const hasSecret = typeof secret === 'string' && secret.length > 0;
+
+    const sessionId = safeAttributionHeaderValue(effectiveCtx?.sessionId);
+    if (sessionId) headers['x-session-id'] = sessionId;
+
+    if (typeof effectiveCtx?.actorId === 'string' && effectiveCtx.actorId.trim()) {
+        if (!hasSecret) {
+            throw new Error('Attribution secret is required when actorId is present.');
+        }
+        headers['x-actor-hash'] = hashAttributionActor(effectiveCtx.actorId, secret);
+    }
+
+    if (typeof effectiveCtx?.scopeId === 'string' && effectiveCtx.scopeId.trim()) {
+        const rawScope = effectiveCtx.scopeId.trim();
+        const isPersonal = rawScope.toLowerCase().startsWith('personal:');
+        if (isPersonal || options?.hashAllScopes === true) {
+            if (!hasSecret) {
+                throw new Error('Attribution secret is required to hash personal or private scopeId.');
+            }
+            headers['x-scope-hash'] = hashAttributionScope(rawScope, secret);
+        } else {
+            const safeScope = safeAttributionHeaderValue(rawScope);
+            if (safeScope) headers['x-scope-id'] = safeScope;
+        }
+    }
+
+    const origin = safeAttributionHeaderValue(effectiveCtx?.origin);
+    if (origin) headers['x-origin'] = origin;
+
+    if (typeof effectiveCtx?.purpose === 'string' && effectiveCtx.purpose.trim()) {
+        const purpose = effectiveCtx.purpose.trim();
+        const allowlist = options?.allowedPurposes
+            ? new Set([...options.allowedPurposes].map((p) => String(p)))
+            : MODEL_ATTRIBUTION_PURPOSES;
+        if (allowlist.has(purpose) && ATTRIBUTION_HEADER_VALUE_RE.test(purpose)) {
+            headers['x-purpose'] = purpose;
+        }
+    }
+
+    return headers;
+}
+
+const modelRequestContextStorage = new AsyncLocalStorage();
+
+/**
+ * Execute `fn` inside an async-propagated model request attribution context.
+ *
+ * @template T
+ * @param {{ sessionId?: string, actorId?: string, scopeId?: string, origin?: string, purpose?: string }} context
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function withModelRequestContext(context, fn) {
+    const parent = modelRequestContextStorage.getStore() ?? {};
+    const merged = Object.freeze({ ...parent, ...(context && typeof context === 'object' ? context : {}) });
+    return modelRequestContextStorage.run(merged, fn);
+}
+
+/**
+ * Retrieve the active async-propagated model request attribution context (empty object when unset).
+ *
+ * @returns {{ sessionId?: string, actorId?: string, scopeId?: string, origin?: string, purpose?: string }}
+ */
+export function getModelRequestContext() {
+    return modelRequestContextStorage.getStore() ?? {};
 }

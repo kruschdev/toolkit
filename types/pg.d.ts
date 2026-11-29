@@ -61,12 +61,50 @@ export interface PgVectorSearchOptions {
     expectedDims?: number;
 }
 
+export interface SafeReadOnlySqlOptions {
+    allowedTables?: readonly string[] | ReadonlySet<string> | null;
+    maxRows?: number | null;
+    requireSelectOrWith?: boolean;
+    allowedPgFunctions?: readonly string[] | ReadonlySet<string> | null;
+    defaultSchema?: string | null;
+    maxParamIndex?: number | null;
+}
+
+export interface ExecuteReadOnlySqlOptions extends SafeReadOnlySqlOptions {
+    params?: unknown[];
+    timeoutMs?: number;
+}
+
+export interface ExecuteReadOnlySqlData<TRow = Record<string, any>> {
+    sql: string;
+    rows: TRow[];
+    rowCount: number;
+    truncated: boolean;
+}
+
+export declare const DEFAULT_ALLOWED_PG_FUNCTIONS: readonly string[];
+
 export declare function assertSafePgIdentifier(name: string, label?: string): string;
 
 export declare function assertSafeWhereClause(
     whereSql: string,
     options?: { maxParamIndex?: number | null }
 ): string;
+
+export declare function assertSafeReadOnlySql(
+    sql: string,
+    options?: SafeReadOnlySqlOptions
+): string;
+
+export declare function executeReadOnlySql<TRow = Record<string, any>>(
+    pgWrapper: {
+        query: (sql: string, params?: unknown[]) => Promise<any>;
+        withTransaction?: <TResult>(fn: (client: PgQueryableClient) => Promise<TResult> | TResult) => Promise<TResult>;
+        connect?: () => Promise<PgQueryableClient>;
+    },
+    sql: string,
+    options?: ExecuteReadOnlySqlOptions
+): Promise<OkEnvelope<ExecuteReadOnlySqlData<TRow>> & { tool: 'pg.readOnlyQuery' }>;
 
 export declare function buildPgConnectionString(dbConfig?: PgConnectionConfig | string): string;
 

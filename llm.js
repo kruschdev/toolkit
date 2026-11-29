@@ -10,6 +10,7 @@
 import { parseAIJson } from './json-parse.js';
 import { Agent, setGlobalDispatcher } from 'undici';
 import { startSpan, endSpan } from './tracing.js';
+import { recoverRejectedOptionalField } from './inference-guard.js';
 import {
     THREE_CHAIR_BANDIT_TIERS,
     createTierCircuitBreaker,
@@ -776,27 +777,52 @@ async function chatOpenAICompat(systemPrompt, userMessage, config, options = {})
         return m;
     });
 
-    const res = await fetch(url, {
-        method: 'POST',
-        signal: buildRequestSignal(timeoutMs, options.signal),
-        headers,
-        body: JSON.stringify({
-            model: config.model,
-            messages: processedMessages,
-            stream: false,
-            temperature: config.temperature,
-            max_tokens: config.maxTokens,
-            tools: config.tools,
-            ...(config.provider === 'ollama' ? { keep_alive: -1 } : {}),
-            response_format: config.responseSchema
-                ? { type: 'json_schema', json_schema: { name: 'output', strict: true, schema: config.responseSchema } }
-                : (config.format === 'json' ? { type: 'json_object' } : undefined)
-        }),
-    });
+    const requestPayload = {
+        model: config.model,
+        messages: processedMessages,
+        stream: false,
+        temperature: config.temperature,
+        max_tokens: config.maxTokens,
+        ...(config.tools !== undefined ? { tools: config.tools } : {}),
+        ...(config.provider === 'ollama' ? { keep_alive: -1 } : {}),
+    };
+    const responseFormat = config.responseSchema
+        ? { type: 'json_schema', json_schema: { name: 'output', strict: true, schema: config.responseSchema } }
+        : (config.format === 'json' ? { type: 'json_object' } : undefined);
+    if (responseFormat !== undefined) {
+        requestPayload.response_format = responseFormat;
+    }
+
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const sendRequest = (payload) =>
+        fetchImpl(url, {
+            method: 'POST',
+            signal: buildRequestSignal(timeoutMs, options.signal),
+            headers,
+            body: JSON.stringify(payload),
+        });
+
+    let res = await sendRequest(requestPayload);
 
     if (!res.ok) {
         const err = await res.text();
-        throw new Error(`${config.provider} API ${res.status}: ${err}`);
+        if ((res.status === 400 || res.status === 422) && options.retryRejectedField !== false) {
+            const recovered = recoverRejectedOptionalField(err, requestPayload);
+            if (recovered) {
+                console.warn(
+                    `[LLM] ${config.provider} rejected optional field "${recovered.field}" (HTTP ${res.status}); retrying once without it.`
+                );
+                res = await sendRequest(recovered.body);
+                if (!res.ok) {
+                    const retryErr = await res.text();
+                    throw new Error(`${config.provider} API ${res.status}: ${retryErr}`);
+                }
+            } else {
+                throw new Error(`${config.provider} API ${res.status}: ${err}`);
+            }
+        } else {
+            throw new Error(`${config.provider} API ${res.status}: ${err}`);
+        }
     }
 
     const data = await res.json();

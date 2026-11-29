@@ -127,3 +127,16 @@ export declare function createMcpServer(
     toolHandler?: McpToolHandler,
     options?: CreateMcpServerOptions
 ): Promise<any>;
+
+export interface DefineReadinessMcpToolOptions {
+    name?: string;
+    title?: string;
+    description?: string;
+    inputSchema?: McpInputSchema;
+    annotations?: Partial<McpToolAnnotations>;
+    [key: string]: unknown;
+}
+
+export declare function defineReadinessMcpTool(
+    options?: DefineReadinessMcpToolOptions
+): McpToolDefinition;

@@ -9,6 +9,7 @@ from krusch_toolkit import (
     assemble_reader_evidence,
     audit_mutation_stream,
     audit_rag_baseline_config,
+    build_corpus_information_index,
     build_qwen_reranker_prompt,
     chunk_conversation_windows,
     create_raw_rag_index,
@@ -17,6 +18,7 @@ from krusch_toolkit import (
     evaluate_coverage_and_utilization,
     normalize_append_only_write_op,
     rerank_candidate_windows,
+    rerank_with_information_theoretic_relevance,
     score_deterministic_cross_encoder,
     serialize_conversation_turn,
     should_narrow_candidate_sub_span,
@@ -341,6 +343,61 @@ class TestKruschToolkitRawRag(unittest.TestCase):
             offline=True,
         )
         self.assertEqual(reranked[0]["window_id"], "clause_1")
+
+    def test_information_theoretic_relevance_reranker(self) -> None:
+        corpus_docs = [
+            "Daily standup meeting update for the team project.",
+            "Daily standup meeting update for the engineering team.",
+            "Weekly project status meeting email sent to team.",
+            "Standing rule: post pre-green rollout updates only in #canary-ops channel, never #general.",
+            "Quarterly planning meeting notes and team calendar overview.",
+        ]
+        corpus_idx = build_corpus_information_index(corpus_docs)
+        self.assertEqual(corpus_idx["doc_count"], 5)
+        self.assertGreater(corpus_idx["idf"]["canary-ops"], corpus_idx["idf"]["meeting"])
+
+        verbose_noise = " ".join([
+            "Daily standup meeting update for the team project.",
+            "Additional miscellaneous notes covering quarterly budget review, office supplies,",
+            "parking permits, badge renewals, cafeteria menu updates, hardware inventory,",
+            "shipping manifests, travel reimbursements, printer toner replacements,",
+            "conference room booking, elevator maintenance, holiday schedule, onboarding checklist,",
+            "payroll calendar, laptop refresh cycle, monitor brackets, ethernet cables,",
+            "desk ergonomics, security drills, fire exits, recycling bins, thermostat settings.",
+        ])
+        crisp_rule = "Standing rule: post pre-green rollout updates only in #canary-ops channel, never #general."
+
+        reranked = rerank_with_information_theoretic_relevance(
+            "Where should I post the pre-green rollout update?",
+            [
+                {"id": "noise_dump", "text": verbose_noise, "base_score": 0.72, "dense_score": 0.58, "channel_scores": [0.02, 0.0, 0.0, 0.0]},
+                {"id": "crisp_rule", "text": crisp_rule, "base_score": 0.68, "dense_score": 0.64, "channel_scores": [0.015, 0.016, 0.014, 0.015]},
+            ],
+            corpus_index=corpus_idx,
+            top_k=2,
+        )
+        self.assertEqual(len(reranked), 2)
+        self.assertEqual(reranked[0]["id"], "crisp_rule")
+        self.assertGreater(reranked[0]["info_relevance_score"], reranked[1]["info_relevance_score"])
+        self.assertGreater(reranked[0]["info_breakdown"]["signal_consensus"], reranked[1]["info_breakdown"]["signal_consensus"])
+        self.assertGreater(reranked[0]["info_breakdown"]["info_density"], reranked[1]["info_breakdown"]["info_density"])
+
+        # Audit B1-B3 & O1-O2 regressions: None/bool params, malformed dense_score, None candidate, camelCase aliases
+        edge_res = rerank_with_information_theoretic_relevance(
+            "pre-green rollout",
+            [
+                None,
+                {"id": "bad_dense", "text": "rollout pre-green", "baseScore": 0.5, "dense_score": "bad", "similarity": 0.2, "channelScores": [0.5, None, True]},
+                {"id": "good_sim", "text": "rollout pre-green", "baseScore": 0.5, "similarity": 0.9, "channelScores": [0.5, 0.5]},
+            ],
+            corpus_index={"defaultIdf": 2.58, "idf": dict(corpus_idx["idf"])},
+            info_weight=None,
+            top_k=True,
+            stopwords={"ROLLOUT"},
+        )
+        self.assertEqual(len(edge_res), 3)
+        self.assertEqual(edge_res[0]["id"], "good_sim")
+        self.assertNotEqual(edge_res[0]["blended_score"], 0.5)
 
 
 if __name__ == "__main__":

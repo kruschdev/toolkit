@@ -294,10 +294,15 @@ export { extractTrajectoryValue, evaluateDHDConsensus } from './dhd-deliberation
 export {
     createModularRsiHarness,
     createSelfImprovementMemory,
+    computePairedCriterionRegret,
+    evaluateSoftHurtGate,
+    createRejectionLedger,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
-    SIM_GUIDANCE_RULES
+    SIM_GUIDANCE_RULES,
+    SOFT_HURT_DECISIONS,
+    GUARD_DEFAULTS
 } from './modular-rsi.js';
 export type {
     RsiModuleName,
@@ -305,7 +310,17 @@ export type {
     SimAttemptRecord,
     SimProblemEntry,
     SimJsonRecord,
-    SelfImprovementMemory
+    SelfImprovementMemory,
+    SoftHurtDecision,
+    CriterionVerdictInput,
+    CriterionRegretEntry,
+    PairedCriterionRegretResult,
+    TaskScoreInput,
+    SoftHurtGateOptions,
+    SoftHurtGateResult,
+    RejectionLedgerEntry,
+    RejectionLedgerJson,
+    RejectionLedger
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
@@ -411,7 +426,13 @@ export {
     assembleReaderEvidence,
     evaluateCoverageAndUtilization,
     evaluateConditionalPathRetention,
-    createRawRagIndex
+    createRawRagIndex,
+    escapeUntrustedPromptText,
+    quoteUntrustedBlock,
+    fuseHeterogeneousRecall,
+    computeRecallDelta,
+    buildCorpusInformationIndex,
+    rerankWithInformationTheoreticRelevance
 } from './raw-rag.js';
 export type {
     TokenWithOffset,
@@ -427,7 +448,22 @@ export type {
     AssembledReaderEvidence,
     RawRagRetrieveResult,
     RawRagIndexOptions,
-    RawRagIndex
+    RawRagIndex,
+    HeterogeneousRecallEntry,
+    FuseHeterogeneousRecallOptions,
+    FusedRecallFact,
+    FusedHeterogeneousRecallResult,
+    ShownRecallItem,
+    RecallDeltaSnapshot,
+    RecallProviderOutcome,
+    ComputeRecallDeltaOptions,
+    RecallDeltaResult,
+    CorpusInformationIndex,
+    CorpusInformationIndexOptions,
+    InformationTheoreticCandidateInput,
+    InformationTheoreticBreakdown,
+    InformationTheoreticRerankedCandidate,
+    InformationTheoreticRerankOptions
 } from './raw-rag.js';
 
 // Lego Backend HTTP, Bounded Body & Graceful Shutdown Bricks (@krusch/toolkit/http)
@@ -439,7 +475,9 @@ export {
     readBoundedJsonBody,
     createExpressBricks,
     createApiServer,
-    attachGracefulShutdown
+    attachGracefulShutdown,
+    READINESS_PROBE_FORBIDDEN,
+    createCompositeReadinessCheck
 } from './http.js';
 export type {
     NextFunction,
@@ -455,7 +493,11 @@ export type {
     CleanupFn,
     GracefulShutdownOptions,
     GracefulShutdownHandle,
-    ClosableServerLike
+    ClosableServerLike,
+    ReadinessProbeResult,
+    ReadinessProbeSpec,
+    CompositeReadinessOptions,
+    CompositeReadinessData
 } from './http.js';
 
 // Lego Server-Sent Events (SSE) & AbortController Streaming Bricks (@krusch/toolkit/streaming)
@@ -471,6 +513,7 @@ export type {
 // Lego MCP Server & 4-Boolean Annotation Bricks (@krusch/toolkit/mcp)
 export {
     defineMcpTool,
+    defineReadinessMcpTool,
     okMcpResult,
     errorMcpResult,
     validateToolArgs,
@@ -488,16 +531,20 @@ export type {
     McpToolHandler,
     RegisterMcpHandlersOptions,
     CreateMcpServerOptions,
-    DisconnectedMcpServerHandle
+    DisconnectedMcpServerHandle,
+    DefineReadinessMcpToolOptions
 } from './mcp-server.js';
 
 // Lego PostgreSQL + pgvector Pool, Migrations & Cosine Search Bricks (@krusch/toolkit/pg)
 export {
+    DEFAULT_ALLOWED_PG_FUNCTIONS,
     assertSafePgIdentifier,
+    assertSafeReadOnlySql,
     buildPgConnectionString,
     createPgPool,
     runSqlMigrations,
-    pgVectorSearch
+    pgVectorSearch,
+    executeReadOnlySql
 } from './pg.js';
 export type {
     PgConnectionConfig,
@@ -506,7 +553,10 @@ export type {
     PgPoolOptions,
     PgPoolWrapper,
     SqlMigration,
-    PgVectorSearchOptions
+    PgVectorSearchOptions,
+    SafeReadOnlySqlOptions,
+    ExecuteReadOnlySqlOptions,
+    ExecuteReadOnlySqlData
 } from './pg.js';
 
 // Lego Runtime Catalog, Zero-LLM Archetype Blueprints & Boilerplate Auditor (@krusch/toolkit/catalog)
@@ -656,7 +706,21 @@ export {
     scrubSensitiveData,
     scrubPrivateNetworkStrings,
     readTextWithTimeout,
-    readJsonWithTimeout
+    readJsonWithTimeout,
+    DEFAULT_NON_SECRET_ENV_KEYS,
+    extractSecretEnv,
+    createSecretValueMasker,
+    MaskedExecutionError,
+    PORTAL_ONLY_ACTIONS,
+    MODEL_ATTRIBUTION_PURPOSES,
+    deriveSigningKeyId,
+    narrowCapabilityAuthority,
+    mintCapabilityToken,
+    verifyCapabilityToken,
+    hashAttributionActor,
+    buildModelAttributionHeaders,
+    withModelRequestContext,
+    getModelRequestContext
 } from './security.js';
 export type {
     IpClassificationOptions,
@@ -684,7 +748,17 @@ export type {
     ScrubMarkers,
     ScrubTextOptions,
     ScrubDataOptions,
-    ReadableResponseInput
+    ReadableResponseInput,
+    SecretEnvFieldDescriptor,
+    ExtractSecretEnvOptions,
+    CreateSecretValueMaskerOptions,
+    SecretValueMasker,
+    NarrowedCapabilityAuthorityResult,
+    MintCapabilityTokenOptions,
+    VerifyCapabilityTokenOptions,
+    VerifiedCapabilityTokenResult,
+    ModelRequestContext,
+    BuildModelAttributionHeadersOptions
 } from './security.js';
 
 // Lego Cross-Repo Rule-of-3 Scout Engine (@krusch/toolkit/lego-scout)
@@ -867,7 +941,18 @@ export {
     evaluateMutationStallGuard,
     evaluateSourceFingerprintDrift,
     auditInfallibleAssertions,
-    createGroundedHarnessLoop
+    createGroundedHarnessLoop,
+    createOneShotSoftRefusalGate,
+    detectJoinFanoutRisk,
+    createReactLoopDiscipline,
+    routeMidTurnMessage,
+    createPeerWakeGuard,
+    redactAndBoundSummary,
+    SANDBOX_LOAD_DEFAULTS,
+    shellQuoteSingle,
+    wrapCommandWithLoadProbe,
+    extractLoadSample,
+    formatSandboxLoadAlert
 } from './grounded-harness.js';
 export type {
     ScaleTier,
@@ -941,7 +1026,42 @@ export type {
     VerifyStopTurnState,
     VerifyStopData,
     GroundedHarnessStats,
-    GroundedHarnessLoop
+    GroundedHarnessLoop,
+    OneShotSoftRefusalGateOptions,
+    OneShotSoftRefusalInput,
+    OneShotSoftRefusalAction,
+    OneShotSoftRefusalResult,
+    OneShotSoftRefusalMetrics,
+    OneShotSoftRefusalGate,
+    JoinFanoutAggregateSpec,
+    JoinFanoutTableSpec,
+    JoinFanoutColumnProfile,
+    JoinFanoutTableProfile,
+    DetectJoinFanoutRiskInput,
+    JoinFanoutWarning,
+    DetectJoinFanoutRiskResult,
+    ReactLoopDisciplineOptions,
+    ReactLoopCallAction,
+    ReactLoopBeforeCallResult,
+    ReactLoopRecordedObservation,
+    ReactLoopValidateAnswerInput,
+    ReactLoopValidateAnswerResult,
+    ReactLoopNoToolTurnResult,
+    ReactLoopDisciplineState,
+    ReactLoopDiscipline,
+    IncomingMidTurnMessage,
+    LiveTurnDescriptor,
+    MidTurnRoutingPreferences,
+    MidTurnRouteAction,
+    MidTurnRouteDecision,
+    PeerWakeGuardOptions,
+    PeerWakeCheckResult,
+    PeerWakeGuard,
+    RedactedBoundedSummaryResult,
+    SandboxLoadDefaults,
+    SandboxLoadSample,
+    ExtractedLoadSampleResult,
+    FormatSandboxLoadAlertOptions
 } from './grounded-harness.js';
 
 // Wave 7 Atomic Request Idempotency Lock, Payload Fingerprinting & Replay Cache (@krusch/toolkit/idempotency)
@@ -1237,5 +1357,33 @@ export type {
     StepSmallModelNavigatorOptions,
     EasiEditorTailSnapshot
 } from './easi.js';
+
+// Local Inference Runaway Watchdog, Optional-Field Retry & Official `agy` Usage Reader (@krusch/toolkit/inference-guard)
+export {
+    FIRST_CONTENT_TIMEOUT_MS,
+    IDLE_TIMEOUT_MS,
+    DEFAULT_REASONING_LIMIT_CHARS,
+    WATCHDOG_DEFAULTS,
+    OPTIONAL_INFERENCE_FIELDS,
+    AGY_STRIPPED_ENV_KEYS,
+    endsInLoop,
+    createInferenceWatchdog,
+    recoverRejectedOptionalField,
+    parseAntigravityCliUsageOutput,
+    readAntigravityUsageLimits
+} from './inference-guard.js';
+export type {
+    WatchdogOptions,
+    WatchdogChannel,
+    WatchdogReason,
+    InferenceWatchdogState,
+    InferenceWatchdog,
+    RejectedFieldRecovery,
+    RecoverRejectedFieldOptions,
+    AntigravityUsageWindow,
+    ParsedAntigravityUsageOutput,
+    ReadAntigravityUsageOptions,
+    AntigravityUsageProbeResult
+} from './inference-guard.js';
 
 

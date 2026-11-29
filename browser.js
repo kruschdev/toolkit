@@ -74,26 +74,141 @@ function resolveBrowserExecutable(explicitPath) {
     return { executablePath: undefined, isSystemChrome: false };
 }
 
+const DEFAULT_MAX_BROWSER_LIFETIME_MS = 5 * 60 * 1000;
+const _activeManagedBrowsers = new Set();
+let _browserCleanupHooksInstalled = false;
+
+function _forceKillBrowserProcess(browser) {
+    try {
+        const proc = typeof browser?.process === 'function' ? browser.process() : null;
+        if (proc && !proc.killed && typeof proc.kill === 'function') {
+            proc.kill('SIGKILL');
+        }
+    } catch {
+        // Ignore already-exited browser process errors
+    }
+}
+
+function _installBrowserCleanupHooks() {
+    if (_browserCleanupHooksInstalled) return;
+    _browserCleanupHooksInstalled = true;
+    const reapAll = () => {
+        for (const entry of Array.from(_activeManagedBrowsers)) {
+            if (entry.timer) clearTimeout(entry.timer);
+            _forceKillBrowserProcess(entry.browser);
+            _activeManagedBrowsers.delete(entry);
+        }
+    };
+    process.once('exit', reapAll);
+    for (const sig of ['SIGINT', 'SIGTERM']) {
+        process.on(sig, () => {
+            reapAll();
+        });
+    }
+}
+
 /**
- * Launch a stealth-configured Puppeteer browser.
+ * Attach deterministic exit cleanup and an unref'd wall-clock TTL watchdog to a Puppeteer browser
+ * so abnormal Node exits or hung scripts can never strand headless SwiftShader Chrome processes.
+ *
+ * @param {import('puppeteer').Browser} browser
+ * @param {{ maxLifetimeMs?: number }} [opts={}]
+ * @returns {import('puppeteer').Browser}
+ */
+export function attachBrowserLifecycleGuard(browser, opts = {}) {
+    if (!browser || typeof browser !== 'object') return browser;
+    _installBrowserCleanupHooks();
+
+    const maxLifetimeMs =
+        typeof opts.maxLifetimeMs === 'number' && Number.isFinite(opts.maxLifetimeMs)
+            ? opts.maxLifetimeMs
+            : DEFAULT_MAX_BROWSER_LIFETIME_MS;
+
+    const entry = { browser, timer: null };
+    _activeManagedBrowsers.add(entry);
+
+    const disarm = () => {
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+        }
+        _activeManagedBrowsers.delete(entry);
+    };
+
+    if (typeof browser.once === 'function') {
+        browser.once('disconnected', disarm);
+    }
+
+    if (typeof browser.close === 'function') {
+        const origClose = browser.close.bind(browser);
+        browser.close = async () => {
+            disarm();
+            try {
+                await origClose();
+            } finally {
+                _forceKillBrowserProcess(browser);
+            }
+        };
+    }
+
+    if (maxLifetimeMs > 0) {
+        entry.timer = setTimeout(() => {
+            disarm();
+            Promise.resolve()
+                .then(() => (typeof browser.close === 'function' ? browser.close() : undefined))
+                .catch(() => _forceKillBrowserProcess(browser))
+                .finally(() => _forceKillBrowserProcess(browser));
+        }, maxLifetimeMs);
+        if (typeof entry.timer.unref === 'function') {
+            entry.timer.unref();
+        }
+    }
+
+    return browser;
+}
+
+/**
+ * Launch a stealth-configured Puppeteer browser with automatic orphan-process teardown
+ * (`exit`/`SIGINT`/`SIGTERM`) and an unref'd wall-clock TTL watchdog (`maxLifetimeMs`, default 5 min).
  *
  * @param {object} [options={}] - Custom puppeteer launch options
  * @param {boolean|string} [options.headless=true] - Headless mode
  * @param {string[]} [options.args] - Overriding CLI args
+ * @param {number} [options.maxLifetimeMs=300000] - Hard wall-clock TTL in ms (`0` to disable)
  * @returns {Promise<import('puppeteer').Browser>} Puppeteer Browser instance
  */
 export async function launchBrowser(options = {}) {
-    const launchArgs = options.args || DEFAULT_ARGS;
-    const { executablePath, isSystemChrome } = resolveBrowserExecutable(options.executablePath);
-    const defaultHeadless = options.headless !== false ? (isSystemChrome ? true : 'shell') : false;
+    const { maxLifetimeMs, launchFn, ...puppeteerOpts } = options;
+    const launchArgs = puppeteerOpts.args || DEFAULT_ARGS;
+    const { executablePath, isSystemChrome } = resolveBrowserExecutable(puppeteerOpts.executablePath);
+    const defaultHeadless = puppeteerOpts.headless !== false ? (isSystemChrome ? true : 'shell') : false;
 
-    return puppeteer.launch({
+    const launcher = typeof launchFn === 'function' ? launchFn : (opts) => puppeteer.launch(opts);
+    const browser = await launcher({
         headless: defaultHeadless,
         ...(executablePath ? { executablePath } : {}),
         args: launchArgs,
-        defaultViewport: options.viewport || { width: 1280, height: 800 },
-        ...options
+        defaultViewport: puppeteerOpts.viewport || { width: 1280, height: 800 },
+        ...puppeteerOpts
     });
+    return attachBrowserLifecycleGuard(browser, { maxLifetimeMs });
+}
+
+/**
+ * Run a callback with a lifecycle-guarded Puppeteer browser and guarantee cleanup in `finally`.
+ *
+ * @template T
+ * @param {(browser: import('puppeteer').Browser) => Promise<T>} fn
+ * @param {object} [options={}]
+ * @returns {Promise<T>}
+ */
+export async function withBrowser(fn, options = {}) {
+    const browser = await launchBrowser(options);
+    try {
+        return await fn(browser);
+    } finally {
+        await browser.close().catch(() => _forceKillBrowserProcess(browser));
+    }
 }
 
 /**

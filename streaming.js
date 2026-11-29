@@ -6,6 +6,7 @@
 
 import { chat } from './llm.js';
 import { okEnvelope, errorEnvelope } from './http.js';
+import { createInferenceWatchdog } from './inference-guard.js';
 
 /**
  * Format an SSE event frame while safely splitting multi-line string payloads across `data:` lines.
@@ -265,7 +266,7 @@ export function sseResponse(res, req = null, { heartbeatMs = 15000, corsOrigin =
  * @param {object} params - Ollama request parameters
  * @returns {Promise<string>} Accumulated full response text
  */
-async function streamOllamaChat(sse, { systemPrompt, userMessage, config, fetchImpl }) {
+async function streamOllamaChat(sse, { systemPrompt, userMessage, config, fetchImpl, watchdog = true }) {
     const baseUrl = String(config.apiUrl || config.host || 'http://127.0.0.1:11434')
         .replace(/\/(?:v1\/chat\/completions|api\/chat)\/?$/, '')
         .replace(/\/+$/, '');
@@ -274,83 +275,142 @@ async function streamOllamaChat(sse, { systemPrompt, userMessage, config, fetchI
         { role: 'user', content: userMessage },
     ];
 
-    const response = await fetchImpl(`${baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: sse.signal,
-        body: JSON.stringify({
-            model: config.model,
-            stream: true,
-            messages,
-        }),
-    });
-
-    if (!response.ok) {
-        const errText = typeof response.text === 'function' ? await response.text() : '';
-        const httpErr = new Error(`Ollama stream HTTP ${response.status}: ${errText}`);
-        httpErr.code = `HTTP_${response.status}`;
-        throw httpErr;
-    }
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let fullText = '';
-
-    const emitLine = (rawLine) => {
-        const line = rawLine.trim();
-        if (!line) return;
-        const parsed = JSON.parse(line);
-        if (parsed?.error) {
-            const streamErr = new Error(String(parsed.error));
-            streamErr.code = 'OLLAMA_STREAM_ERROR';
-            throw streamErr;
-        }
-        const chunkText = parsed?.message?.content ?? parsed?.response ?? '';
-        if (chunkText && !sse.isClosed()) {
-            fullText += chunkText;
-            sse.sendToken(chunkText);
+    const upstreamAbort = new AbortController();
+    const onSseAbort = () => {
+        if (!upstreamAbort.signal.aborted) {
+            upstreamAbort.abort();
         }
     };
+    if (sse.signal.aborted) {
+        upstreamAbort.abort();
+    } else {
+        sse.signal.addEventListener('abort', onSseAbort, { once: true });
+    }
 
-    if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        let streamCompleted = false;
-        try {
-            while (!sse.isClosed() && !sse.signal.aborted) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    streamCompleted = true;
-                    break;
+    let streamCompleted = false;
+    try {
+        const response = await fetchImpl(`${baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: upstreamAbort.signal,
+            body: JSON.stringify({
+                model: config.model,
+                stream: true,
+                messages,
+            }),
+        });
+
+        if (!response.ok) {
+            const errText = typeof response.text === 'function' ? await response.text() : '';
+            const httpErr = new Error(`Ollama stream HTTP ${response.status}: ${errText}`);
+            httpErr.code = `HTTP_${response.status}`;
+            throw httpErr;
+        }
+
+        const decoder = new TextDecoder();
+        const guard =
+            watchdog === false
+                ? null
+                : createInferenceWatchdog(typeof watchdog === 'object' && watchdog !== null ? watchdog : {});
+        let buffer = '';
+        let fullText = '';
+
+        const throwWatchdogStop = (reason) => {
+            const stopErr = new Error(
+                reason === 'loop'
+                    ? 'Inference watchdog stopped a runaway repetitive reply'
+                    : 'Inference watchdog stopped a runaway reasoning loop without an answer'
+            );
+            stopErr.code = 'INFERENCE_WATCHDOG_STOP';
+            stopErr.details = { reason };
+            throw stopErr;
+        };
+
+        const emitLine = (rawLine) => {
+            const line = rawLine.trim();
+            if (!line) return;
+            const parsed = JSON.parse(line);
+            if (parsed?.error) {
+                const streamErr = new Error(String(parsed.error));
+                streamErr.code = 'OLLAMA_STREAM_ERROR';
+                throw streamErr;
+            }
+            if (guard && Array.isArray(parsed?.message?.tool_calls) && parsed.message.tool_calls.length > 0) {
+                guard.onDelta('tool', '');
+            }
+            const thinkingText = parsed?.message?.thinking ?? parsed?.thinking ?? '';
+            if (guard && typeof thinkingText === 'string' && thinkingText.length > 0) {
+                const stopReason = guard.onDelta('reasoning', thinkingText);
+                if (stopReason) throwWatchdogStop(stopReason);
+            }
+            const chunkText = parsed?.message?.content ?? parsed?.response ?? '';
+            if (chunkText && !sse.isClosed()) {
+                if (guard) {
+                    const stopReason = guard.onDelta('answer', chunkText);
+                    if (stopReason) throwWatchdogStop(stopReason);
                 }
-                buffer += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+                fullText += chunkText;
+                sse.sendToken(chunkText);
+            }
+        };
+
+        if (response.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            try {
+                while (!sse.isClosed() && !sse.signal.aborted) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        streamCompleted = true;
+                        break;
+                    }
+                    buffer += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() ?? '';
+                    for (const line of lines) emitLine(line);
+                }
+                if (streamCompleted) {
+                    buffer += decoder.decode();
+                    if (buffer.trim() && !sse.isClosed() && !sse.signal.aborted) emitLine(buffer);
+                    if (guard && !sse.isClosed() && !sse.signal.aborted) {
+                        const flushReason = guard.flush();
+                        if (flushReason) throwWatchdogStop(flushReason);
+                    }
+                }
+            } finally {
+                if (!streamCompleted) {
+                    await Promise.resolve(reader.cancel()).catch(() => {});
+                } else {
+                    reader.releaseLock?.();
+                }
+            }
+        } else if (response.body && Symbol.asyncIterator in response.body) {
+            for await (const chunk of response.body) {
+                if (sse.isClosed() || sse.signal.aborted) break;
+                buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
                 const lines = buffer.split('\n');
                 buffer = lines.pop() ?? '';
                 for (const line of lines) emitLine(line);
             }
-            if (streamCompleted) {
+            if (!sse.isClosed() && !sse.signal.aborted) {
+                streamCompleted = true;
                 buffer += decoder.decode();
-                if (buffer.trim() && !sse.isClosed() && !sse.signal.aborted) emitLine(buffer);
+                if (buffer.trim()) emitLine(buffer);
+                if (guard) {
+                    const flushReason = guard.flush();
+                    if (flushReason) throwWatchdogStop(flushReason);
+                }
             }
-        } finally {
-            if (!streamCompleted) {
-                await Promise.resolve(reader.cancel()).catch(() => {});
-            } else {
-                reader.releaseLock?.();
-            }
+        } else {
+            streamCompleted = true;
         }
-    } else if (response.body && Symbol.asyncIterator in response.body) {
-        for await (const chunk of response.body) {
-            if (sse.isClosed() || sse.signal.aborted) break;
-            buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-            for (const line of lines) emitLine(line);
-        }
-        buffer += decoder.decode();
-        if (buffer.trim() && !sse.isClosed() && !sse.signal.aborted) emitLine(buffer);
-    }
 
-    return fullText;
+        return fullText;
+    } finally {
+        sse.signal.removeEventListener('abort', onSseAbort);
+        if (!streamCompleted && !upstreamAbort.signal.aborted) {
+            upstreamAbort.abort();
+        }
+    }
 }
 
 /**
@@ -387,6 +447,7 @@ export async function streamChat(
         heartbeatMs = 15000,
         corsOrigin = undefined,
         retryMs = 3000,
+        watchdog = true,
     } = {}
 ) {
     const sse = sseResponse(res, req, { heartbeatMs, corsOrigin, retryMs, tool });
@@ -401,6 +462,7 @@ export async function streamChat(
                 userMessage,
                 config,
                 fetchImpl,
+                watchdog,
             });
             if (!sse.isClosed() && !sse.signal.aborted) {
                 sse.done({ ok: true, tool, summary: 'Stream complete', data: { text: fullText } });

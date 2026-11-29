@@ -125,3 +125,17 @@ function parseDuration(duration) {
     const multipliers = { d: 86400000, h: 3600000, m: 60000, s: 1000 };
     return value * (multipliers[unit] || 86400000);
 }
+
+// Re-export zero-dependency HMAC capability tokens & model attribution helpers
+export {
+    PORTAL_ONLY_ACTIONS,
+    MODEL_ATTRIBUTION_PURPOSES,
+    deriveSigningKeyId,
+    narrowCapabilityAuthority,
+    mintCapabilityToken,
+    verifyCapabilityToken,
+    hashAttributionActor,
+    buildModelAttributionHeaders,
+    withModelRequestContext,
+    getModelRequestContext,
+} from './security.js';

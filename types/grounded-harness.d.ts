@@ -987,3 +987,328 @@ export declare function auditInfallibleAssertions(
 export declare function createGroundedHarnessLoop(
     options?: GroundedHarnessLoopOptions
 ): GroundedHarnessLoop;
+
+export interface OneShotSoftRefusalGateOptions {
+    maxTracked?: number;
+    resubmitInstruction?: string;
+}
+
+export interface OneShotSoftRefusalInput {
+    payload?: unknown;
+    fingerprint?: string | null;
+    findings?: ReadonlyArray<string>;
+    evidence?: unknown;
+    isLastTurn?: boolean;
+    reason?: string;
+}
+
+export type OneShotSoftRefusalAction =
+    | 'ALLOW'
+    | 'ALLOW_LAST_TURN'
+    | 'ALLOW_RESUBMIT'
+    | 'SOFT_REFUSE_ONCE';
+
+export interface OneShotSoftRefusalResult {
+    allow: boolean;
+    action: OneShotSoftRefusalAction;
+    alreadyReviewed: boolean;
+    isLastTurn: boolean;
+    fingerprint: string;
+    findings: string[];
+    evidence: unknown;
+    message: string | null;
+}
+
+export interface OneShotSoftRefusalMetrics {
+    trackedFingerprints: number;
+    refusalsIssued: number;
+    resubmitsAccepted: number;
+    lastTurnBypasses: number;
+}
+
+export interface OneShotSoftRefusalGate {
+    evaluate: (input?: OneShotSoftRefusalInput) => OneShotSoftRefusalResult;
+    hasReviewed: (
+        payloadOrFingerprint: unknown,
+        explicitFingerprint?: string | null,
+        findings?: ReadonlyArray<string> | null
+    ) => boolean;
+    reset: () => void;
+    getMetrics: () => OneShotSoftRefusalMetrics;
+}
+
+export interface JoinFanoutAggregateSpec {
+    fn: 'SUM' | 'AVG' | 'COUNT' | string;
+    table: string;
+    alias?: string;
+    column?: string;
+    distinct?: boolean;
+    isWindow?: boolean;
+}
+
+export interface JoinFanoutTableSpec {
+    table: string;
+    alias?: string;
+    selfJoin?: boolean;
+    joinColumns: ReadonlyArray<string>;
+}
+
+export interface JoinFanoutColumnProfile {
+    isUnique?: boolean;
+    distinctRatio?: number | null;
+}
+
+export interface JoinFanoutTableProfile {
+    pk?: ReadonlyArray<string>;
+    unique?: ReadonlyArray<string>;
+    columns?: Record<string, JoinFanoutColumnProfile>;
+}
+
+export interface DetectJoinFanoutRiskInput {
+    aggregates?: ReadonlyArray<JoinFanoutAggregateSpec>;
+    joinedTables?: ReadonlyArray<JoinFanoutTableSpec>;
+    keyProfiles?: Record<string, JoinFanoutTableProfile>;
+    groupByColumns?: ReadonlyArray<string>;
+    narrowedTables?: ReadonlyArray<string>;
+}
+
+export interface JoinFanoutWarning {
+    aggregate: string;
+    fanoutTable: string;
+    joinColumn: string;
+    distinctRatio: number;
+    message: string;
+}
+
+export interface DetectJoinFanoutRiskResult {
+    hasFanoutRisk: boolean;
+    warnings: JoinFanoutWarning[];
+}
+
+export interface ReactLoopDisciplineOptions {
+    maxToolCalls?: number;
+    terminalToolNames?: ReadonlyArray<string>;
+    lookupToolNames?: ReadonlyArray<string>;
+    maxConsecutiveNudges?: number;
+    requireLookupForProseAnswer?: boolean;
+    maxObservationChars?: number;
+}
+
+export type ReactLoopCallAction = 'EXECUTE' | 'SHORT_CIRCUIT_DUPLICATE' | 'BUDGET_EXHAUSTED';
+
+export interface ReactLoopBeforeCallResult {
+    allow: boolean;
+    action: ReactLoopCallAction;
+    duplicate: boolean;
+    callSignature: string;
+    priorTurn: number | null;
+    priorObservation: string | null;
+    toolCallsUsed: number;
+    budgetRemaining: number;
+    isLastTurn: boolean;
+    message: string | null;
+}
+
+export interface ReactLoopRecordedObservation {
+    callSignature: string;
+    observation: string;
+    truncated: boolean;
+    omittedChars: number;
+}
+
+export interface ReactLoopValidateAnswerInput {
+    text?: string;
+    hasExecutablePayload?: boolean;
+}
+
+export interface ReactLoopValidateAnswerResult {
+    allow: boolean;
+    action: 'ACCEPT_ANSWER' | 'REJECT_EMPTY_ANSWER' | 'REJECT_UNGROUNDED_PROSE';
+    reason: string | null;
+}
+
+export interface ReactLoopNoToolTurnResult {
+    allowNudge: boolean;
+    action: 'NUDGE_TOOL_CALL' | 'REFUSE_NO_TOOL_CALL';
+    consecutiveNudges: number;
+    maxConsecutiveNudges: number;
+}
+
+export interface ReactLoopDisciplineState {
+    maxToolCalls: number;
+    toolCallsUsed: number;
+    budgetRemaining: number;
+    isLastTurn: boolean;
+    duplicateCallsBlocked: number;
+    consecutiveNudges: number;
+    maxConsecutiveNudges: number;
+    lookupPerformed: boolean;
+    executedLookups: string[];
+    cachedObservations: number;
+}
+
+export interface ReactLoopDiscipline {
+    beforeToolCall: (toolName: string, args?: Record<string, unknown>) => ReactLoopBeforeCallResult;
+    recordToolObservation: (
+        toolName: string,
+        args?: Record<string, unknown>,
+        observationText?: unknown,
+        options?: { ok?: boolean; cacheable?: boolean }
+    ) => ReactLoopRecordedObservation;
+    selectExposedTools: <TTool extends ToolDefinitionLike = ToolDefinitionLike>(
+        allTools?: ReadonlyArray<TTool>
+    ) => TTool[];
+    validateTerminalAnswer: (input?: ReactLoopValidateAnswerInput) => ReactLoopValidateAnswerResult;
+    recordNoToolTurn: () => ReactLoopNoToolTurnResult;
+    reset: () => void;
+    getState: () => ReactLoopDisciplineState;
+}
+
+export declare function createOneShotSoftRefusalGate(
+    options?: OneShotSoftRefusalGateOptions
+): OneShotSoftRefusalGate;
+
+export declare function detectJoinFanoutRisk(
+    input?: DetectJoinFanoutRiskInput
+): DetectJoinFanoutRiskResult;
+
+export declare function createReactLoopDiscipline(
+    options?: ReactLoopDisciplineOptions
+): ReactLoopDiscipline;
+
+export interface IncomingMidTurnMessage {
+    origin?: string;
+    text?: string;
+    actorId?: string;
+    selfHandle?: string;
+    modelAccount?: string;
+    dedupKey?: string;
+    bot?: boolean;
+    explicitSteer?: boolean;
+    interruptOnly?: boolean;
+    abortTree?: boolean;
+}
+
+export interface LiveTurnDescriptor {
+    kind?: 'run' | 'descendants';
+    origin?: string;
+    actorId?: string;
+    actorIds?: ReadonlyArray<string>;
+    modelAccount?: string;
+    dedupKey?: string | null;
+    bot?: boolean;
+}
+
+export interface MidTurnRoutingPreferences {
+    midTurn?: 'steer' | 'queue';
+}
+
+export type MidTurnRouteAction =
+    | 'abort_tree'
+    | 'abort_turn'
+    | 'steer'
+    | 'queue_turn'
+    | 'drop_duplicate';
+
+export interface MidTurnRouteDecision {
+    action: MidTurnRouteAction;
+    keepChildrenRunning: boolean;
+    reason: string;
+}
+
+export interface PeerWakeGuardOptions {
+    maxConsecutiveWakes?: number;
+}
+
+export interface PeerWakeCheckResult {
+    allowed: boolean;
+    count: number;
+    maxConsecutiveWakes: number;
+    remaining: number;
+    code: 'OK' | 'PEER_WAKE_LIMIT_EXCEEDED';
+}
+
+export interface PeerWakeGuard {
+    readonly maxConsecutiveWakes: number;
+    recordPeerWake: (targetId: string) => PeerWakeCheckResult;
+    recordHumanTurn: (targetId: string) => void;
+    getCount: (targetId: string) => number;
+    reset: (targetId?: string) => void;
+}
+
+export interface RedactedBoundedSummaryResult {
+    text: string;
+    truncated: boolean;
+    originalLength: number;
+    omittedChars: number;
+    masked: boolean;
+}
+
+export declare function routeMidTurnMessage(
+    incoming?: IncomingMidTurnMessage,
+    liveTurn?: LiveTurnDescriptor | null,
+    prefs?: MidTurnRoutingPreferences
+): MidTurnRouteDecision;
+
+export declare function createPeerWakeGuard(options?: PeerWakeGuardOptions): PeerWakeGuard;
+
+export declare function redactAndBoundSummary(
+    text: unknown,
+    masker?: ((s: string) => string) | null,
+    maxChars?: number
+): RedactedBoundedSummaryResult;
+
+export interface SandboxLoadDefaults {
+    readonly marker: string;
+    readonly ioSatFull60: number;
+    readonly memWarnPct: number;
+    readonly diskWarnPct: number;
+    readonly loadWarnPerCore: number;
+}
+
+export interface SandboxLoadSample {
+    sampledAt: number;
+    ioFull60: number | null;
+    load1: number;
+    memUsedMb: number;
+    memTotalMb: number;
+    memUsedPct: number;
+    diskUsedGb: number;
+    diskTotalGb: number;
+    diskUsedPct: number;
+}
+
+export interface ExtractedLoadSampleResult {
+    stdout: string;
+    sample?: SandboxLoadSample;
+    commandMs?: number;
+}
+
+export interface FormatSandboxLoadAlertOptions {
+    shared?: boolean;
+    cpuCores?: number;
+    ioSatFull60?: number;
+    memWarnPct?: number;
+    diskWarnPct?: number;
+    loadWarnPerCore?: number;
+    label?: string;
+}
+
+export declare const SANDBOX_LOAD_DEFAULTS: SandboxLoadDefaults;
+
+export declare function shellQuoteSingle(value: unknown): string;
+
+export declare function wrapCommandWithLoadProbe(
+    command: string,
+    options?: { marker?: string }
+): string;
+
+export declare function extractLoadSample(
+    stdout: string,
+    options?: { nowMs?: number; marker?: string }
+): ExtractedLoadSampleResult;
+
+export declare function formatSandboxLoadAlert(
+    sample: SandboxLoadSample | null | undefined,
+    options?: FormatSandboxLoadAlertOptions
+): string | null;

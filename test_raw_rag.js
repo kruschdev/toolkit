@@ -19,7 +19,9 @@ import {
     assembleReaderEvidence,
     evaluateCoverageAndUtilization,
     evaluateConditionalPathRetention,
-    createRawRagIndex
+    createRawRagIndex,
+    buildCorpusInformationIndex,
+    rerankWithInformationTheoreticRelevance
 } from './index.js';
 
 describe('@krusch/toolkit/raw-rag (arXiv:2610.30755)', () => {
@@ -378,5 +380,59 @@ describe('@krusch/toolkit/raw-rag (arXiv:2610.30755)', () => {
             { topK: 2, offline: true, domain: 'law' }
         );
         assert.equal(reranked[0].windowId, 'clause_1');
+    });
+
+    it('reranks candidates by unsupervised information-theoretic relevance (arXiv:2611.28231)', () => {
+        const corpusDocs = [
+            'Daily standup meeting update for the team project.',
+            'Daily standup meeting update for the engineering team.',
+            'Weekly project status meeting email sent to team.',
+            'Standing rule: post pre-green rollout updates only in #canary-ops channel, never #general.',
+            'Quarterly planning meeting notes and team calendar overview.'
+        ];
+        const corpusIndex = buildCorpusInformationIndex(corpusDocs);
+        assert.equal(corpusIndex.docCount, 5);
+        assert.ok(corpusIndex.idf.get('canary-ops') > corpusIndex.idf.get('meeting'));
+
+        const verboseNoise = [
+            'Daily standup meeting update for the team project.',
+            'Additional miscellaneous notes covering quarterly budget review, office supplies,',
+            'parking permits, badge renewals, cafeteria menu updates, hardware inventory,',
+            'shipping manifests, travel reimbursements, printer toner replacements,',
+            'conference room booking, elevator maintenance, holiday schedule, onboarding checklist,',
+            'payroll calendar, laptop refresh cycle, monitor brackets, ethernet cables,',
+            'desk ergonomics, security drills, fire exits, recycling bins, thermostat settings.'
+        ].join(' ');
+        const crispRule = 'Standing rule: post pre-green rollout updates only in #canary-ops channel, never #general.';
+
+        const reranked = rerankWithInformationTheoreticRelevance(
+            'Where should I post the pre-green rollout update?',
+            [
+                { id: 'noise_dump', text: verboseNoise, baseScore: 0.72, denseScore: 0.58, channelScores: [0.02, 0, 0, 0] },
+                { id: 'crisp_rule', text: crispRule, baseScore: 0.68, denseScore: 0.64, channelScores: [0.015, 0.016, 0.014, 0.015] }
+            ],
+            { corpusIndex, topK: 2 }
+        );
+
+        assert.equal(reranked.length, 2);
+        assert.equal(reranked[0].id, 'crisp_rule');
+        assert.ok(reranked[0].infoRelevanceScore > reranked[1].infoRelevanceScore);
+        assert.ok(reranked[0].infoBreakdown.signalConsensus > reranked[1].infoBreakdown.signalConsensus);
+        assert.ok(reranked[0].infoBreakdown.infoDensity > reranked[1].infoBreakdown.infoDensity);
+
+        // Audit B1-B3 & O1-O2 regressions: null/boolean options, plain-object JSON corpusIndex, uppercase Set stopwords, malformed denseScore, snake_case fields
+        const jsonCorpusIndex = { docCount: 5, defaultIdf: 2.58, idf: Object.fromEntries(corpusIndex.idf) };
+        const edgeRes = rerankWithInformationTheoreticRelevance(
+            'pre-green rollout',
+            [
+                { id: 'bad_dense', text: 'rollout pre-green', base_score: 0.5, denseScore: 'not-a-num', similarity: 0.2, channel_scores: [0.5, null, NaN, true] },
+                { id: 'good_sim', text: 'rollout pre-green', base_score: 0.5, similarity: 0.9, channel_scores: [0.5, 0.5] }
+            ],
+            { corpusIndex: jsonCorpusIndex, infoWeight: null, topK: true, stopwords: new Set(['ROLLOUT']) }
+        );
+        assert.equal(edgeRes.length, 2, 'boolean topK=true must not truncate to 1');
+        assert.equal(edgeRes[0].id, 'good_sim', 'tie-break uses finite similarity and ignores malformed denseScore');
+        assert.notEqual(edgeRes[0].blendedScore, 0.5, 'infoWeight: null must default to 0.40 instead of coercing to 0');
+        assert.equal(rerankWithInformationTheoreticRelevance('q', [{ id: 'a', text: 'q' }], null).length, 1);
     });
 });

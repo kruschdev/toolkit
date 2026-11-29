@@ -81,6 +81,57 @@ export interface ClosableServerLike {
     closeIdleConnections?: () => void;
 }
 
+export type ReadinessProbeResult =
+    | boolean
+    | symbol
+    | {
+          ok?: boolean;
+          ready?: boolean;
+          status?: number;
+          statusCode?: number;
+          code?: string;
+          unauthorized?: boolean;
+          forbidden?: boolean;
+          blocker?: string;
+          reason?: string;
+          message?: string;
+          unverified?: string;
+          detail?: unknown;
+          data?: unknown;
+      };
+
+export interface ReadinessProbeSpec {
+    name: string;
+    check: (context?: Record<string, unknown>) => ReadinessProbeResult | Promise<ReadinessProbeResult>;
+    blockerMessage?: string;
+    unverifiedMessage?: string;
+    required?: boolean;
+    allow403Degrade?: boolean;
+}
+
+export interface CompositeReadinessOptions {
+    tool?: string;
+    parallel?: boolean;
+    rethrowAuthError?: boolean;
+}
+
+export interface CompositeReadinessData {
+    ready: boolean;
+    checks: Record<string, boolean | null>;
+    blockers: string[];
+    unverified: string[];
+    details: Record<string, unknown>;
+}
+
+export declare const READINESS_PROBE_FORBIDDEN: unique symbol;
+
+export declare function createCompositeReadinessCheck(
+    probes?:
+        | ReadonlyArray<ReadinessProbeSpec>
+        | Record<string, ReadinessProbeSpec['check'] | Omit<ReadinessProbeSpec, 'name'>>,
+    options?: CompositeReadinessOptions
+): (context?: Record<string, unknown>) => Promise<OkEnvelope<CompositeReadinessData> | ErrorEnvelope>;
+
 export declare function okEnvelope<TData = Record<string, unknown>>(
     tool: string,
     summary: string,

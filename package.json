@@ -305,6 +305,10 @@
         "./git-alignment": {
             "types": "./types/git-alignment.d.ts",
             "default": "./git-alignment.js"
+        },
+        "./inference-guard": {
+            "types": "./types/inference-guard.d.ts",
+            "default": "./inference-guard.js"
         }
     },
     "scripts": {

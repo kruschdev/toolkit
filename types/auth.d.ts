@@ -20,3 +20,24 @@ export interface AuthHelper {
 }
 
 export declare function createAuth(config: AuthConfig): AuthHelper;
+
+export {
+    PORTAL_ONLY_ACTIONS,
+    MODEL_ATTRIBUTION_PURPOSES,
+    deriveSigningKeyId,
+    narrowCapabilityAuthority,
+    mintCapabilityToken,
+    verifyCapabilityToken,
+    hashAttributionActor,
+    buildModelAttributionHeaders,
+    withModelRequestContext,
+    getModelRequestContext,
+} from './security.js';
+export type {
+    NarrowedCapabilityAuthorityResult,
+    MintCapabilityTokenOptions,
+    VerifyCapabilityTokenOptions,
+    VerifiedCapabilityTokenResult,
+    ModelRequestContext,
+    BuildModelAttributionHeadersOptions,
+} from './security.js';

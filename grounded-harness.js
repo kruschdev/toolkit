@@ -1670,11 +1670,55 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
         .join('\n');
 }
 
-function canonicalizeArgsValue(value) {
+function canonicalizeArgsValue(value, seen = new WeakSet()) {
+    if (typeof value === 'bigint') {
+        return `${value.toString()}n`;
+    }
+    if (value instanceof Date) {
+        return {
+            __type: 'Date',
+            value: Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString()
+        };
+    }
+    if (value instanceof RegExp) {
+        return { __type: 'RegExp', source: value.source, flags: value.flags };
+    }
+    if (typeof URL !== 'undefined' && value instanceof URL) {
+        return { __type: 'URL', href: value.href };
+    }
+    if (value instanceof Set) {
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        const values = [...value].map((item) => canonicalizeArgsValue(item, seen));
+        seen.delete(value);
+        return { __type: 'Set', values };
+    }
+    if (value instanceof Map) {
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        const entries = [...value.entries()].map(([k, v]) => [
+            canonicalizeArgsValue(k, seen),
+            canonicalizeArgsValue(v, seen)
+        ]);
+        seen.delete(value);
+        return { __type: 'Map', entries };
+    }
     if (Array.isArray(value)) {
-        return value.map((item) => canonicalizeArgsValue(item));
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        const out = value.map((item) => canonicalizeArgsValue(item, seen));
+        seen.delete(value);
+        return out;
     }
     if (value !== null && typeof value === 'object') {
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        if (typeof value.toJSON === 'function') {
+            const jsonVal = value.toJSON();
+            const out = jsonVal === value ? String(value) : canonicalizeArgsValue(jsonVal, seen);
+            seen.delete(value);
+            return out;
+        }
         const sorted = {};
         for (const key of Object.keys(value).sort()) {
             const propVal = value[key];
@@ -1682,10 +1726,11 @@ function canonicalizeArgsValue(value) {
                 if (typeof propVal === 'string' && CODE_HASH_NORMALIZED_KEYS.has(key.toLowerCase())) {
                     sorted[key] = normalizeCodeSnippetForHash(propVal, key);
                 } else {
-                    sorted[key] = canonicalizeArgsValue(propVal);
+                    sorted[key] = canonicalizeArgsValue(propVal, seen);
                 }
             }
         }
+        seen.delete(value);
         return sorted;
     }
     return value;
@@ -4630,4 +4675,1101 @@ export function createGroundedHarnessLoop(options = {}) {
         verifyStop,
         getStats
     };
+}
+
+function sanitizeForJson(value, ancestors = new WeakSet()) {
+    if (typeof value === 'bigint') return `${value.toString()}n`;
+    if (value === null || typeof value !== 'object') return value;
+    if (ancestors.has(value)) return '[Circular]';
+    if (value instanceof Date) {
+        return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+    }
+    ancestors.add(value);
+    try {
+        if (Array.isArray(value)) {
+            return value.map((item) => sanitizeForJson(item, ancestors));
+        }
+        if (typeof value.toJSON === 'function') {
+            const jsonVal = value.toJSON();
+            return jsonVal === value ? String(value) : sanitizeForJson(jsonVal, ancestors);
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            if (v !== undefined) {
+                out[k] = sanitizeForJson(v, ancestors);
+            }
+        }
+        return out;
+    } finally {
+        ancestors.delete(value);
+    }
+}
+
+function safeJsonStringify(value) {
+    return JSON.stringify(sanitizeForJson(value));
+}
+
+function parseStrictNonNegativeInt(value, fallback, minValue = 0) {
+    if (
+        value === undefined ||
+        value === null ||
+        value === '' ||
+        typeof value === 'boolean' ||
+        typeof value !== 'number' ||
+        !Number.isInteger(value) ||
+        value < minValue
+    ) {
+        return fallback;
+    }
+    return value;
+}
+
+function normalizeSoftRefusalPayloadFingerprint(payload, explicitFingerprint = null) {
+    if (typeof explicitFingerprint === 'string' && explicitFingerprint.trim().length > 0) {
+        return { fp: `exp:${explicitFingerprint.trim()}`, cacheable: true };
+    }
+    if (payload === undefined || payload === null) {
+        return { fp: 'empty:null', cacheable: false };
+    }
+    if (typeof payload === 'string') {
+        const clean = payload.trim().replace(/\s+/g, ' ');
+        if (!clean) {
+            return { fp: 'empty:str', cacheable: false };
+        }
+        const digest = crypto.createHash('sha256').update(`str:${clean}`).digest('hex').slice(0, 32);
+        return { fp: `str:${digest}`, cacheable: true };
+    }
+    const serialized = safeJsonStringify(canonicalizeArgsValue(payload));
+    const digest = crypto.createHash('sha256').update(`json:${serialized}`).digest('hex').slice(0, 32);
+    return { fp: `json:${digest}`, cacheable: true };
+}
+
+function hashNormalizedFindings(cleanFindings) {
+    const sorted = [...new Set(cleanFindings)].sort();
+    return crypto.createHash('sha256').update(safeJsonStringify(sorted)).digest('hex').slice(0, 16);
+}
+
+/**
+ * Create a one-shot evidence-backed soft-refusal gate (`NVIDIA/auto-ontology` `empty_result.py` /
+ * `fanout.py` pattern).
+ *
+ * When a submission triggers diagnostic warnings (e.g. a filtered query returning 0 rows or a
+ * suspected 1-to-many join fan-out), the gate refuses it *once* with concrete evidence and
+ * records its normalized `(payload, findings)` fingerprint. If the agent resubmits the identical
+ * payload with the same reviewed warnings — or if it is the episode's last turn — the gate
+ * accepts it cleanly. Missing/empty payloads without an explicit `fingerprint` are never memoized.
+ *
+ * @param {object} [options={}]
+ * @param {number} [options.maxTracked=256] - Bounded FIFO size of reviewed fingerprints
+ * @param {string} [options.resubmitInstruction] - Actionable resubmission hint appended to refusals
+ * @returns {object}
+ */
+export function createOneShotSoftRefusalGate({
+    maxTracked = 256,
+    resubmitInstruction = 'If this result is intentional after reviewing the evidence, resubmit the exact same payload again.'
+} = {}) {
+    const cap = parseStrictNonNegativeInt(maxTracked, 256, 1);
+    const reviewedFingerprints = new Set();
+    const reviewedPayloadMap = new Map();
+    let refusalsIssued = 0;
+    let resubmitsAccepted = 0;
+    let lastTurnBypasses = 0;
+
+    function rememberFingerprint(compositeFp, payloadFp) {
+        if (reviewedFingerprints.has(compositeFp)) return;
+        if (reviewedFingerprints.size >= cap) {
+            const oldest = reviewedFingerprints.values().next().value;
+            if (oldest !== undefined) {
+                reviewedFingerprints.delete(oldest);
+                const oldPayloadFp = reviewedPayloadMap.get(oldest);
+                reviewedPayloadMap.delete(oldest);
+                void oldPayloadFp;
+            }
+        }
+        reviewedFingerprints.add(compositeFp);
+        reviewedPayloadMap.set(compositeFp, payloadFp);
+    }
+
+    function evaluate({
+        payload,
+        fingerprint = null,
+        findings = [],
+        evidence = null,
+        isLastTurn = false,
+        reason = ''
+    } = {}) {
+        const cleanFindings = Array.isArray(findings)
+            ? findings.map((f) => String(f ?? '').trim()).filter(Boolean)
+            : [];
+        const { fp: payloadFp, cacheable } = normalizeSoftRefusalPayloadFingerprint(payload, fingerprint);
+        const compositeFp =
+            cleanFindings.length > 0 ? `${payloadFp}:${hashNormalizedFindings(cleanFindings)}` : payloadFp;
+
+        if (cleanFindings.length === 0) {
+            return {
+                allow: true,
+                action: 'ALLOW',
+                alreadyReviewed: false,
+                isLastTurn: Boolean(isLastTurn),
+                fingerprint: payloadFp,
+                findings: [],
+                evidence: null,
+                message: null
+            };
+        }
+
+        if (isLastTurn === true) {
+            lastTurnBypasses += 1;
+            return {
+                allow: true,
+                action: 'ALLOW_LAST_TURN',
+                alreadyReviewed: cacheable && reviewedFingerprints.has(compositeFp),
+                isLastTurn: true,
+                fingerprint: compositeFp,
+                findings: cleanFindings,
+                evidence,
+                message: null
+            };
+        }
+
+        if (cacheable && reviewedFingerprints.has(compositeFp)) {
+            resubmitsAccepted += 1;
+            return {
+                allow: true,
+                action: 'ALLOW_RESUBMIT',
+                alreadyReviewed: true,
+                isLastTurn: false,
+                fingerprint: compositeFp,
+                findings: cleanFindings,
+                evidence,
+                message: null
+            };
+        }
+
+        if (cacheable) {
+            rememberFingerprint(compositeFp, payloadFp);
+        }
+        refusalsIssued += 1;
+        const header = String(reason || '').trim() || 'Submission held once pending verification of diagnostic findings:';
+        const bulletBlock = cleanFindings.map((item) => `- ${item}`).join('\n');
+        const message = `${header}\n${bulletBlock}\n\n${resubmitInstruction}`;
+
+        return {
+            allow: false,
+            action: 'SOFT_REFUSE_ONCE',
+            alreadyReviewed: false,
+            isLastTurn: false,
+            fingerprint: compositeFp,
+            findings: cleanFindings,
+            evidence,
+            message
+        };
+    }
+
+    function hasReviewed(payloadOrFingerprint, explicitFingerprint = null, findings = null) {
+        if (explicitFingerprint) {
+            const expFp = `exp:${String(explicitFingerprint).trim()}`;
+            if (Array.isArray(findings) && findings.length > 0) {
+                const clean = findings.map((f) => String(f ?? '').trim()).filter(Boolean);
+                return reviewedFingerprints.has(`${expFp}:${hashNormalizedFindings(clean)}`);
+            }
+            for (const pfp of reviewedPayloadMap.values()) {
+                if (pfp === expFp) return true;
+            }
+            return reviewedFingerprints.has(String(explicitFingerprint).trim());
+        }
+        // Accept a fingerprint previously returned by evaluate().fingerprint directly
+        if (typeof payloadOrFingerprint === 'string' && reviewedFingerprints.has(payloadOrFingerprint.trim())) {
+            return true;
+        }
+        const { fp: payloadFp, cacheable } = normalizeSoftRefusalPayloadFingerprint(payloadOrFingerprint);
+        if (!cacheable) return false;
+        if (Array.isArray(findings) && findings.length > 0) {
+            const clean = findings.map((f) => String(f ?? '').trim()).filter(Boolean);
+            return reviewedFingerprints.has(`${payloadFp}:${hashNormalizedFindings(clean)}`);
+        }
+        for (const pfp of reviewedPayloadMap.values()) {
+            if (pfp === payloadFp) return true;
+        }
+        return false;
+    }
+
+    function reset() {
+        reviewedFingerprints.clear();
+        reviewedPayloadMap.clear();
+        refusalsIssued = 0;
+        resubmitsAccepted = 0;
+        lastTurnBypasses = 0;
+    }
+
+    function getMetrics() {
+        return {
+            trackedFingerprints: reviewedFingerprints.size,
+            refusalsIssued,
+            resubmitsAccepted,
+            lastTurnBypasses
+        };
+    }
+
+    return {
+        evaluate,
+        hasReviewed,
+        reset,
+        getMetrics
+    };
+}
+
+const FANOUT_MEASURE_FNS = new Set(['SUM', 'AVG', 'COUNT']);
+
+/**
+ * Deterministic catalog-proven join fan-out detector (`NVIDIA/auto-ontology` `fanout.py` pattern).
+ *
+ * Flags `SUM`, `AVG`, or `COUNT(col)` aggregates (excluding `COUNT(*)`, `COUNT(DISTINCT ...)`, and
+ * window aggregates) when the query joins another table on a single column whose catalog profile
+ * proves repeating values (`0 <= distinctRatio < 1.0`, not a declared single-column PK or `isUnique`
+ * column, not narrowed to 1 row per key, and not grouped by a unique key or full composite PK of
+ * the joined table). Supports 3-part `schema.table.col` group-by entries and aliased self-joins.
+ *
+ * @param {object} [input={}]
+ * @returns {{ hasFanoutRisk: boolean, warnings: Array<object> }}
+ */
+export function detectJoinFanoutRisk({
+    aggregates = [],
+    joinedTables = [],
+    keyProfiles = {},
+    groupByColumns = [],
+    narrowedTables = []
+} = {}) {
+    const safeAggregates = Array.isArray(aggregates) ? aggregates : [];
+    const safeJoined = Array.isArray(joinedTables) ? joinedTables : [];
+    const profiles = keyProfiles && typeof keyProfiles === 'object' ? keyProfiles : {};
+
+    const normalizedProfiles = new Map();
+    for (const [tbl, prof] of Object.entries(profiles)) {
+        if (!tbl || !prof || typeof prof !== 'object') continue;
+        const pk = Array.isArray(prof.pk) ? prof.pk.map((c) => String(c).toLowerCase()) : [];
+        const unique = new Set(pk.length === 1 ? pk : []);
+        if (Array.isArray(prof.unique)) {
+            for (const u of prof.unique) unique.add(String(u).toLowerCase());
+        }
+        const repeats = new Map();
+        if (prof.columns && typeof prof.columns === 'object') {
+            for (const [col, meta] of Object.entries(prof.columns)) {
+                const colKey = String(col).toLowerCase();
+                if (!meta || typeof meta !== 'object') continue;
+                if (meta.isUnique === true) {
+                    unique.add(colKey);
+                    continue;
+                }
+                const rawRatio = meta.distinctRatio;
+                const ratio =
+                    rawRatio !== undefined &&
+                    rawRatio !== null &&
+                    rawRatio !== '' &&
+                    typeof rawRatio !== 'boolean'
+                        ? Number(rawRatio)
+                        : null;
+                if (ratio !== null && Number.isFinite(ratio) && ratio >= 0 && ratio < 1.0 && !unique.has(colKey)) {
+                    repeats.set(colKey, ratio);
+                }
+            }
+        }
+        normalizedProfiles.set(String(tbl).toLowerCase(), { pk, unique, repeats });
+    }
+
+    const narrowedSet = new Set(
+        (Array.isArray(narrowedTables) ? narrowedTables : []).map((t) => String(t).toLowerCase())
+    );
+
+    const groupByByTable = new Map();
+    for (const rawCol of Array.isArray(groupByColumns) ? groupByColumns : []) {
+        const clean = String(rawCol ?? '').trim().toLowerCase();
+        const dotIdx = clean.lastIndexOf('.');
+        if (dotIdx <= 0 || dotIdx === clean.length - 1) continue;
+        const tbl = clean.slice(0, dotIdx);
+        const col = clean.slice(dotIdx + 1);
+        if (!groupByByTable.has(tbl)) groupByByTable.set(tbl, new Set());
+        groupByByTable.get(tbl).add(col);
+        // Also index bare table name for schema.table.col when profile is keyed by bare table
+        if (tbl.includes('.')) {
+            const bareTbl = tbl.slice(tbl.lastIndexOf('.') + 1);
+            if (!groupByByTable.has(bareTbl)) groupByByTable.set(bareTbl, new Set());
+            groupByByTable.get(bareTbl).add(col);
+        }
+    }
+
+    const warnings = [];
+    const seenKeys = new Set();
+
+    for (const agg of safeAggregates) {
+        if (!agg || typeof agg !== 'object') continue;
+        const fn = String(agg.fn || '').trim().toUpperCase();
+        if (!FANOUT_MEASURE_FNS.has(fn)) continue;
+        if (agg.distinct === true || agg.isWindow === true) continue;
+        const col = String(agg.column ?? '').trim();
+        if (fn === 'COUNT' && (!col || col === '*')) continue;
+        const aggTable = String(agg.table || '').trim().toLowerCase();
+        const aggAlias = agg.alias ? String(agg.alias).trim().toLowerCase() : null;
+        if (!aggTable) continue;
+
+        for (const joined of safeJoined) {
+            if (!joined || typeof joined !== 'object') continue;
+            const joinTable = String(joined.table || '').trim().toLowerCase();
+            const joinAlias = joined.alias ? String(joined.alias).trim().toLowerCase() : null;
+            if (!joinTable) continue;
+            const isDistinctSelfJoin =
+                joinTable === aggTable &&
+                (joined.selfJoin === true || (joinAlias && aggAlias && joinAlias !== aggAlias));
+            if (joinTable === aggTable && !isDistinctSelfJoin) continue;
+            // On an aliased self-join, narrowing the base/left table does NOT narrow the joined alias
+            const isNarrowed = isDistinctSelfJoin && joinAlias
+                ? narrowedSet.has(joinAlias)
+                : narrowedSet.has(joinTable) || (joinAlias && narrowedSet.has(joinAlias));
+            if (isNarrowed) continue;
+
+            const joinCols = Array.isArray(joined.joinColumns)
+                ? joined.joinColumns.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
+                : [];
+            if (joinCols.length !== 1) continue;
+            const joinCol = joinCols[0];
+
+            const prof = normalizedProfiles.get(joinTable);
+            if (!prof) continue;
+            if (prof.unique.has(joinCol)) continue;
+            if (!prof.repeats.has(joinCol)) continue;
+
+            // Check if GROUP BY holds a unique key or full composite PK of the joined table.
+            // On an aliased self-join, only check the joined alias; otherwise merge table + alias columns.
+            const groupedCols = new Set();
+            if (isDistinctSelfJoin && joinAlias) {
+                for (const c of groupByByTable.get(joinAlias) || []) groupedCols.add(c);
+            } else {
+                for (const c of groupByByTable.get(joinTable) || []) groupedCols.add(c);
+                if (joinAlias) {
+                    for (const c of groupByByTable.get(joinAlias) || []) groupedCols.add(c);
+                }
+            }
+            if (groupedCols.size > 0) {
+                let groupedByUnique = false;
+                for (const u of prof.unique) {
+                    if (groupedCols.has(u)) {
+                        groupedByUnique = true;
+                        break;
+                    }
+                }
+                if (!groupedByUnique && prof.pk.length > 1 && prof.pk.every((k) => groupedCols.has(k))) {
+                    groupedByUnique = true;
+                }
+                if (groupedByUnique) continue;
+            }
+
+            const ratio = prof.repeats.get(joinCol);
+            const dedupeKey = `${fn}:${aggTable}.${col.toLowerCase()}:${joinTable}${joinAlias ? `@${joinAlias}` : ''}.${joinCol}`;
+            if (seenKeys.has(dedupeKey)) continue;
+            seenKeys.add(dedupeKey);
+
+            warnings.push({
+                aggregate: `${fn}(${aggTable}.${col})`,
+                fanoutTable: joinTable,
+                joinColumn: joinCol,
+                distinctRatio: ratio,
+                message: `${fn}(${aggTable}.${col}) may be inflated by 1-to-many join to "${joinTable}" on repeating column "${joinCol}" (distinctRatio=${ratio}). Pre-aggregate "${joinTable}" in a CTE or subquery first.`
+            });
+        }
+    }
+
+    return {
+        hasFanoutRisk: warnings.length > 0,
+        warnings
+    };
+}
+
+function sliceUtf16Safe(str, maxChars) {
+    if (str.length <= maxChars) return str;
+    if (maxChars <= 0) return '';
+    const lastCode = str.charCodeAt(maxChars - 1);
+    const cut = lastCode >= 0xd800 && lastCode <= 0xdbff ? maxChars - 1 : maxChars;
+    return str.slice(0, cut);
+}
+
+/**
+ * Create a ReAct tool-loop discipline controller (`NVIDIA/auto-ontology` `react/loop.py` pattern):
+ *
+ * 1. Short-circuits identical repeat non-terminal tool calls (returning the cached observation
+ *    without re-executing) while **still charging the tool budget**. Terminal tools (e.g. `submit`)
+ *    are exempt from duplicate short-circuiting so one-shot soft-refusal resubmissions never deadlock.
+ * 2. Funnels exposed tools on the final remaining budget turn (`budgetRemaining === 1`) down to
+ *    **terminal tools only**, and exposes `[]` once budget is exhausted (`budgetRemaining === 0`).
+ * 3. Rejects prose-only final answers until at least one lookup/retrieval tool succeeds (`ok !== false`).
+ * 4. Caps observations safely (without splitting UTF-16 surrogate pairs) and caps consecutive no-tool turns.
+ *
+ * @param {object} [options={}]
+ * @returns {object}
+ */
+export function createReactLoopDiscipline({
+    maxToolCalls = 24,
+    terminalToolNames = ['submit'],
+    lookupToolNames = [],
+    maxConsecutiveNudges = 2,
+    requireLookupForProseAnswer = true,
+    maxObservationChars = 8000
+} = {}) {
+    const budgetCap = parseStrictNonNegativeInt(maxToolCalls, 24, 1);
+    const nudgeCap = parseStrictNonNegativeInt(maxConsecutiveNudges, 2, 0);
+    const obsCap = parseStrictNonNegativeInt(maxObservationChars, 8000, 1);
+
+    const terminalSet = new Set(
+        (Array.isArray(terminalToolNames) ? terminalToolNames : [])
+            .map((t) => String(t ?? '').trim().toLowerCase())
+            .filter(Boolean)
+    );
+    const lookupList = (Array.isArray(lookupToolNames) ? lookupToolNames : [])
+        .map((t) => String(t ?? '').trim())
+        .filter(Boolean);
+    const lookupSet = new Set(lookupList.map((t) => t.toLowerCase()));
+
+    let toolCallsUsed = 0;
+    let duplicateCallsBlocked = 0;
+    let consecutiveNudges = 0;
+    let lookupPerformed = false;
+    const executedLookups = new Set();
+    const priorObservations = new Map();
+
+    function getBudgetRemaining() {
+        return Math.max(0, budgetCap - toolCallsUsed);
+    }
+
+    function beforeToolCall(toolName, args = {}) {
+        const cleanName = String(toolName ?? '').trim();
+        const lowerName = cleanName.toLowerCase();
+        const callSignature = buildCanonicalCallSignature(cleanName, args);
+
+        consecutiveNudges = 0;
+
+        if (toolCallsUsed >= budgetCap) {
+            return {
+                allow: false,
+                action: 'BUDGET_EXHAUSTED',
+                duplicate: false,
+                callSignature,
+                priorTurn: null,
+                priorObservation: null,
+                toolCallsUsed,
+                budgetRemaining: 0,
+                isLastTurn: true,
+                message: `Tool call budget exhausted (${budgetCap} max calls reached).`
+            };
+        }
+
+        toolCallsUsed += 1;
+        const budgetRemaining = getBudgetRemaining();
+        const isLastTurn = budgetRemaining === 0;
+
+        if (!terminalSet.has(lowerName) && priorObservations.has(callSignature)) {
+            duplicateCallsBlocked += 1;
+            const prev = priorObservations.get(callSignature);
+            return {
+                allow: false,
+                action: 'SHORT_CIRCUIT_DUPLICATE',
+                duplicate: true,
+                callSignature,
+                priorTurn: prev.turn,
+                priorObservation: prev.observation,
+                toolCallsUsed,
+                budgetRemaining,
+                isLastTurn,
+                message: `Identical call to "${cleanName}" already ran at call #${prev.turn} (counted against budget; reusing prior result without re-executing).`
+            };
+        }
+
+        return {
+            allow: true,
+            action: 'EXECUTE',
+            duplicate: false,
+            callSignature,
+            priorTurn: null,
+            priorObservation: null,
+            toolCallsUsed,
+            budgetRemaining,
+            isLastTurn,
+            message: null
+        };
+    }
+
+    function recordToolObservation(toolName, args = {}, observationText = '', { ok = true, cacheable = true } = {}) {
+        const cleanName = String(toolName ?? '').trim();
+        const lowerName = cleanName.toLowerCase();
+        const callSignature = buildCanonicalCallSignature(cleanName, args);
+        const raw =
+            observationText === null || observationText === undefined
+                ? ''
+                : typeof observationText === 'string'
+                  ? observationText
+                  : safeJsonStringify(observationText);
+        const truncated = raw.length > obsCap;
+        const head = truncated ? sliceUtf16Safe(raw, obsCap) : raw;
+        const omittedChars = truncated ? raw.length - head.length : 0;
+        const observation = truncated ? `${head}\n...[truncated ${omittedChars} chars]` : raw;
+
+        if (ok !== false && lookupSet.has(lowerName)) {
+            lookupPerformed = true;
+            executedLookups.add(cleanName);
+        }
+
+        if (ok !== false && cacheable !== false && !terminalSet.has(lowerName)) {
+            priorObservations.set(callSignature, {
+                turn: toolCallsUsed,
+                observation,
+                truncated,
+                omittedChars
+            });
+        }
+
+        return {
+            callSignature,
+            observation,
+            truncated,
+            omittedChars
+        };
+    }
+
+    function selectExposedTools(allTools = []) {
+        const safeTools = Array.isArray(allTools) ? allTools : [];
+        const remaining = getBudgetRemaining();
+        if (remaining <= 0) {
+            return [];
+        }
+        if (remaining > 1 || terminalSet.size === 0) {
+            return safeTools;
+        }
+        const terminalOnly = safeTools.filter((tool) => {
+            const name = String(tool?.name ?? tool?.function?.name ?? '').trim().toLowerCase();
+            return terminalSet.has(name);
+        });
+        return terminalOnly.length > 0 ? terminalOnly : safeTools;
+    }
+
+    function validateTerminalAnswer({ text = '', hasExecutablePayload = false } = {}) {
+        if (hasExecutablePayload) {
+            return { allow: true, action: 'ACCEPT_ANSWER', reason: null };
+        }
+        const cleanText = String(text ?? '').trim();
+        if (!cleanText) {
+            return {
+                allow: false,
+                action: 'REJECT_EMPTY_ANSWER',
+                reason: 'Terminal answer cannot be empty when no executable payload is provided.'
+            };
+        }
+        if (requireLookupForProseAnswer && lookupSet.size > 0 && !lookupPerformed) {
+            return {
+                allow: false,
+                action: 'REJECT_UNGROUNDED_PROSE',
+                reason: `Prose answer rejected: invoke a lookup tool (${lookupList.join(' or ')}) before answering without an executable payload.`
+            };
+        }
+        return { allow: true, action: 'ACCEPT_ANSWER', reason: null };
+    }
+
+    function recordNoToolTurn() {
+        consecutiveNudges += 1;
+        if (consecutiveNudges > nudgeCap) {
+            return {
+                allowNudge: false,
+                action: 'REFUSE_NO_TOOL_CALL',
+                consecutiveNudges,
+                maxConsecutiveNudges: nudgeCap
+            };
+        }
+        return {
+            allowNudge: true,
+            action: 'NUDGE_TOOL_CALL',
+            consecutiveNudges,
+            maxConsecutiveNudges: nudgeCap
+        };
+    }
+
+    function reset() {
+        toolCallsUsed = 0;
+        duplicateCallsBlocked = 0;
+        consecutiveNudges = 0;
+        lookupPerformed = false;
+        executedLookups.clear();
+        priorObservations.clear();
+    }
+
+    function getState() {
+        const remaining = getBudgetRemaining();
+        return {
+            maxToolCalls: budgetCap,
+            toolCallsUsed,
+            budgetRemaining: remaining,
+            isLastTurn: remaining <= 1,
+            duplicateCallsBlocked,
+            consecutiveNudges,
+            maxConsecutiveNudges: nudgeCap,
+            lookupPerformed,
+            executedLookups: [...executedLookups],
+            cachedObservations: priorObservations.size
+        };
+    }
+
+    return {
+        beforeToolCall,
+        recordToolObservation,
+        selectExposedTools,
+        validateTerminalAnswer,
+        recordNoToolTurn,
+        reset,
+        getState
+    };
+}
+
+// ============================================================================
+// Harvested QM Patterns: Ring-0 Mid-Turn Steering Router, Peer-Wake Circuit
+// Breaker & Honest Masked Approval-Summary Truncation
+// ============================================================================
+
+const AUTOMATION_ORIGINS = new Set(['cron', 'webhook', 'loop', 'swarm', 'monitor', 'watch']);
+
+function isExplicitHaltText(text, selfHandle = '') {
+    if (typeof text !== 'string') return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const tag = typeof selfHandle === 'string' && selfHandle.trim() ? `@${selfHandle.trim().replace(/^@/, '')}` : '';
+    let rest = trimmed;
+    if (tag && trimmed.toLowerCase().startsWith(tag.toLowerCase())) {
+        const after = trimmed.slice(tag.length);
+        if (/^[:,]?\s+/.test(after)) {
+            rest = after.replace(/^[:,]?\s+/, '').trim();
+        }
+    }
+    return /^stop[.!]?$/i.test(rest);
+}
+
+/**
+ * Deterministic Ring-0 delegation and mid-turn message router:
+ * - Enforces that a bot message can NEVER abort or steer a live human-initiated turn
+ * - Distinguishes single-turn parent interrupts (`abort_turn`, keeping child subagents alive
+ *   so their completions wake the parent) from explicit whole-tree halts (`abort_tree`)
+ * - Deduplicates repeated in-flight `dedupKey` payloads
+ * - Prevents accidental steering into background automation turns unless explicitly requested
+ *
+ * @param {object} incoming
+ * @param {string} [incoming.origin='human']
+ * @param {string} [incoming.text='']
+ * @param {string} [incoming.actorId='']
+ * @param {string} [incoming.selfHandle='']
+ * @param {string} [incoming.modelAccount]
+ * @param {string} [incoming.dedupKey]
+ * @param {boolean} [incoming.bot=false]
+ * @param {boolean} [incoming.explicitSteer=false]
+ * @param {boolean} [incoming.interruptOnly=false]
+ * @param {boolean} [incoming.abortTree=false]
+ * @param {object|null|undefined} liveTurn
+ * @param {{ midTurn?: 'steer'|'queue' }} [prefs={}]
+ * @returns {{ action: 'abort_tree'|'abort_turn'|'steer'|'queue_turn'|'drop_duplicate', keepChildrenRunning: boolean, reason: string }}
+ */
+export function routeMidTurnMessage(incoming = {}, liveTurn = null, prefs = {}) {
+    const msg = incoming && typeof incoming === 'object' ? incoming : {};
+    const origin = String(msg.origin ?? 'human');
+
+    if (!liveTurn || typeof liveTurn !== 'object') {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'nothing-live' };
+    }
+
+    const liveKind = liveTurn.kind === 'descendants' ? 'descendants' : 'run';
+    if (
+        liveKind === 'run' &&
+        typeof msg.dedupKey === 'string' &&
+        msg.dedupKey.length > 0 &&
+        msg.dedupKey === liveTurn.dedupKey
+    ) {
+        return { action: 'drop_duplicate', keepChildrenRunning: true, reason: 'duplicate' };
+    }
+
+    const incomingIsBot = msg.bot === true;
+    const liveIsBot = liveKind === 'run' && liveTurn.bot === true;
+    const botIntoHumansWork = incomingIsBot && !liveIsBot;
+    if (botIntoHumansWork) {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'bot-cannot-interrupt-human' };
+    }
+
+    const isHuman = origin === 'human';
+    const isSystem = origin === 'system';
+    const isHalt =
+        ((isHuman || isSystem) && msg.abortTree === true) ||
+        (isHuman && isExplicitHaltText(msg.text ?? '', msg.selfHandle ?? ''));
+
+    if (isHalt) {
+        return { action: 'abort_tree', keepChildrenRunning: false, reason: 'explicit-halt' };
+    }
+
+    if (msg.interruptOnly === true) {
+        if (liveKind === 'descendants') {
+            return { action: 'queue_turn', keepChildrenRunning: true, reason: 'only-subagents-live' };
+        }
+        return { action: 'abort_turn', keepChildrenRunning: true, reason: 'parent-interrupt' };
+    }
+
+    if (liveKind === 'descendants') {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'only-subagents-live' };
+    }
+
+    if (
+        typeof msg.modelAccount === 'string' &&
+        typeof liveTurn.modelAccount === 'string' &&
+        msg.modelAccount !== liveTurn.modelAccount
+    ) {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'account-mismatch' };
+    }
+
+    const liveOrigin = String(liveTurn.origin ?? 'human');
+    if (AUTOMATION_ORIGINS.has(liveOrigin) && msg.explicitSteer !== true) {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'automation-live' };
+    }
+
+    if (prefs?.midTurn === 'queue' && msg.explicitSteer !== true) {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'queue-preference' };
+    }
+
+    if (origin !== 'human' && origin !== 'ambient' && msg.explicitSteer !== true) {
+        return { action: 'queue_turn', keepChildrenRunning: true, reason: 'non-interactive-origin' };
+    }
+
+    return { action: 'steer', keepChildrenRunning: true, reason: 'mid-turn-steer' };
+}
+
+/**
+ * Circuit breaker capping consecutive peer-to-peer agent wakes (default `8`) per conversation
+ * or agent thread, resetting automatically whenever a human turn intervenes.
+ *
+ * @param {{ maxConsecutiveWakes?: number }} [options={}]
+ */
+export function createPeerWakeGuard(options = {}) {
+    const rawCap = options?.maxConsecutiveWakes;
+    if (rawCap !== undefined && (typeof rawCap !== 'number' || !Number.isInteger(rawCap) || rawCap < 1)) {
+        throw new RangeError('maxConsecutiveWakes must be a positive integer.');
+    }
+    const maxConsecutiveWakes = rawCap ?? 8;
+    /** @type {Map<string, number>} */
+    const counts = new Map();
+
+    function keyOf(targetId) {
+        if (typeof targetId !== 'string' || !targetId.trim()) {
+            throw new TypeError('targetId must be a non-empty string.');
+        }
+        return targetId.trim();
+    }
+
+    return {
+        maxConsecutiveWakes,
+
+        recordPeerWake(targetId) {
+            const key = keyOf(targetId);
+            const current = counts.get(key) ?? 0;
+            if (current >= maxConsecutiveWakes) {
+                return {
+                    allowed: false,
+                    count: current,
+                    maxConsecutiveWakes,
+                    remaining: 0,
+                    code: 'PEER_WAKE_LIMIT_EXCEEDED'
+                };
+            }
+            const next = current + 1;
+            counts.set(key, next);
+            return {
+                allowed: true,
+                count: next,
+                maxConsecutiveWakes,
+                remaining: maxConsecutiveWakes - next,
+                code: 'OK'
+            };
+        },
+
+        recordHumanTurn(targetId) {
+            const key = keyOf(targetId);
+            counts.delete(key);
+        },
+
+        getCount(targetId) {
+            return counts.get(keyOf(targetId)) ?? 0;
+        },
+
+        reset(targetId) {
+            if (targetId === undefined) {
+                counts.clear();
+            } else {
+                counts.delete(keyOf(targetId));
+            }
+        }
+    };
+}
+
+/**
+ * Redact secrets FIRST and bound a command/approval summary to `maxChars` on a UTF-16
+ * surrogate-safe boundary, ALWAYS appending an explicit `[TRUNCATED: N chars omitted]`
+ * marker when shortened so human approvers are never misled by silently cut arguments.
+ *
+ * @param {unknown} text
+ * @param {((s: string) => string)|null|undefined} [masker]
+ * @param {number} [maxChars=500]
+ * @returns {{ text: string, truncated: boolean, originalLength: number, omittedChars: number, masked: boolean }}
+ */
+export function redactAndBoundSummary(text, masker = null, maxChars = 500) {
+    if (maxChars !== undefined && (typeof maxChars !== 'number' || !Number.isInteger(maxChars) || maxChars < 1)) {
+        throw new RangeError('maxChars must be a positive integer.');
+    }
+    const raw = text === null || text === undefined ? '' : String(text);
+    const maskedText = typeof masker === 'function' ? String(masker(raw)) : raw;
+    const masked = maskedText !== raw;
+    const limit = maxChars ?? 500;
+
+    if (maskedText.length <= limit) {
+        return {
+            text: maskedText,
+            truncated: false,
+            originalLength: maskedText.length,
+            omittedChars: 0,
+            masked
+        };
+    }
+
+    const safeCut = (str, n) => {
+        if (n <= 0) return '';
+        const slice = str.slice(0, n);
+        const last = slice.charCodeAt(slice.length - 1);
+        return last >= 0xd800 && last <= 0xdbff ? slice.slice(0, -1) : slice;
+    };
+
+    // Solve marker length iteratively so final text fits cleanly when limit allows
+    let omitted = maskedText.length;
+    let prefixLen = 0;
+    let suffix = '';
+    for (let i = 0; i < 4; i += 1) {
+        suffix = ` [TRUNCATED: ${omitted} chars omitted]`;
+        const avail = Math.max(0, limit - suffix.length);
+        const head = safeCut(maskedText, avail);
+        prefixLen = head.length;
+        const nextOmitted = maskedText.length - prefixLen;
+        if (nextOmitted === omitted) break;
+        omitted = nextOmitted;
+    }
+
+    const head = safeCut(maskedText, prefixLen);
+    const finalOmitted = maskedText.length - head.length;
+    const finalSuffix = `[TRUNCATED: ${finalOmitted} chars omitted]`;
+    const combined = head.length > 0 ? `${head} ${finalSuffix}` : finalSuffix;
+
+    return {
+        text: combined,
+        truncated: true,
+        originalLength: maskedText.length,
+        omittedChars: finalOmitted,
+        masked
+    };
+}
+
+// ============================================================================
+// Harvested QM Pattern: Zero-Roundtrip Linux/Cgroup Sandbox Load & Timing Probe
+// ============================================================================
+
+/**
+ * Default strain thresholds and telemetry marker for zero-roundtrip Linux/cgroup sandbox probing.
+ */
+export const SANDBOX_LOAD_DEFAULTS = Object.freeze({
+    marker: '__KRUSCH_LOAD__',
+    ioSatFull60: 50,
+    memWarnPct: 85,
+    diskWarnPct: 90,
+    loadWarnPerCore: 1.5
+});
+
+/**
+ * Safely POSIX single-quote a shell argument (`'...'` with internal `'` escaped as `'\''`).
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function shellQuoteSingle(value) {
+    const str = value === null || value === undefined ? '' : String(value);
+    return `'${str.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Wrap a POSIX shell command to piggyback Linux PSI IO pressure (`full avg60`), `loadavg`,
+ * cgroup v2/v1-aware memory (`current - inactive_file` vs `max`, `/proc/meminfo` fallback),
+ * workdir disk usage (`df -Pk .`), and monotonic `/proc/uptime` timing while preserving the
+ * wrapped command's exact exit code.
+ *
+ * @param {string} command - Shell command to wrap
+ * @param {{ marker?: string }} [options={}]
+ * @returns {string}
+ */
+export function wrapCommandWithLoadProbe(command, options = {}) {
+    if (typeof command !== 'string' || command.length === 0) {
+        throw new TypeError('wrapCommandWithLoadProbe requires a non-empty command string.');
+    }
+    const marker =
+        typeof options?.marker === 'string' && /^[A-Za-z0-9_:-]{4,64}$/.test(options.marker)
+            ? options.marker
+            : SANDBOX_LOAD_DEFAULTS.marker;
+
+    const uptime = (varName) => `{ read ${varName} __k_idle < /proc/uptime; } 2>/dev/null || ${varName}=-`;
+    const probe = [
+        `io=$(awk '/^full/{split($3,a,"=");print a[2];exit}' /proc/pressure/io 2>/dev/null)`,
+        `ld=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)`,
+        `lim=$(cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null | head -n1)`,
+        `cur=$(cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null | head -n1)`,
+        `ina=$(awk '/^(total_)?inactive_file /{print $2;exit}' /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory/memory.stat 2>/dev/null)`,
+        `mem=$(awk -v l="$lim" -v c="$cur" -v i="\${ina:-0}" '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{if(!t)exit;u=(t-a)*1024;t*=1024;if(l~/^[0-9]+$/&&l<t&&c~/^[0-9]+$/){t=l;u=c-i;if(u<0)u=0}print int(u/1048576), int(t/1048576)}' /proc/meminfo 2>/dev/null)`,
+        `dsk=$(df -Pk . 2>/dev/null | awk 'NR==2{print $3, $2}')`,
+        `printf '\\n${marker} %s %s %s %s %s %s\\n' "\${io:--}" "\${ld:--}" "\${mem:-- -}" "\${dsk:-- -}" "\${__k_t0:--}" "\${__k_t1:--}"`
+    ].join('\n');
+
+    return `${uptime('__k_t0')}\n(eval ${shellQuoteSingle(command)})\n__k_rc=$?\n${uptime('__k_t1')}\n(set +eu\n${probe}\n) 2>/dev/null\n(exit $__k_rc)`;
+}
+
+const STRICT_PROBE_NUM_RE = /^\d+(?:\.\d+)?$/;
+
+function parseProbeFloat(raw) {
+    if (raw === undefined || raw === null || raw === '-') return null;
+    const str = String(raw);
+    if (!STRICT_PROBE_NUM_RE.test(str)) return null;
+    const value = Number(str);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Strip the piggybacked load-probe trailer from `stdout` and return the clean stdout,
+ * parsed provider-independent `sample`, and monotonic `commandMs`.
+ * Only strips a marker line at the tail of stdout with 8 valid tokens so spoofed mid-stdout
+ * lines are never silently removed.
+ *
+ * @param {string} stdout
+ * @param {{ nowMs?: number, marker?: string }} [options={}]
+ * @returns {{ stdout: string, sample?: object, commandMs?: number }}
+ */
+export function extractLoadSample(stdout, options = {}) {
+    const raw = stdout === null || stdout === undefined ? '' : String(stdout);
+    const marker =
+        typeof options?.marker === 'string' && /^[A-Za-z0-9_:-]{4,64}$/.test(options.marker)
+            ? options.marker
+            : SANDBOX_LOAD_DEFAULTS.marker;
+    const nowMs = Number.isFinite(options?.nowMs) ? Number(options.nowMs) : Date.now();
+
+    let at = raw.lastIndexOf(`\n${marker} `);
+    let prefixLen = marker.length + 2;
+    if (at < 0) {
+        if (raw.startsWith(`${marker} `)) {
+            at = 0;
+            prefixLen = marker.length + 1;
+        } else {
+            return { stdout: raw };
+        }
+    }
+
+    const end = raw.indexOf('\n', at + 1);
+    const trailing = end < 0 ? '' : raw.slice(end + 1);
+    if (trailing.trim().length > 0) {
+        return { stdout: raw };
+    }
+
+    const line = raw.slice(at + prefixLen, end < 0 ? undefined : end).trim();
+    const fields = line.split(/\s+/);
+    if (fields.length !== 8 || !fields.every((f) => f === '-' || STRICT_PROBE_NUM_RE.test(f))) {
+        return { stdout: raw };
+    }
+
+    const rest = raw.slice(0, at) + trailing;
+    const [io, load1, memUsed, memTotal, diskUsedKb, diskTotalKb, startedAt, endedAt] = fields.map(parseProbeFloat);
+    const timed =
+        startedAt !== null && endedAt !== null && endedAt >= startedAt
+            ? { commandMs: Math.round((endedAt - startedAt) * 1000) }
+            : {};
+
+    if (load1 === null || memUsed === null || !memTotal || diskUsedKb === null || !diskTotalKb) {
+        return { stdout: rest, ...timed };
+    }
+
+    const round1 = (val) => Math.round(val * 10) / 10;
+    const diskUsedGb = round1(diskUsedKb / 1_048_576);
+    const diskTotalGb = round1(diskTotalKb / 1_048_576);
+    const memUsedPct = round1((memUsed / memTotal) * 100);
+    const diskUsedPct = round1((diskUsedKb / diskTotalKb) * 100);
+
+    return {
+        stdout: rest,
+        ...timed,
+        sample: {
+            sampledAt: nowMs,
+            ioFull60: io,
+            load1,
+            memUsedMb: memUsed,
+            memTotalMb: memTotal,
+            memUsedPct,
+            diskUsedGb,
+            diskTotalGb,
+            diskUsedPct
+        }
+    };
+}
+
+/**
+ * Format a concise one-line sandbox strain alert ONLY when a load sample crosses
+ * strain thresholds (or `shared: true`). Returns `null` when healthy so prompt context
+ * stays completely silent and KV-cache-clean.
+ *
+ * @param {object|null|undefined} sample - Sample returned by `extractLoadSample`
+ * @param {object} [options={}]
+ * @returns {string|null}
+ */
+export function formatSandboxLoadAlert(sample, options = {}) {
+    if (!sample || typeof sample !== 'object') return null;
+
+    const ioThresh = Number.isFinite(options?.ioSatFull60) ? options.ioSatFull60 : SANDBOX_LOAD_DEFAULTS.ioSatFull60;
+    const memThresh = Number.isFinite(options?.memWarnPct) ? options.memWarnPct : SANDBOX_LOAD_DEFAULTS.memWarnPct;
+    const diskThresh = Number.isFinite(options?.diskWarnPct) ? options.diskWarnPct : SANDBOX_LOAD_DEFAULTS.diskWarnPct;
+    const loadPerCore = Number.isFinite(options?.loadWarnPerCore)
+        ? options.loadWarnPerCore
+        : SANDBOX_LOAD_DEFAULTS.loadWarnPerCore;
+    const cpuCores = Number.isFinite(options?.cpuCores) && options.cpuCores >= 1 ? options.cpuCores : 1;
+    const label = typeof options?.label === 'string' && options.label.trim() ? options.label.trim() : 'sandbox';
+
+    const memPct =
+        Number.isFinite(sample.memUsedPct)
+            ? sample.memUsedPct
+            : sample.memTotalMb > 0
+                ? Math.round((sample.memUsedMb / sample.memTotalMb) * 1000) / 10
+                : 0;
+    const diskPct =
+        Number.isFinite(sample.diskUsedPct)
+            ? sample.diskUsedPct
+            : sample.diskTotalGb > 0
+                ? Math.round((sample.diskUsedGb / sample.diskTotalGb) * 1000) / 10
+                : 0;
+
+    const reasons = [];
+    if (sample.ioFull60 !== null && sample.ioFull60 !== undefined && sample.ioFull60 >= ioThresh) {
+        reasons.push(`io_psi60=${sample.ioFull60}%`);
+    }
+    if (memPct >= memThresh) {
+        reasons.push(`mem=${sample.memUsedMb}/${sample.memTotalMb}MB (${memPct}%)`);
+    }
+    if (diskPct >= diskThresh) {
+        reasons.push(`disk=${sample.diskUsedGb}/${sample.diskTotalGb}GB (${diskPct}%)`);
+    }
+    if (Number.isFinite(sample.load1) && sample.load1 >= cpuCores * loadPerCore) {
+        reasons.push(`load1=${sample.load1}`);
+    }
+
+    if (reasons.length === 0 && options?.shared !== true) {
+        return null;
+    }
+
+    const status = reasons.length > 0 ? `STRAINED (${reasons.join(', ')})` : 'SHARED';
+    const ioPart =
+        sample.ioFull60 !== null && sample.ioFull60 !== undefined ? ` io60=${sample.ioFull60}%` : '';
+    return `[${label} ${status}] load1=${sample.load1} mem=${sample.memUsedMb}/${sample.memTotalMb}MB (${memPct}%) disk=${sample.diskUsedGb}/${sample.diskTotalGb}GB (${diskPct}%)${ioPart}`;
 }

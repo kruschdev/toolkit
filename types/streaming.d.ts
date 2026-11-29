@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ChatOptions, LLMConfig } from './llm.js';
+import type { WatchdogOptions } from './inference-guard.js';
 
 export interface SseResponseOptions {
     heartbeatMs?: number;
@@ -37,6 +38,7 @@ export interface StreamChatOptions {
     heartbeatMs?: number;
     corsOrigin?: string | false | null;
     retryMs?: number;
+    watchdog?: boolean | WatchdogOptions;
 }
 
 export interface StreamChatResult {

@@ -278,3 +278,40 @@ export async function createMcpServer(name, version, tools = [], toolHandler, op
   return server;
 }
 
+/**
+ * Create a canonical `INV-STACK-03` read-only `check_readiness` MCP tool definition
+ * pairing with `createCompositeReadinessCheck` from `@krusch/toolkit/http`.
+ *
+ * @param {object} [options={}]
+ * @param {string} [options.name='check_readiness']
+ * @param {string} [options.title='Check Deployment Readiness']
+ * @param {string} [options.description]
+ * @returns {object}
+ */
+export function defineReadinessMcpTool({
+  name = 'check_readiness',
+  title = 'Check Deployment Readiness',
+  description =
+    'Run a tri-state composite readiness verdict across required subsystems before issuing expensive queries. Returns ready (boolean), per-subsystem checks (true/false/null), actionable blockers, and unverified permission gaps (403) while surfacing 401 credential failures explicitly.',
+  inputSchema,
+  annotations = {},
+  ...rest
+} = {}) {
+  return defineMcpTool({
+    ...rest,
+    name,
+    title,
+    description,
+    inputSchema: inputSchema || {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations,
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
+}
+

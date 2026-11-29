@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    attachBrowserLifecycleGuard,
     connectBrowserOverCdp,
     createInputRedactor,
     createBrowserControlLease,
+    launchBrowser,
     scrapeHtml,
     captureScreenshot,
+    withBrowser,
     DEFAULT_REDACTION_MARKER
 } from './browser.js';
 
@@ -170,4 +173,48 @@ test('scrapeHtml and captureScreenshot detach cleanly over CDP without closing r
         }),
         (err) => err.code === 'SCREENSHOTS_BLOCKED_AFTER_TAKEOVER'
     );
+});
+
+test('withBrowser and attachBrowserLifecycleGuard guarantee teardown on throw and TTL expiry', async () => {
+    let closeCount = 0;
+    let killSignal = null;
+    const fakeProc = { killed: false, kill: (sig) => { killSignal = sig; fakeProc.killed = true; } };
+    const makeFakeBrowser = () => ({
+        process: () => fakeProc,
+        once: () => {},
+        close: async () => { closeCount += 1; }
+    });
+
+    await assert.rejects(
+        () => withBrowser(async () => { throw new Error('boom'); }, {
+            launchFn: async () => makeFakeBrowser(),
+            maxLifetimeMs: 60_000
+        }),
+        /boom/
+    );
+    assert.equal(closeCount, 1);
+    assert.equal(killSignal, 'SIGKILL');
+
+    // TTL watchdog closes & force-kills a leaked browser automatically
+    let ttlClosed = false;
+    let ttlKilled = false;
+    const leakedProc = { killed: false, kill: () => { ttlKilled = true; leakedProc.killed = true; } };
+    const leakedBrowser = attachBrowserLifecycleGuard({
+        process: () => leakedProc,
+        once: () => {},
+        close: async () => { ttlClosed = true; }
+    }, { maxLifetimeMs: 30 });
+    assert.ok(leakedBrowser);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(ttlClosed, true);
+    assert.equal(ttlKilled, true);
+
+    // launchBrowser wires the guard automatically
+    let launchedClosed = false;
+    const b = await launchBrowser({
+        launchFn: async () => ({ process: () => ({ killed: true, kill: () => {} }), once: () => {}, close: async () => { launchedClosed = true; } }),
+        maxLifetimeMs: 0
+    });
+    await b.close();
+    assert.equal(launchedClosed, true);
 });

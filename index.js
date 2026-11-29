@@ -156,14 +156,19 @@ export { createKvCacheManager, calculateKvCacheMetrics, calculateGvaFootprint, c
 // Diverse Hypothesis Deliberation (DHD) & Trajectory Value Engine (arXiv: 2608.14375 & arXiv: 2608.25937)
 export { extractTrajectoryValue, evaluateDHDConsensus } from './dhd-deliberation.js';
 
-// ModularRSI & Continual RSI via Self-Improvement Memory (arXiv: 2609.14857 & arXiv: 2611.18856)
+// ModularRSI, Continual RSI (SIM) & GUARD Regret-Guided Stabilization (arXiv: 2609.14857 / 2611.18856 / 2611.23476)
 export {
     createModularRsiHarness,
     createSelfImprovementMemory,
+    computePairedCriterionRegret,
+    evaluateSoftHurtGate,
+    createRejectionLedger,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
-    SIM_GUIDANCE_RULES
+    SIM_GUIDANCE_RULES,
+    SOFT_HURT_DECISIONS,
+    GUARD_DEFAULTS
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
@@ -248,7 +253,13 @@ export {
     assembleReaderEvidence,
     evaluateCoverageAndUtilization,
     evaluateConditionalPathRetention,
-    createRawRagIndex
+    createRawRagIndex,
+    escapeUntrustedPromptText,
+    quoteUntrustedBlock,
+    fuseHeterogeneousRecall,
+    computeRecallDelta,
+    buildCorpusInformationIndex,
+    rerankWithInformationTheoreticRelevance
 } from './raw-rag.js';
 
 // Lego Backend HTTP, Bounded Body & Graceful Shutdown Bricks (@krusch/toolkit/http)
@@ -260,7 +271,9 @@ export {
     readBoundedJsonBody,
     createExpressBricks,
     createApiServer,
-    attachGracefulShutdown
+    attachGracefulShutdown,
+    READINESS_PROBE_FORBIDDEN,
+    createCompositeReadinessCheck
 } from './http.js';
 
 // Lego Server-Sent Events (SSE) & AbortController Streaming Bricks (@krusch/toolkit/streaming)
@@ -272,6 +285,7 @@ export {
 // Lego MCP Server & 4-Boolean Annotation Bricks (@krusch/toolkit/mcp)
 export {
     defineMcpTool,
+    defineReadinessMcpTool,
     okMcpResult,
     errorMcpResult,
     validateToolArgs,
@@ -281,11 +295,14 @@ export {
 
 // Lego PostgreSQL + pgvector Pool, Migrations & Cosine Search Bricks (@krusch/toolkit/pg)
 export {
+    DEFAULT_ALLOWED_PG_FUNCTIONS,
     assertSafePgIdentifier,
+    assertSafeReadOnlySql,
     buildPgConnectionString,
     createPgPool,
     runSqlMigrations,
-    pgVectorSearch
+    pgVectorSearch,
+    executeReadOnlySql
 } from './pg.js';
 
 // Lego Runtime Catalog, Zero-LLM Archetype Blueprints & Boilerplate Auditor (@krusch/toolkit/catalog)
@@ -352,7 +369,21 @@ export {
     scrubSensitiveData,
     scrubPrivateNetworkStrings,
     readTextWithTimeout,
-    readJsonWithTimeout
+    readJsonWithTimeout,
+    DEFAULT_NON_SECRET_ENV_KEYS,
+    extractSecretEnv,
+    createSecretValueMasker,
+    MaskedExecutionError,
+    PORTAL_ONLY_ACTIONS,
+    MODEL_ATTRIBUTION_PURPOSES,
+    deriveSigningKeyId,
+    narrowCapabilityAuthority,
+    mintCapabilityToken,
+    verifyCapabilityToken,
+    hashAttributionActor,
+    buildModelAttributionHeaders,
+    withModelRequestContext,
+    getModelRequestContext
 } from './security.js';
 
 // Lego Cross-Repo Rule-of-3 Scout Engine (@krusch/toolkit/lego-scout)
@@ -430,7 +461,18 @@ export {
     evaluateMutationStallGuard,
     evaluateSourceFingerprintDrift,
     auditInfallibleAssertions,
-    createGroundedHarnessLoop
+    createGroundedHarnessLoop,
+    createOneShotSoftRefusalGate,
+    detectJoinFanoutRisk,
+    createReactLoopDiscipline,
+    routeMidTurnMessage,
+    createPeerWakeGuard,
+    redactAndBoundSummary,
+    SANDBOX_LOAD_DEFAULTS,
+    shellQuoteSingle,
+    wrapCommandWithLoadProbe,
+    extractLoadSample,
+    formatSandboxLoadAlert
 } from './grounded-harness.js';
 
 // Wave 7 Atomic Request Idempotency Lock, Payload Fingerprinting & Replay Cache (@krusch/toolkit/idempotency)
@@ -572,5 +614,20 @@ export {
     streamContentEditableChunks,
     uploadFileViaChooser
 } from './easi.js';
+
+// Local Inference Runaway Watchdog, Optional-Field Retry & Official `agy` Usage Reader (@krusch/toolkit/inference-guard)
+export {
+    FIRST_CONTENT_TIMEOUT_MS,
+    IDLE_TIMEOUT_MS,
+    DEFAULT_REASONING_LIMIT_CHARS,
+    WATCHDOG_DEFAULTS,
+    OPTIONAL_INFERENCE_FIELDS,
+    AGY_STRIPPED_ENV_KEYS,
+    endsInLoop,
+    createInferenceWatchdog,
+    recoverRejectedOptionalField,
+    parseAntigravityCliUsageOutput,
+    readAntigravityUsageLimits
+} from './inference-guard.js';
 
 
