@@ -470,3 +470,268 @@ export declare function rerankWithInformationTheoreticRelevance<T extends Inform
     candidates?: ReadonlyArray<T>,
     options?: InformationTheoreticRerankOptions
 ): Array<T & InformationTheoreticRerankedCandidate>;
+
+// ===========================================================================
+// Harvested KITE Patterns (memoket/memoket-kite, Apache-2.0, arXiv:2610.41521)
+// ===========================================================================
+
+export declare const KITE_CANONICAL_REFUSAL: 'No information';
+
+export declare const KITE_POSTPROC_RULES: readonly ['premise', 'hedge'];
+
+export declare const KITE_DEFAULT_RELAX_ORDER: readonly [
+    'grep',
+    'event',
+    'obj',
+    'kind',
+    'place',
+    'who',
+    'entities',
+    'time',
+    'topics'
+];
+
+export interface DocumentFrequencyIndex {
+    docCount: number;
+    byToken: Record<string, number>;
+}
+
+export type DocumentFrequencyLookup =
+    | DocumentFrequencyIndex
+    | { by_token: Record<string, number | ReadonlySet<unknown> | ReadonlyArray<unknown>> }
+    | ReadonlyMap<string, number | ReadonlySet<unknown> | ReadonlyArray<unknown>>
+    | Record<string, number | ReadonlySet<unknown> | ReadonlyArray<unknown>>;
+
+export interface PremiseGateOptions {
+    intent?: string;
+    advicePattern?: RegExp;
+}
+
+export interface PremiseGateResult {
+    subjects: string[];
+    absentSubjects: string[];
+    premiseRisk: boolean;
+    stoodDownReason: string | null;
+}
+
+export interface EpistemicPostprocInput {
+    question: string;
+    answer: string;
+    premiseGate?: Partial<PremiseGateResult> | null;
+    allowRefusal?: boolean;
+    advicePattern?: RegExp;
+}
+
+export interface EpistemicPostprocOptions {
+    rules?: ReadonlyArray<string> | string;
+    canonicalRefusal?: string;
+}
+
+export interface EpistemicPostprocResult {
+    answer: string;
+    prePostprocAnswer: string;
+    refusedByPostproc: boolean;
+    fired: Array<Record<string, unknown>>;
+}
+
+export interface ChannelLedgerCharge {
+    compact?: number;
+    real?: number;
+    count?: number;
+}
+
+export interface ChannelLedgerEntry {
+    compact: number;
+    real: number;
+    n: number;
+}
+
+export interface ChannelLedgerSnapshot {
+    channels: Record<string, ChannelLedgerEntry>;
+    readerCalls: Array<{ site: string; promptTokens: number }>;
+    compactTotal: number;
+    realTotal: number;
+    callTotal: number;
+    promptTokensMax: number;
+    notes: Record<string, unknown>;
+}
+
+export interface ChannelLedger {
+    charge: (channel: string, entry?: ChannelLedgerCharge) => void;
+    recordCall: (site: string, promptText?: string) => number;
+    note: (key: string, value: unknown) => void;
+    snapshot: () => ChannelLedgerSnapshot;
+    reset: () => void;
+}
+
+export interface ChannelLedgerOptions {
+    tokenCounter?: (text: string) => number;
+    subsetChannels?: ReadonlyArray<string> | ReadonlySet<string>;
+}
+
+export interface DisplaceEvidenceOptions {
+    tokenCap?: number;
+    strictSwap?: boolean;
+    enforceHardCap?: boolean;
+    maxIncoming?: number;
+    rowOverheadTokens?: number;
+    chronologicalOrder?: boolean;
+    tokenCounter?: (row: Record<string, unknown>) => number;
+}
+
+export interface DisplaceEvidenceResult<T extends Record<string, unknown> = Record<string, unknown>> {
+    rows: T[];
+    addedRows: T[];
+    droppedRows: T[];
+    addedIds: string[];
+    droppedIds: string[];
+    incomingTokens: number;
+    freedTokens: number;
+    totalTokens: number;
+}
+
+export interface ConstraintRelaxationEvaluators {
+    match: (constraints: Record<string, unknown>) => ReadonlyArray<string> | ReadonlySet<string>;
+    hasPostings?: (key: string, value: unknown) => boolean;
+    relaxStep?: (constraints: Record<string, unknown>, key: string) => Record<string, unknown> | null;
+}
+
+export interface ConstraintRelaxationOptions {
+    minHits?: number;
+    relaxOrder?: ReadonlyArray<string>;
+    postingKeys?: ReadonlyArray<string>;
+    pinnedKeys?: ReadonlyArray<string>;
+    contentKeys?: ReadonlyArray<string>;
+    requireContentAnchor?: boolean;
+}
+
+export interface ConstraintRelaxationResult {
+    ids: string[];
+    activeConstraints: Record<string, unknown>;
+    prunedValues: Record<string, unknown[]>;
+    relaxedKeys: string[];
+    exhausted: boolean;
+    trace: Array<Record<string, unknown>>;
+}
+
+export interface DualDateFactRecord {
+    id?: string;
+    text?: string;
+    content?: string;
+    eventDate?: string;
+    sessionDate?: string;
+    speaker?: string;
+    src?: string | ReadonlyArray<string>;
+}
+
+export interface DualDateRenderOptions {
+    dualDate?: boolean;
+    annotateAll?: boolean;
+    speakerLabel?: boolean;
+    maxSpeakerChars?: number;
+}
+
+export interface DualDateRenderResult {
+    rendered: string;
+    dualDateApplied: boolean;
+    hasRelativePhrase: boolean;
+    effectiveDate: string;
+}
+
+export interface GovernedTopicDagOptions {
+    admissionK?: number;
+    promoteUnits?: number;
+    promoteBuckets?: number;
+    poolMax?: number;
+}
+
+export interface GovernedTopicSnapshotEntry {
+    code: string;
+    status: 'candidate' | 'canonical' | 'deprecated';
+    parents: string[];
+    aliases: string[];
+    born: string;
+    usage: Record<string, string>;
+}
+
+export interface GovernedTopicDagSnapshot {
+    topics: Record<string, GovernedTopicSnapshotEntry>;
+    aliases: Record<string, string>;
+    oplog: string[];
+}
+
+export interface GovernedTopicDag {
+    defineRoot: (code: string) => string;
+    resolveTopic: (surface: string) => string | null;
+    proposeTopic: (code: string, parent: string, unitId: string, bucket?: string) => string | null;
+    aliasTopic: (surface: string, targetCode: string) => void;
+    downset: (
+        code: string,
+        options?: { maxDepth?: number; maxWidth?: number; includeCandidates?: boolean }
+    ) => string[];
+    runPromotionPass: () => string[];
+    hasConsolidationPressure: (poolMax?: number) => boolean;
+    proposeTopicMerges: (options?: { minShared?: number }) => Array<[string, string]>;
+    mergeTopics: (losers: ReadonlyArray<string>, winner: string) => Record<string, string>;
+    checkInvariants: () => string[];
+    renderTree: (options?: { maxLines?: number; includeCandidates?: boolean }) => string;
+    snapshot: () => GovernedTopicDagSnapshot;
+}
+
+export interface EntityMergeProposalOptions {
+    minLen?: number;
+    minContainLen?: number;
+    minHammingLen?: number;
+}
+
+export interface EntityMergeProposal {
+    pair: [string, string];
+    reason: 'containment' | 'hamming_1';
+}
+
+export declare function stemLexicalTokens(text: string): string[];
+
+export declare function buildDocumentFrequencyIndex(
+    documents?: ReadonlyArray<string | { text?: string; content?: string }>
+): DocumentFrequencyIndex;
+
+export declare function evaluatePremiseGate(
+    question: string,
+    dfIndex: DocumentFrequencyLookup,
+    options?: PremiseGateOptions
+): PremiseGateResult;
+
+export declare function applyEpistemicPostproc(
+    input: EpistemicPostprocInput,
+    options?: EpistemicPostprocOptions
+): EpistemicPostprocResult;
+
+export declare function createChannelLedger(options?: ChannelLedgerOptions): ChannelLedger;
+
+export declare function displaceEvidenceTokenNeutral<T extends Record<string, unknown> = Record<string, unknown>>(
+    existingRows?: ReadonlyArray<T>,
+    incomingRows?: ReadonlyArray<T>,
+    options?: DisplaceEvidenceOptions
+): DisplaceEvidenceResult<T>;
+
+export declare function hasRelativeTimePhrase(text: string): boolean;
+
+export declare function executeConstraintRelaxation(
+    queryConstraints: Record<string, unknown>,
+    evaluators: ConstraintRelaxationEvaluators,
+    options?: ConstraintRelaxationOptions
+): ConstraintRelaxationResult;
+
+export declare function renderDualDateFact(
+    record: DualDateFactRecord,
+    options?: DualDateRenderOptions
+): DualDateRenderResult;
+
+export declare function normalizeVocabCode(value: unknown): string;
+
+export declare function createGovernedTopicDag(options?: GovernedTopicDagOptions): GovernedTopicDag;
+
+export declare function proposeEntityMerges(
+    entityCodes?: ReadonlyArray<string>,
+    options?: EntityMergeProposalOptions
+): EntityMergeProposal[];

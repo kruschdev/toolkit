@@ -2281,3 +2281,1302 @@ export function rerankWithInformationTheoreticRelevance(query, candidates = [], 
     const topK = parseFiniteNumber(opts.topK ?? opts.top_k, null);
     return topK !== null && Number.isInteger(topK) && topK > 0 ? scored.slice(0, topK) : scored;
 }
+
+// ===========================================================================
+// Harvested KITE Patterns (memoket/memoket-kite, Apache-2.0, arXiv:2610.41521)
+// 1. Zero-LLM Premise Gate & Hedge-Contradiction Refusal Guard
+// 2. Observation-Only ChannelLedger & Token-Neutral Evidence Displacement
+// 3. Dead-Value Pruning + Ordered RELAX_ORDER & Dual-Date Relative-Time Rendering
+// 4. Governed Topic DAG Lifecycle & Entity Digit-Guard Merge Proposals
+// ===========================================================================
+
+export const KITE_CANONICAL_REFUSAL = 'No information';
+
+export const KITE_POSTPROC_RULES = Object.freeze(['premise', 'hedge']);
+
+export const KITE_DEFAULT_RELAX_ORDER = Object.freeze([
+    'grep',
+    'event',
+    'obj',
+    'kind',
+    'place',
+    'who',
+    'entities',
+    'time',
+    'topics'
+]);
+
+const KITE_POSSESSIVE_RE = /\b([A-Z][a-z]{2,})'s\s+\w+/g;
+const KITE_PROPER_RUN_RE = /\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z0-9]{1,})*\b/g;
+const KITE_ASCII_WORD_RE = /[a-zA-Z][a-zA-Z']{2,}/g;
+const KITE_CJK_RUN_RE = /[\u4e00-\u9fff]{2,}/g;
+const KITE_ADVICE_QUESTION_RE = /\b(?:suggest|recommend(?:ations?)?|advice|advise|help me choose|what would (?:be a good|suit|you recommend)|should i|could i)\b|\bwould\s+\S+(?:\s+\S+){0,4}\s+(?:enjoy|like|prefer|suit)\b/i;
+const KITE_REFUSAL_LIKE_RE = /\b(?:no information|cannot be determined|not mentioned|not specified|not stated|insufficient (?:evidence|information)|no record|don't know|do not know|does not mention|never mentioned)\b/i;
+const KITE_HEDGE_RE = /there is no (?:evidence|information|record)|no (?:evidence|information) (?:that|about|of)|it is not (?:mentioned|specified|stated)/i;
+const KITE_RELATIVE_TIME_RE = /\b(?:yesterday|today|tomorrow|tonight|last\s+(?:night|week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)|next\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)|this\s+(?:morning|afternoon|evening|week|month|year|weekend)|(?:\d+|a|an|few|several|couple\s+of)\s+(?:days?|weeks?|months?|years?)\s+(?:ago|later|earlier|from\s+now)|in\s+(?:\d+|a|an|few|several)\s+(?:days?|weeks?|months?|years?)|earlier\s+this\s+(?:week|month|year)|recently)\b/i;
+const KITE_ISO_DATE_PREFIX_RE = /^\d{4}-\d{2}(?:-\d{2})?/;
+
+const KITE_QUESTION_STARTERS = new Set([
+    'what', 'when', 'where', 'which', 'who', 'whom', 'whose', 'how', 'why',
+    'did', 'do', 'does', 'have', 'has', 'had', 'was', 'were', 'is', 'are',
+    'am', 'can', 'could', 'would', 'should', 'will', 'the'
+]);
+
+/**
+ * Language-agnostic lexical stemmer: 6-char lowercase ASCII prefixes + CJK bigrams.
+ * Matches KITE's deterministic posting tokenizer with zero external dependencies.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function stemLexicalTokens(text) {
+    if (typeof text !== 'string' || !text) return [];
+    const out = [];
+    const lower = text.toLowerCase();
+    for (const match of lower.matchAll(KITE_ASCII_WORD_RE)) {
+        out.push(match[0].slice(0, 6));
+    }
+    for (const match of text.matchAll(KITE_CJK_RUN_RE)) {
+        const run = match[0];
+        for (let i = 0; i < run.length - 1; i++) {
+            out.push(run.slice(i, i + 2));
+        }
+    }
+    return out;
+}
+
+const KITE_TIME_WORD_STEMS = new Set(
+    stemLexicalTokens(
+        'monday tuesday wednesday thursday friday saturday sunday january '
+        + 'february march april may june july august september october november '
+        + 'december today tomorrow yesterday weekend'
+    )
+);
+
+/**
+ * Build a deterministic per-stem document frequency index over a corpus.
+ *
+ * @param {ReadonlyArray<string | { text?: string, content?: string }>} [documents=[]]
+ * @returns {{ docCount: number, byToken: Record<string, number> }}
+ */
+export function buildDocumentFrequencyIndex(documents = []) {
+    const byToken = Object.create(null);
+    let docCount = 0;
+    if (!Array.isArray(documents)) {
+        return { docCount: 0, byToken: {} };
+    }
+    for (const doc of documents) {
+        const text = typeof doc === 'string'
+            ? doc
+            : (doc && typeof doc === 'object' ? String(doc.text ?? doc.content ?? '') : '');
+        docCount += 1;
+        const uniqueStems = new Set(stemLexicalTokens(text));
+        for (const stem of uniqueStems) {
+            byToken[stem] = (byToken[stem] || 0) + 1;
+        }
+    }
+    return { docCount, byToken: { ...byToken } };
+}
+
+function lookupStemDf(stem, dfIndex) {
+    if (!dfIndex || typeof stem !== 'string' || !stem) return 0;
+    let table = dfIndex;
+    if (typeof dfIndex === 'object' && !(dfIndex instanceof Map)) {
+        if (dfIndex.byToken && typeof dfIndex.byToken === 'object') {
+            table = dfIndex.byToken;
+        } else if (dfIndex.by_token && typeof dfIndex.by_token === 'object') {
+            table = dfIndex.by_token;
+        }
+    }
+    let val;
+    if (table instanceof Map) {
+        val = table.get(stem);
+    } else if (table && typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, stem)) {
+        val = table[stem];
+    } else {
+        return 0;
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.floor(val));
+    if (val instanceof Set) return val.size;
+    if (Array.isArray(val)) return val.length;
+    return 0;
+}
+
+/**
+ * Zero-LLM false-premise gate: detects factual questions whose proper-noun or
+ * possessive subject anchors have zero document frequency in the memory store.
+ * Automatically stands down on speculative or advice/recommendation intents.
+ *
+ * @param {string} question
+ * @param {object | Map<string, number | Set<any> | any[]>} dfIndex
+ * @param {{ intent?: string, advicePattern?: RegExp }} [options={}]
+ * @returns {{ subjects: string[], absentSubjects: string[], premiseRisk: boolean, stoodDownReason: string | null }}
+ */
+export function evaluatePremiseGate(question, dfIndex, options = {}) {
+    const q = typeof question === 'string' ? question : '';
+    const opts = options && typeof options === 'object' ? options : {};
+    const intent = String(opts.intent || '').trim().toLowerCase();
+    const adviceRe = opts.advicePattern instanceof RegExp ? opts.advicePattern : KITE_ADVICE_QUESTION_RE;
+
+    const candidates = [];
+    for (const match of q.matchAll(KITE_POSSESSIVE_RE)) {
+        candidates.push(match[1]);
+    }
+    for (const match of q.matchAll(KITE_PROPER_RUN_RE)) {
+        if (match.index === 0) continue; // sentence-initial capitalization is not a name
+        candidates.push(match[0]);
+    }
+
+    const subjects = [];
+    const seen = new Set();
+    for (const rawName of candidates) {
+        const cleaned = rawName.trim();
+        const key = cleaned.toLowerCase();
+        if (!key || seen.has(key) || KITE_QUESTION_STARTERS.has(key)) continue;
+        seen.add(key);
+        subjects.push(cleaned);
+    }
+
+    const absentSubjects = [];
+    for (const subject of subjects) {
+        const stems = stemLexicalTokens(subject).filter(
+            (stem) => stem.length >= 3 && !KITE_TIME_WORD_STEMS.has(stem)
+        );
+        if (stems.length > 0 && stems.every((stem) => lookupStemDf(stem, dfIndex) === 0)) {
+            absentSubjects.push(subject);
+        }
+    }
+
+    let premiseRisk = absentSubjects.length > 0;
+    let stoodDownReason = null;
+    if (premiseRisk && (intent === 'speculative' || adviceRe.test(q))) {
+        premiseRisk = false;
+        stoodDownReason = intent === 'speculative' ? 'speculative_intent' : 'advice_question';
+    }
+
+    return {
+        subjects,
+        absentSubjects,
+        premiseRisk,
+        stoodDownReason
+    };
+}
+
+/**
+ * Deterministic zero-LLM answer post-processing with closed rule registry (`premise`, `hedge`).
+ * Replaces unsupported false-premise answers or self-contradicting hedged answers with a
+ * canonical refusal, while standing down when `allowRefusal === false` or on advice questions.
+ *
+ * @param {{
+ *   question: string,
+ *   answer: string,
+ *   premiseGate?: { subjects?: string[], absentSubjects?: string[], premiseRisk?: boolean } | null,
+ *   allowRefusal?: boolean,
+ *   advicePattern?: RegExp
+ * }} input
+ * @param {{ rules?: ReadonlyArray<string> | string, canonicalRefusal?: string }} [options={}]
+ * @returns {{ answer: string, prePostprocAnswer: string, refusedByPostproc: boolean, fired: Array<Record<string, any>> }}
+ */
+export function applyEpistemicPostproc(input, options = {}) {
+    const data = input && typeof input === 'object' ? input : {};
+    const opts = options && typeof options === 'object' ? options : {};
+    const canonicalRefusal = typeof opts.canonicalRefusal === 'string' && opts.canonicalRefusal.trim()
+        ? opts.canonicalRefusal.trim()
+        : KITE_CANONICAL_REFUSAL;
+
+    let rawRules;
+    if (opts.rules === undefined) {
+        rawRules = KITE_POSTPROC_RULES;
+    } else if (typeof opts.rules === 'string') {
+        rawRules = opts.rules.split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (Array.isArray(opts.rules)) {
+        rawRules = opts.rules.map((s) => String(s).trim()).filter(Boolean);
+    } else {
+        throw new TypeError('rules must be a string or array of rule names');
+    }
+
+    const enabled = new Set();
+    const unknown = [];
+    for (const r of rawRules) {
+        const norm = r.toLowerCase();
+        if (!KITE_POSTPROC_RULES.includes(norm)) {
+            unknown.push(norm);
+        } else {
+            enabled.add(norm);
+        }
+    }
+    if (unknown.length > 0) {
+        throw new Error(`unknown post-processing rule(s): ${unknown.sort().join(', ')}`);
+    }
+
+    const question = typeof data.question === 'string' ? data.question : '';
+    const originalAnswer = typeof data.answer === 'string' ? data.answer : '';
+    const allowRefusal = data.allowRefusal !== false;
+    const adviceRe = data.advicePattern instanceof RegExp ? data.advicePattern : KITE_ADVICE_QUESTION_RE;
+    const isAdvice = adviceRe.test(question);
+
+    if (enabled.size === 0 || !allowRefusal || isAdvice) {
+        return {
+            answer: originalAnswer,
+            prePostprocAnswer: originalAnswer,
+            refusedByPostproc: false,
+            fired: []
+        };
+    }
+
+    const fired = [];
+    let current = originalAnswer;
+    const gate = data.premiseGate && typeof data.premiseGate === 'object' ? data.premiseGate : null;
+
+    for (const ruleName of KITE_POSTPROC_RULES) {
+        if (!enabled.has(ruleName) || fired.length > 0) continue;
+
+        if (ruleName === 'premise') {
+            const trimmed = current.trim();
+            const gateRisk = Boolean(gate && (gate.premiseRisk === true || gate.premise_risk === true));
+            if (gateRisk && trimmed && !KITE_REFUSAL_LIKE_RE.test(trimmed)) {
+                current = canonicalRefusal;
+                const rawAbsent = gate.absentSubjects ?? gate.absent_subjects;
+                fired.push({
+                    rule: 'premise_refusal',
+                    subjects: Array.isArray(gate.subjects) ? [...gate.subjects] : [],
+                    absentSubjects: Array.isArray(rawAbsent) ? [...rawAbsent] : []
+                });
+            }
+        } else if (ruleName === 'hedge') {
+            const trimmed = current.trim();
+            if (trimmed.length >= 40) {
+                const match = KITE_HEDGE_RE.exec(trimmed);
+                if (match) {
+                    const remainder = (trimmed.slice(0, match.index) + trimmed.slice(match.index + match[0].length))
+                        .replace(/^[\s.,;\u2014-]+|[\s.,;\u2014-]+$/g, '');
+                    const startsWithRefusal = KITE_REFUSAL_LIKE_RE.exec(trimmed);
+                    const isLeadingRefusal = Boolean(startsWithRefusal && startsWithRefusal.index === 0);
+                    if (remainder.length >= 25 && !isLeadingRefusal) {
+                        current = canonicalRefusal;
+                        fired.push({
+                            rule: 'hedge_refusal',
+                            hedge: match[0]
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    return {
+        answer: current,
+        prePostprocAnswer: originalAnswer,
+        refusedByPostproc: fired.length > 0,
+        fired
+    };
+}
+
+/**
+ * Create an observation-only per-query channel token ledger.
+ * Tracks compact admission budget, real rendered tokens, LLM call prompts,
+ * and diagnostic notes without mutating retrieval or prompt topology.
+ * Channels listed in `subsetChannels` (default `['bound_rows']`) are reported
+ * for diagnosis but excluded from totals to prevent double-counting.
+ *
+ * @param {{
+ *   tokenCounter?: (text: string) => number,
+ *   subsetChannels?: ReadonlyArray<string> | Set<string>
+ * }} [options={}]
+ */
+export function createChannelLedger(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const tokenCounter = typeof opts.tokenCounter === 'function' ? opts.tokenCounter : estimateTokenCount;
+    const subsetSet = new Set(
+        opts.subsetChannels !== undefined
+            ? Array.from(opts.subsetChannels, (c) => String(c))
+            : ['bound_rows']
+    );
+
+    const channels = new Map();
+    const calls = [];
+    const notes = Object.create(null);
+
+    function nonNegInt(value, fallback = 0) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+        return Math.max(0, Math.trunc(value));
+    }
+
+    return {
+        charge(channel, { compact = 0, real = 0, count = 1 } = {}) {
+            const name = String(channel || '').trim();
+            if (!name) throw new Error('channel name must be non-empty');
+            let entry = channels.get(name);
+            if (!entry) {
+                entry = { compact: 0, real: 0, n: 0 };
+                channels.set(name, entry);
+            }
+            entry.compact += nonNegInt(compact, 0);
+            entry.real += nonNegInt(real, 0);
+            entry.n += nonNegInt(count, 0);
+        },
+
+        recordCall(site, promptText = '') {
+            const siteName = String(site || '').trim() || 'unknown';
+            const rawTokens = tokenCounter(typeof promptText === 'string' ? promptText : '');
+            const tokens = nonNegInt(rawTokens, 0);
+            calls.push({ site: siteName, promptTokens: tokens });
+            return tokens;
+        },
+
+        note(key, value) {
+            const k = String(key || '').trim();
+            if (!k) return;
+            notes[k] = value;
+        },
+
+        snapshot() {
+            const channelsObj = {};
+            let compactTotal = 0;
+            let realTotal = 0;
+            for (const [name, entry] of channels.entries()) {
+                Object.defineProperty(channelsObj, name, {
+                    value: { compact: entry.compact, real: entry.real, n: entry.n },
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+                if (!subsetSet.has(name)) {
+                    compactTotal += entry.compact;
+                    realTotal += entry.real;
+                }
+            }
+            const readerCalls = calls.map((c) => ({ site: c.site, promptTokens: c.promptTokens }));
+            const promptTokensMax = readerCalls.reduce((m, c) => (c.promptTokens > m ? c.promptTokens : m), 0);
+            const notesCopy = {};
+            for (const k of Object.keys(notes)) {
+                Object.defineProperty(notesCopy, k, {
+                    value: notes[k],
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            }
+            return {
+                channels: channelsObj,
+                readerCalls,
+                compactTotal,
+                realTotal,
+                callTotal: readerCalls.length,
+                promptTokensMax,
+                notes: notesCopy
+            };
+        },
+
+        reset() {
+            channels.clear();
+            calls.length = 0;
+            for (const k of Object.keys(notes)) {
+                delete notes[k];
+            }
+        }
+    };
+}
+
+/**
+ * Token-neutral second-round evidence displacement: injects targeted follow-up
+ * evidence while evicting equal token mass from the lowest-scoring unbound rows,
+ * preserving tight local-GPU context budgets without touching bound/pinned rows.
+ *
+ * @param {ReadonlyArray<Record<string, any>>} existingRows
+ * @param {ReadonlyArray<Record<string, any>>} incomingRows
+ * @param {{
+ *   tokenCap?: number,
+ *   strictSwap?: boolean,
+ *   enforceHardCap?: boolean,
+ *   maxIncoming?: number,
+ *   rowOverheadTokens?: number,
+ *   chronologicalOrder?: boolean,
+ *   tokenCounter?: (row: Record<string, any>) => number
+ * }} [options={}]
+ */
+export function displaceEvidenceTokenNeutral(existingRows = [], incomingRows = [], options = {}) {
+    const existing = Array.isArray(existingRows) ? existingRows.filter((r) => r && typeof r === 'object') : [];
+    const incoming = Array.isArray(incomingRows) ? incomingRows.filter((r) => r && typeof r === 'object') : [];
+    const opts = options && typeof options === 'object' ? options : {};
+
+    const tokenCap = typeof opts.tokenCap === 'number' && Number.isFinite(opts.tokenCap) && opts.tokenCap > 0
+        ? Math.trunc(opts.tokenCap)
+        : 0;
+    const strictSwap = opts.strictSwap !== undefined ? Boolean(opts.strictSwap) : (tokenCap === 0);
+    const enforceHardCap = opts.enforceHardCap !== false;
+    const maxIncoming = typeof opts.maxIncoming === 'number' && Number.isInteger(opts.maxIncoming) && opts.maxIncoming > 0
+        ? opts.maxIncoming
+        : 8;
+    const rowOverhead = typeof opts.rowOverheadTokens === 'number' && Number.isFinite(opts.rowOverheadTokens) && opts.rowOverheadTokens >= 0
+        ? Math.trunc(opts.rowOverheadTokens)
+        : 8;
+    const chronologicalOrder = Boolean(opts.chronologicalOrder);
+
+    const rowId = (row, fallbackIdx) => {
+        const raw = row.id ?? row.entryId ?? row.windowId;
+        return raw !== undefined && raw !== null && String(raw).trim() !== ''
+            ? String(raw)
+            : `__row_${fallbackIdx}`;
+    };
+
+    const rowCost = (row) => {
+        if (typeof opts.tokenCounter === 'function') {
+            const val = Number(opts.tokenCounter(row));
+            return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
+        }
+        if (typeof row.tokenCount === 'number' && Number.isFinite(row.tokenCount) && row.tokenCount >= 0) {
+            return Math.trunc(row.tokenCount) + rowOverhead;
+        }
+        const text = String(row.text ?? row.content ?? '');
+        return estimateTokenCount(text) + rowOverhead;
+    };
+
+    const existingIdSet = new Set();
+    const existingWithMeta = existing.map((row, idx) => {
+        const id = rowId(row, idx);
+        existingIdSet.add(id);
+        const rawScore = row.score ?? row.blendedScore ?? row.rerankScore ?? row.denseScore ?? 0;
+        const score = typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : 0;
+        const pinned = Boolean(row.bound || row.pinned);
+        return { row, id, cost: rowCost(row), score, pinned, origIdx: idx };
+    });
+
+    const dedupIncoming = [];
+    const seenIncoming = new Set();
+    for (let i = 0; i < incoming.length && dedupIncoming.length < maxIncoming; i++) {
+        const row = incoming[i];
+        const id = rowId(row, existing.length + i);
+        if (existingIdSet.has(id) || seenIncoming.has(id)) continue;
+        seenIncoming.add(id);
+        dedupIncoming.push({ row, id, cost: rowCost(row) });
+    }
+
+    const currentTotal = existingWithMeta.reduce((sum, item) => sum + item.cost, 0);
+    if (dedupIncoming.length === 0) {
+        return {
+            rows: existingWithMeta.map((e) => e.row),
+            addedRows: [],
+            droppedRows: [],
+            addedIds: [],
+            droppedIds: [],
+            incomingTokens: 0,
+            freedTokens: 0,
+            totalTokens: currentTotal
+        };
+    }
+
+    const removable = existingWithMeta
+        .filter((item) => !item.pinned)
+        .sort((a, b) => {
+            if (a.score !== b.score) return a.score - b.score;
+            if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+            return a.origIdx - b.origIdx;
+        });
+
+    const maxEvictable = removable.reduce((sum, item) => sum + item.cost, 0);
+    const pinnedTotal = currentTotal - maxEvictable;
+
+    // Admit incoming rows respecting hard tokenCap if configured (never let bound rows overflow cap)
+    let admitted = dedupIncoming;
+    if (tokenCap > 0 && enforceHardCap) {
+        const maxIncomingBudget = Math.max(0, tokenCap - pinnedTotal);
+        admitted = [];
+        let acc = 0;
+        for (const item of dedupIncoming) {
+            if (acc + item.cost <= maxIncomingBudget) {
+                admitted.push(item);
+                acc += item.cost;
+            }
+        }
+    }
+
+    const incomingTokens = admitted.reduce((sum, item) => sum + item.cost, 0);
+    if (admitted.length === 0) {
+        return {
+            rows: existingWithMeta.map((e) => e.row),
+            addedRows: [],
+            droppedRows: [],
+            addedIds: [],
+            droppedIds: [],
+            incomingTokens: 0,
+            freedTokens: 0,
+            totalTokens: currentTotal
+        };
+    }
+
+    const overflow = tokenCap > 0 ? Math.max(0, currentTotal + incomingTokens - tokenCap) : 0;
+    const toFree = strictSwap ? Math.max(overflow, incomingTokens) : overflow;
+
+    const droppedIdxSet = new Set();
+    const droppedRows = [];
+    const droppedIds = [];
+    let freedTokens = 0;
+    if (toFree > 0) {
+        for (const item of removable) {
+            if (freedTokens >= toFree) break;
+            droppedIdxSet.add(item.origIdx);
+            droppedRows.push(item.row);
+            droppedIds.push(item.id);
+            freedTokens += item.cost;
+        }
+    }
+
+    const keptEntries = existingWithMeta.filter((item) => !droppedIdxSet.has(item.origIdx));
+    const combinedEntries = [...keptEntries, ...admitted];
+
+    if (chronologicalOrder) {
+        const sortDate = (r) => String(r.date ?? r.eventDate ?? r.event_date ?? r.sessionDate ?? r.session_date ?? '');
+        const sortNum = (r) => {
+            const v = r.timestamp ?? r.orderKey ?? r.order_key;
+            return typeof v === 'number' && Number.isFinite(v) ? v : null;
+        };
+        combinedEntries.sort((a, b) => {
+            const da = sortDate(a.row);
+            const db = sortDate(b.row);
+            if (da !== db) return da < db ? -1 : 1;
+            const na = sortNum(a.row);
+            const nb = sortNum(b.row);
+            const ha = na !== null ? 0 : 1;
+            const hb = nb !== null ? 0 : 1;
+            if (ha !== hb) return ha - hb;
+            if (na !== null && nb !== null && na !== nb) return na - nb;
+            return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+        });
+    }
+
+    const totalTokens = combinedEntries.reduce((sum, item) => sum + item.cost, 0);
+    return {
+        rows: combinedEntries.map((e) => e.row),
+        addedRows: admitted.map((e) => e.row),
+        droppedRows,
+        addedIds: admitted.map((e) => e.id),
+        droppedIds,
+        incomingTokens,
+        freedTokens,
+        totalTokens
+    };
+}
+
+/**
+ * Returns true if text contains relative temporal phrasing ("yesterday",
+ * "last week", "3 days ago", etc.) that risks double-resolution by a reader.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasRelativeTimePhrase(text) {
+    if (typeof text !== 'string' || !text) return false;
+    return KITE_RELATIVE_TIME_RE.test(text);
+}
+
+/**
+ * Execute symbolic constraint filtering with KITE's two-phase guard:
+ *   1. Dead-value pruning: strips posting-backed filter values with zero postings
+ *      before running or relaxing live constraints.
+ *   2. Ordered relaxation (`RELAX_ORDER`): drops weakest constraints first while
+ *      never relaxing `pinnedKeys` (e.g. multi-hop `$anchor` unit bindings) and
+ *      never relaxing away the last remaining content anchor into a full-corpus scan.
+ *
+ * @param {Record<string, any>} queryConstraints
+ * @param {{
+ *   match: (constraints: Record<string, any>) => ReadonlyArray<string> | Set<string>,
+ *   hasPostings?: (key: string, value: any) => boolean,
+ *   relaxStep?: (constraints: Record<string, any>, key: string) => Record<string, any> | null
+ * }} evaluators
+ * @param {{
+ *   minHits?: number,
+ *   relaxOrder?: ReadonlyArray<string>,
+ *   postingKeys?: ReadonlyArray<string>,
+ *   pinnedKeys?: ReadonlyArray<string>,
+ *   contentKeys?: ReadonlyArray<string>,
+ *   requireContentAnchor?: boolean
+ * }} [options={}]
+ */
+export function executeConstraintRelaxation(queryConstraints, evaluators, options = {}) {
+    if (!evaluators || typeof evaluators.match !== 'function') {
+        throw new TypeError('evaluators.match must be a function');
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const minHits = typeof opts.minHits === 'number' && Number.isInteger(opts.minHits) && opts.minHits >= 1
+        ? opts.minHits
+        : 1;
+    const relaxOrder = Array.isArray(opts.relaxOrder) ? opts.relaxOrder : KITE_DEFAULT_RELAX_ORDER;
+    const postingKeys = new Set(
+        Array.isArray(opts.postingKeys)
+            ? opts.postingKeys
+            : ['topics', 'kind', 'entities', 'obj', 'place', 'event']
+    );
+    const pinnedKeys = new Set(Array.isArray(opts.pinnedKeys) ? opts.pinnedKeys : ['units']);
+    const contentKeys = new Set(
+        Array.isArray(opts.contentKeys)
+            ? opts.contentKeys
+            : ['topics', 'entities', 'obj', 'place', 'event', 'kind', 'units', 'grep', 'grep_all', 'grepAll', 'entity_kind', 'entityKind']
+    );
+    const requireContentAnchor = opts.requireContentAnchor !== false;
+
+    const cloneConstraints = (src) => {
+        const out = {};
+        if (!src || typeof src !== 'object') return out;
+        for (const [k, v] of Object.entries(src)) {
+            if (Array.isArray(v)) {
+                out[k] = v.map((item) => (item && typeof item === 'object' ? { ...item } : item));
+            } else if (v && typeof v === 'object') {
+                out[k] = { ...v };
+            } else {
+                out[k] = v;
+            }
+        }
+        return out;
+    };
+
+    const isConstraintActive = (c, key) => {
+        if (!Object.prototype.hasOwnProperty.call(c, key)) return false;
+        const v = c[key];
+        if (v === null || v === undefined || v === '') return false;
+        if (Array.isArray(v)) {
+            if (key === 'time') return v.some((part) => typeof part === 'string' && part.trim() !== '');
+            return v.length > 0;
+        }
+        return true;
+    };
+
+    const countContentAnchors = (c) => {
+        let count = 0;
+        for (const key of contentKeys) {
+            if (isConstraintActive(c, key)) count += 1;
+        }
+        return count;
+    };
+
+    const defaultRelaxKey = (c, key) => {
+        if (!isConstraintActive(c, key)) return null;
+        const next = cloneConstraints(c);
+        if (key === 'topics' && Array.isArray(next.topics)) {
+            const hasClosed = next.topics.some(
+                (t) => t && typeof t === 'object' && t.closure === false
+            );
+            if (hasClosed) {
+                next.topics = next.topics.map((t) =>
+                    (t && typeof t === 'object' ? { ...t, closure: true } : t)
+                );
+                return next;
+            }
+            next.topics = [];
+            return next;
+        }
+        if (key === 'time') {
+            next.time = ['', ''];
+            return next;
+        }
+        if (Array.isArray(next[key])) {
+            next[key] = [];
+            return next;
+        }
+        next[key] = '';
+        return next;
+    };
+
+    const normalizeMatchIds = (res) => {
+        if (res instanceof Set) return Array.from(res, String).sort();
+        if (Array.isArray(res)) return Array.from(new Set(res.map(String)));
+        return [];
+    };
+
+    let active = cloneConstraints(queryConstraints);
+    const hadContentOriginally = countContentAnchors(active) > 0;
+    const trace = [];
+    const prunedValues = {};
+
+    // Phase 1: Dead-value pruning on posting-backed constraints
+    if (typeof evaluators.hasPostings === 'function') {
+        for (const key of Array.from(postingKeys).sort()) {
+            if (!Array.isArray(active[key]) || active[key].length === 0) continue;
+            const live = [];
+            const dead = [];
+            for (const val of active[key]) {
+                if (evaluators.hasPostings(key, val)) {
+                    live.push(val);
+                } else {
+                    dead.push(val);
+                }
+            }
+            if (dead.length > 0) {
+                active[key] = live;
+                prunedValues[key] = dead;
+            }
+        }
+        if (Object.keys(prunedValues).length > 0) {
+            trace.push({ stage: 'prune_dead', pruned: prunedValues });
+        }
+    }
+
+    if (requireContentAnchor && hadContentOriginally && countContentAnchors(active) === 0) {
+        trace.push({ stage: 'halt_empty_anchor', hits: 0 });
+        return {
+            ids: [],
+            activeConstraints: active,
+            prunedValues,
+            relaxedKeys: [],
+            exhausted: true,
+            trace
+        };
+    }
+
+    let ids = normalizeMatchIds(evaluators.match(cloneConstraints(active)));
+    trace.push({ stage: 'initial_match', hits: ids.length });
+
+    const relaxedKeys = [];
+    if (ids.length < minHits) {
+        for (const key of relaxOrder) {
+            if (ids.length >= minHits) break;
+            if (pinnedKeys.has(key) || !isConstraintActive(active, key)) continue;
+
+            const candidate = typeof evaluators.relaxStep === 'function'
+                ? evaluators.relaxStep(cloneConstraints(active), key)
+                : defaultRelaxKey(active, key);
+            if (!candidate) continue;
+
+            if (requireContentAnchor && hadContentOriginally && countContentAnchors(candidate) === 0) {
+                trace.push({ stage: 'skip_last_anchor', key });
+                continue;
+            }
+
+            active = candidate;
+            relaxedKeys.push(key);
+            ids = normalizeMatchIds(evaluators.match(cloneConstraints(active)));
+            trace.push({ stage: 'relax', key, hits: ids.length });
+        }
+    }
+
+    return {
+        ids,
+        activeConstraints: active,
+        prunedValues,
+        relaxedKeys,
+        exhausted: ids.length < minHits,
+        trace
+    };
+}
+
+/**
+ * Dual-date + bounded speaker-label renderer.
+ * When a fact's `eventDate` differs from its `sessionDate` and the text contains
+ * relative phrasing (or `annotateAll: true`), annotates BOTH dates so downstream
+ * readers do not double-shift relative time references.
+ *
+ * @param {{
+ *   id?: string,
+ *   text?: string,
+ *   content?: string,
+ *   eventDate?: string,
+ *   sessionDate?: string,
+ *   speaker?: string,
+ *   src?: string | ReadonlyArray<string>
+ * }} record
+ * @param {{
+ *   dualDate?: boolean,
+ *   annotateAll?: boolean,
+ *   speakerLabel?: boolean,
+ *   maxSpeakerChars?: number
+ * }} [options={}]
+ */
+export function renderDualDateFact(record, options = {}) {
+    const rec = record && typeof record === 'object' ? record : {};
+    const opts = options && typeof options === 'object' ? options : {};
+    const dualDate = opts.dualDate !== false;
+    const annotateAll = Boolean(opts.annotateAll);
+    const speakerLabel = Boolean(opts.speakerLabel);
+    const maxSpeakerChars = typeof opts.maxSpeakerChars === 'number'
+        && Number.isFinite(opts.maxSpeakerChars)
+        && Math.trunc(opts.maxSpeakerChars) >= 1
+        ? Math.trunc(opts.maxSpeakerChars)
+        : 32;
+
+    const text = String(rec.text ?? rec.content ?? '').trim();
+    const rawEvent = String(rec.eventDate ?? rec.event_date ?? '').trim();
+    const rawSession = String(rec.sessionDate ?? rec.session_date ?? '').trim();
+    const eventMatch = KITE_ISO_DATE_PREFIX_RE.exec(rawEvent);
+    const sessionMatch = KITE_ISO_DATE_PREFIX_RE.exec(rawSession);
+    const eventDate = eventMatch ? eventMatch[0] : '';
+    const sessionDate = sessionMatch ? sessionMatch[0] : '';
+    const hasRelativePhrase = hasRelativeTimePhrase(text);
+
+    const datesDiffer = Boolean(eventDate && sessionDate && eventDate !== sessionDate);
+    const dualDateApplied = Boolean(dualDate && datesDiffer && (annotateAll || hasRelativePhrase));
+    const effectiveDate = eventDate || sessionDate;
+
+    let dateTag = '';
+    if (dualDateApplied) {
+        dateTag = `[event: ${eventDate} | said: ${sessionDate}]`;
+    } else if (effectiveDate) {
+        dateTag = `[${effectiveDate}]`;
+    }
+
+    const idPart = rec.id !== undefined && rec.id !== null && String(rec.id).trim() !== ''
+        ? `(${String(rec.id).trim()})`
+        : '';
+    const srcArr = Array.isArray(rec.src)
+        ? rec.src.map((s) => String(s).trim()).filter(Boolean)
+        : (typeof rec.src === 'string' ? rec.src.trim().split(/\s+/).filter(Boolean) : []);
+    const srcPart = srcArr.length > 0 ? `(src=${srcArr.join(' ')})` : '';
+
+    let body = text;
+    if (speakerLabel && rec.speaker) {
+        const cleanSpeaker = String(rec.speaker).replace(/\s+/g, ' ').trim().slice(0, maxSpeakerChars);
+        if (cleanSpeaker) {
+            body = `${cleanSpeaker}: ${body}`;
+        }
+    }
+
+    const prefix = [dateTag, idPart, srcPart].filter(Boolean).join(' ');
+    const rendered = prefix ? `${prefix} ${body}`.trim() : body;
+
+    return {
+        rendered,
+        dualDateApplied,
+        hasRelativePhrase,
+        effectiveDate
+    };
+}
+
+/**
+ * Normalize a governed vocabulary / entity code (lowercase ASCII + CJK, `_` separator).
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeVocabCode(value) {
+    const s = String(value ?? '').trim().toLowerCase();
+    return s.replace(/[^a-z0-9_\u4e00-\u9fff]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Create a governed Topic DAG with admission caps, candidate->canonical promotion,
+ * acyclicity invariants, consolidation proposals, and deterministic merge rewrite maps.
+ *
+ * @param {{
+ *   admissionK?: number,
+ *   promoteUnits?: number,
+ *   promoteBuckets?: number,
+ *   poolMax?: number
+ * }} [options={}]
+ */
+export function createGovernedTopicDag(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const admissionK = typeof opts.admissionK === 'number' && Number.isInteger(opts.admissionK) && opts.admissionK > 0
+        ? opts.admissionK
+        : 5;
+    const promoteUnits = typeof opts.promoteUnits === 'number' && Number.isInteger(opts.promoteUnits) && opts.promoteUnits > 0
+        ? opts.promoteUnits
+        : 3;
+    const promoteBuckets = typeof opts.promoteBuckets === 'number' && Number.isInteger(opts.promoteBuckets) && opts.promoteBuckets > 0
+        ? opts.promoteBuckets
+        : 2;
+    const defaultPoolMax = typeof opts.poolMax === 'number' && Number.isInteger(opts.poolMax) && opts.poolMax > 0
+        ? opts.poolMax
+        : 60;
+
+    const topics = new Map(); // code -> { code, parents: Set, status, aliases: Set, born, usage: Map }
+    const aliasToTopic = new Map();
+    const oplog = [];
+
+    function assertAcyclic() {
+        const color = new Map(); // 0=unvisited, 1=visiting, 2=done
+        const visit = (c) => {
+            color.set(c, 1);
+            const t = topics.get(c);
+            if (t) {
+                for (const p of Array.from(t.parents).sort()) {
+                    if (!topics.has(p)) continue;
+                    const st = color.get(p) || 0;
+                    if (st === 1) throw new Error(`taxonomy cycle at ${p}`);
+                    if (st === 0) visit(p);
+                }
+            }
+            color.set(c, 2);
+        };
+        for (const c of Array.from(topics.keys()).sort()) {
+            if ((color.get(c) || 0) === 0) visit(c);
+        }
+    }
+
+    function childrenOf(code) {
+        const out = [];
+        for (const [c, t] of topics.entries()) {
+            if (t.parents.has(code)) out.push(c);
+        }
+        return out.sort();
+    }
+
+    function resolveTopic(surface) {
+        const s = normalizeVocabCode(surface);
+        if (!s) return null;
+        const direct = topics.get(s);
+        if (direct && direct.status !== 'deprecated') return s;
+        return aliasToTopic.get(s) ?? null;
+    }
+
+    function touchTopic(code, unitId, bucket = '') {
+        const t = topics.get(code);
+        if (t && unitId) {
+            t.usage.set(String(unitId), String(bucket ?? ''));
+        }
+    }
+
+    return {
+        defineRoot(code) {
+            const norm = normalizeVocabCode(code);
+            if (!norm) throw new Error('root topic code must be non-empty');
+            if (topics.has(norm)) return norm;
+            topics.set(norm, {
+                code: norm,
+                parents: new Set(),
+                status: 'canonical',
+                aliases: new Set(),
+                born: '',
+                usage: new Map()
+            });
+            oplog.push(`define_root ${norm}`);
+            return norm;
+        },
+
+        resolveTopic,
+
+        proposeTopic(code, parent, unitId, bucket = '') {
+            const norm = normalizeVocabCode(code);
+            const normParent = normalizeVocabCode(parent);
+            const unit = String(unitId ?? '').trim();
+            if (!norm) return null;
+
+            const existing = resolveTopic(norm);
+            if (existing) {
+                touchTopic(existing, unit, bucket);
+                return existing;
+            }
+            const parentCode = resolveTopic(normParent);
+            if (!parentCode) return null; // orphan proposals are rejected
+
+            let admittedThisUnit = 0;
+            if (unit) {
+                for (const t of topics.values()) {
+                    if (t.born === unit) admittedThisUnit += 1;
+                }
+            }
+            if (unit && admittedThisUnit >= admissionK) {
+                touchTopic(parentCode, unit, bucket);
+                return parentCode; // over per-unit admission cap -> fold into parent
+            }
+
+            const usage = new Map();
+            if (unit) usage.set(unit, String(bucket ?? ''));
+            topics.set(norm, {
+                code: norm,
+                parents: new Set([parentCode]),
+                status: 'candidate',
+                aliases: new Set(),
+                born: unit,
+                usage
+            });
+            oplog.push(`propose ${norm} < ${parentCode} @${unit}`);
+            return norm;
+        },
+
+        aliasTopic(surface, targetCode) {
+            const s = normalizeVocabCode(surface);
+            const code = normalizeVocabCode(targetCode);
+            if (!s) throw new Error('alias surface must be non-empty');
+            const t = topics.get(code);
+            if (!t) throw new Error(`alias target missing: ${code}`);
+            if (topics.has(s) && s !== code) {
+                throw new Error(`alias conflicts with existing topic code: ${s}`);
+            }
+            if (s !== code) {
+                t.aliases.add(s);
+                aliasToTopic.set(s, code);
+                oplog.push(`alias ${s} -> ${code}`);
+            }
+        },
+
+        downset(code, { maxDepth = 3, maxWidth = 40, includeCandidates = false } = {}) {
+            const root = normalizeVocabCode(code);
+            if (!topics.has(root)) return [];
+            const boundedWidth = Math.max(1, Number.isInteger(maxWidth) ? maxWidth : 40);
+            const boundedDepth = Math.max(0, Number.isInteger(maxDepth) ? maxDepth : 3);
+            const out = new Set([root]);
+            let frontier = [root];
+
+            for (let depth = 0; depth < boundedDepth && frontier.length > 0; depth++) {
+                const nextSet = new Set();
+                for (const c of frontier) {
+                    for (const ch of childrenOf(c)) {
+                        const t = topics.get(ch);
+                        if (!t || t.status === 'deprecated') continue;
+                        if (t.status === 'candidate' && !includeCandidates) continue;
+                        if (!out.has(ch)) nextSet.add(ch);
+                    }
+                }
+                const remaining = boundedWidth - out.size;
+                if (remaining <= 0) break;
+                const sortedNext = Array.from(nextSet).sort();
+                const admitted = sortedNext.slice(0, remaining);
+                for (const item of admitted) out.add(item);
+                if (admitted.length < sortedNext.length) break;
+                frontier = admitted;
+            }
+            return Array.from(out).sort();
+        },
+
+        runPromotionPass() {
+            const promoted = [];
+            for (const c of Array.from(topics.keys()).sort()) {
+                const t = topics.get(c);
+                if (t.status !== 'candidate') continue;
+                const distinctBuckets = new Set(Array.from(t.usage.values()).filter((b) => b !== ''));
+                if (t.usage.size >= promoteUnits && distinctBuckets.size >= promoteBuckets) {
+                    t.status = 'canonical';
+                    promoted.push(c);
+                    oplog.push(`promote ${c}`);
+                }
+            }
+            return promoted;
+        },
+
+        hasConsolidationPressure(poolMax = defaultPoolMax) {
+            let count = 0;
+            for (const t of topics.values()) {
+                if (t.status === 'candidate') count += 1;
+            }
+            return count > poolMax;
+        },
+
+        proposeTopicMerges({ minShared = 2 } = {}) {
+            const byParent = new Map();
+            for (const t of topics.values()) {
+                if (t.status !== 'candidate') continue;
+                for (const p of t.parents) {
+                    if (!byParent.has(p)) byParent.set(p, []);
+                    byParent.get(p).push(t);
+                }
+            }
+            const seen = new Set();
+            const pairs = [];
+            for (const group of byParent.values()) {
+                group.sort((a, b) => (a.code < b.code ? -1 : 1));
+                for (let i = 0; i < group.length; i++) {
+                    for (let j = i + 1; j < group.length; j++) {
+                        const a = group[i];
+                        const b = group[j];
+                        const key = `${a.code}\0${b.code}`;
+                        if (seen.has(key)) continue;
+                        let shared = 0;
+                        for (const u of a.usage.keys()) {
+                            if (b.usage.has(u)) shared += 1;
+                        }
+                        const affix = a.code.startsWith(b.code)
+                            || b.code.startsWith(a.code)
+                            || a.code.endsWith(b.code)
+                            || b.code.endsWith(a.code);
+                        if (shared >= minShared || affix) {
+                            seen.add(key);
+                            pairs.push([a.code, b.code]);
+                        }
+                    }
+                }
+            }
+            pairs.sort((p1, p2) => (p1[0] !== p2[0] ? (p1[0] < p2[0] ? -1 : 1) : (p1[1] < p2[1] ? -1 : 1)));
+            return pairs;
+        },
+
+        mergeTopics(losers, winner) {
+            const winCode = normalizeVocabCode(winner);
+            if (!topics.has(winCode)) throw new Error(`merge winner missing: ${winCode}`);
+
+            // Snapshot for atomic rollback if merge would induce a cycle
+            const backupTopics = new Map();
+            for (const [k, t] of topics.entries()) {
+                backupTopics.set(k, {
+                    code: t.code,
+                    parents: new Set(t.parents),
+                    status: t.status,
+                    aliases: new Set(t.aliases),
+                    born: t.born,
+                    usage: new Map(t.usage)
+                });
+            }
+            const backupAliases = new Map(aliasToTopic);
+            const backupOplogLen = oplog.length;
+
+            try {
+                const rewrite = {};
+                const winObj = topics.get(winCode);
+                for (const rawLo of (Array.isArray(losers) ? losers : [])) {
+                    const lo = normalizeVocabCode(rawLo);
+                    if (!lo || lo === winCode || !topics.has(lo)) continue;
+                    const loObj = topics.get(lo);
+                    for (const ch of childrenOf(lo)) {
+                        const chObj = topics.get(ch);
+                        chObj.parents.delete(lo);
+                        if (ch === winCode) {
+                            for (const gp of loObj.parents) {
+                                if (gp !== winCode && gp !== lo && topics.has(gp)) {
+                                    chObj.parents.add(gp);
+                                }
+                            }
+                        } else {
+                            chObj.parents.add(winCode);
+                        }
+                    }
+                    for (const [u, b] of loObj.usage.entries()) {
+                        winObj.usage.set(u, b);
+                    }
+                    const newAliases = new Set([...loObj.aliases, lo]);
+                    for (const a of newAliases) {
+                        if (a !== winCode) {
+                            winObj.aliases.add(a);
+                            aliasToTopic.set(a, winCode);
+                        }
+                    }
+                    for (const [surf, tgt] of aliasToTopic.entries()) {
+                        if (tgt === lo) aliasToTopic.set(surf, winCode);
+                    }
+                    topics.delete(lo);
+                    rewrite[lo] = winCode;
+                    oplog.push(`merge ${lo} -> ${winCode}`);
+                }
+                assertAcyclic();
+                return rewrite;
+            } catch (err) {
+                topics.clear();
+                for (const [k, v] of backupTopics.entries()) topics.set(k, v);
+                aliasToTopic.clear();
+                for (const [k, v] of backupAliases.entries()) aliasToTopic.set(k, v);
+                oplog.length = backupOplogLen;
+                throw err;
+            }
+        },
+
+        checkInvariants() {
+            const problems = [];
+            try {
+                assertAcyclic();
+            } catch (err) {
+                problems.push(err.message);
+            }
+            for (const c of Array.from(topics.keys()).sort()) {
+                const t = topics.get(c);
+                for (const p of Array.from(t.parents).sort()) {
+                    if (!topics.has(p)) problems.push(`missing parent ${p} of ${c}`);
+                }
+                if (t.status === 'candidate' && t.parents.size === 0) {
+                    problems.push(`orphan candidate ${c}`);
+                }
+            }
+            for (const s of Array.from(aliasToTopic.keys()).sort()) {
+                const c = aliasToTopic.get(s);
+                if (!topics.has(c)) problems.push(`dangling topic alias ${s}->${c}`);
+                if (topics.has(s)) problems.push(`topic alias conflicts with topic code ${s}`);
+            }
+            return problems;
+        },
+
+        renderTree({ maxLines = 200, includeCandidates = true } = {}) {
+            const roots = Array.from(topics.keys())
+                .filter((c) => {
+                    const t = topics.get(c);
+                    return t.parents.size === 0 && t.status !== 'deprecated';
+                })
+                .sort();
+            const lines = [];
+            const walk = (code, depth) => {
+                if (lines.length >= maxLines) return;
+                const t = topics.get(code);
+                if (!t || t.status === 'deprecated') return;
+                if (t.status === 'candidate' && !includeCandidates) return;
+                lines.push(`${'  '.repeat(depth)}${code}${t.status === 'candidate' ? '?' : ''}`);
+                for (const ch of childrenOf(code)) {
+                    walk(ch, depth + 1);
+                }
+            };
+            for (const r of roots) walk(r, 0);
+            return lines.join('\n');
+        },
+
+        snapshot() {
+            const topicList = {};
+            for (const c of Array.from(topics.keys()).sort()) {
+                const t = topics.get(c);
+                topicList[c] = {
+                    code: t.code,
+                    status: t.status,
+                    parents: Array.from(t.parents).sort(),
+                    aliases: Array.from(t.aliases).sort(),
+                    born: t.born,
+                    usage: Object.fromEntries(Array.from(t.usage.entries()).sort())
+                };
+            }
+            return {
+                topics: topicList,
+                aliases: Object.fromEntries(Array.from(aliasToTopic.entries()).sort()),
+                oplog: [...oplog]
+            };
+        }
+    };
+}
+
+/**
+ * Deterministic entity alias-merge proposals with KITE's digit guardrail.
+ * Codes containing digits represent values (prices, model numbers, versions,
+ * dosages) where a 1-character difference changes the fact rather than spelling,
+ * so they are strictly excluded from merge proposals.
+ *
+ * @param {ReadonlyArray<string>} entityCodes
+ * @param {{ minLen?: number, minContainLen?: number, minHammingLen?: number }} [options={}]
+ * @returns {Array<{ pair: [string, string], reason: 'containment' | 'hamming_1' }>}
+ */
+export function proposeEntityMerges(entityCodes = [], options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const minLen = typeof opts.minLen === 'number' && Number.isInteger(opts.minLen) && opts.minLen >= 1
+        ? opts.minLen
+        : 2;
+    const minContainLen = typeof opts.minContainLen === 'number' && Number.isInteger(opts.minContainLen) && opts.minContainLen >= 1
+        ? opts.minContainLen
+        : 3;
+    const minHammingLen = typeof opts.minHammingLen === 'number' && Number.isInteger(opts.minHammingLen) && opts.minHammingLen >= 1
+        ? opts.minHammingLen
+        : 4;
+
+    if (!Array.isArray(entityCodes)) return [];
+    const cleaned = Array.from(
+        new Set(
+            entityCodes
+                .map((c) => normalizeVocabCode(c))
+                .filter((c) => c.length >= minLen && !/\d/.test(c))
+        )
+    ).sort();
+
+    const proposals = [];
+    for (let i = 0; i < cleaned.length; i++) {
+        const a = cleaned[i];
+        for (let j = i + 1; j < cleaned.length; j++) {
+            const b = cleaned[j];
+            if (a.includes(b) || b.includes(a)) {
+                if (Math.min(a.length, b.length) >= minContainLen) {
+                    proposals.push({ pair: [a, b], reason: 'containment' });
+                }
+            } else if (a.length === b.length && a.length >= minHammingLen) {
+                let diff = 0;
+                for (let k = 0; k < a.length; k++) {
+                    if (a[k] !== b[k]) {
+                        diff += 1;
+                        if (diff > 1) break;
+                    }
+                }
+                if (diff === 1) {
+                    proposals.push({ pair: [a, b], reason: 'hamming_1' });
+                }
+            }
+        }
+    }
+    return proposals;
+}

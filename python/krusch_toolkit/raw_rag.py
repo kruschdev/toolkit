@@ -132,6 +132,23 @@ __all__ = [
     "create_raw_rag_index",
     "build_corpus_information_index",
     "rerank_with_information_theoretic_relevance",
+    "KITE_CANONICAL_REFUSAL",
+    "KITE_POSTPROC_RULES",
+    "KITE_DEFAULT_RELAX_ORDER",
+    "stem_lexical_tokens",
+    "build_document_frequency_index",
+    "evaluate_premise_gate",
+    "apply_epistemic_postproc",
+    "ChannelLedger",
+    "create_channel_ledger",
+    "displace_evidence_token_neutral",
+    "has_relative_time_phrase",
+    "execute_constraint_relaxation",
+    "render_dual_date_fact",
+    "normalize_vocab_code",
+    "GovernedTopicDag",
+    "create_governed_topic_dag",
+    "propose_entity_merges",
 ]
 
 
@@ -2155,3 +2172,1135 @@ def rerank_with_information_theoretic_relevance(
     if isinstance(top_k, int) and not isinstance(top_k, bool) and top_k > 0:
         return scored[:top_k]
     return scored
+
+
+# ===========================================================================
+# Harvested KITE Patterns (memoket/memoket-kite, Apache-2.0, arXiv:2610.41521)
+# 1. Zero-LLM Premise Gate & Hedge-Contradiction Refusal Guard
+# 2. Observation-Only ChannelLedger & Token-Neutral Evidence Displacement
+# 3. Dead-Value Pruning + Ordered RELAX_ORDER & Dual-Date Relative-Time Rendering
+# 4. Governed Topic DAG Lifecycle & Entity Digit-Guard Merge Proposals
+# ===========================================================================
+
+KITE_CANONICAL_REFUSAL: str = "No information"
+
+KITE_POSTPROC_RULES: tuple[str, ...] = ("premise", "hedge")
+
+KITE_DEFAULT_RELAX_ORDER: tuple[str, ...] = (
+    "grep",
+    "event",
+    "obj",
+    "kind",
+    "place",
+    "who",
+    "entities",
+    "time",
+    "topics",
+)
+
+_KITE_POSSESSIVE_RE = re.compile(r"\b([A-Z][a-z]{2,})'s\s+\w+")
+_KITE_PROPER_RUN_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z0-9]{1,})*\b")
+_KITE_ASCII_WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z']{2,}")
+_KITE_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_KITE_ADVICE_QUESTION_RE = re.compile(
+    r"\b(?:suggest|recommend(?:ations?)?|advice|advise|help me choose"
+    r"|what would (?:be a good|suit|you recommend)|should i|could i)\b"
+    r"|\bwould\s+\S+(?:\s+\S+){0,4}\s+(?:enjoy|like|prefer|suit)\b",
+    re.I,
+)
+_KITE_REFUSAL_LIKE_RE = re.compile(
+    r"\b(?:no information|cannot be determined|not mentioned|not specified|not stated"
+    r"|insufficient (?:evidence|information)|no record|don't know|do not know"
+    r"|does not mention|never mentioned)\b",
+    re.I,
+)
+_KITE_HEDGE_RE = re.compile(
+    r"there is no (?:evidence|information|record)"
+    r"|no (?:evidence|information) (?:that|about|of)"
+    r"|it is not (?:mentioned|specified|stated)",
+    re.I,
+)
+_KITE_RELATIVE_TIME_RE = re.compile(
+    r"\b(?:yesterday|today|tomorrow|tonight"
+    r"|last\s+(?:night|week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)"
+    r"|next\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)"
+    r"|this\s+(?:morning|afternoon|evening|week|month|year|weekend)"
+    r"|(?:\d+|a|an|few|several|couple\s+of)\s+(?:days?|weeks?|months?|years?)\s+(?:ago|later|earlier|from\s+now)"
+    r"|in\s+(?:\d+|a|an|few|several)\s+(?:days?|weeks?|months?|years?)"
+    r"|earlier\s+this\s+(?:week|month|year)|recently)\b",
+    re.I,
+)
+_KITE_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}(?:-\d{2})?")
+
+_KITE_QUESTION_STARTERS = frozenset(
+    "what when where which who whom whose how why did do does have has had was "
+    "were is are am can could would should will the".split()
+)
+
+
+def stem_lexical_tokens(text: Any) -> list[str]:
+    """Language-agnostic lexical stemmer: 6-char lowercase ASCII prefixes + CJK bigrams."""
+    if not isinstance(text, str) or not text:
+        return []
+    out = [w[:6] for w in _KITE_ASCII_WORD_RE.findall(text.lower())]
+    for run in _KITE_CJK_RUN_RE.findall(text):
+        out.extend(run[i : i + 2] for i in range(len(run) - 1))
+    return out
+
+
+_KITE_TIME_WORD_STEMS = frozenset(
+    stem_lexical_tokens(
+        "monday tuesday wednesday thursday friday saturday sunday january "
+        "february march april may june july august september october november "
+        "december today tomorrow yesterday weekend"
+    )
+)
+
+
+def build_document_frequency_index(
+    documents: Sequence[str | Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic per-stem document frequency index over a corpus."""
+    by_token: dict[str, int] = {}
+    doc_count = 0
+    if not isinstance(documents, Sequence) or isinstance(documents, (str, bytes)):
+        return {"doc_count": 0, "by_token": {}}
+    for doc in documents:
+        if isinstance(doc, str):
+            text = doc
+        elif isinstance(doc, Mapping):
+            text = str(doc.get("text") if doc.get("text") is not None else doc.get("content") or "")
+        else:
+            text = ""
+        doc_count += 1
+        for stem in set(stem_lexical_tokens(text)):
+            by_token[stem] = by_token.get(stem, 0) + 1
+    return {"doc_count": doc_count, "by_token": by_token}
+
+
+def _lookup_stem_df(stem: str, df_index: Any) -> int:
+    if not df_index or not isinstance(stem, str) or not stem:
+        return 0
+    table = df_index
+    if isinstance(df_index, Mapping):
+        if isinstance(df_index.get("by_token"), Mapping):
+            table = df_index["by_token"]
+        elif isinstance(df_index.get("byToken"), Mapping):
+            table = df_index["byToken"]
+    if not isinstance(table, Mapping) or stem not in table:
+        return 0
+    val = table[stem]
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return max(0, int(val))
+    if isinstance(val, (set, frozenset, list, tuple)):
+        return len(val)
+    return 0
+
+
+def evaluate_premise_gate(
+    question: Any,
+    df_index: Any,
+    *,
+    intent: str = "",
+    advice_pattern: re.Pattern[str] | None = None,
+) -> dict[str, Any]:
+    """Zero-LLM false-premise gate checking whether factual subject anchors have zero DF."""
+    q = question if isinstance(question, str) else ""
+    norm_intent = str(intent or "").strip().lower()
+    advice_re = advice_pattern if isinstance(advice_pattern, re.Pattern) else _KITE_ADVICE_QUESTION_RE
+
+    candidates: list[str] = list(_KITE_POSSESSIVE_RE.findall(q))
+    for match in _KITE_PROPER_RUN_RE.finditer(q):
+        if match.start() == 0:
+            continue
+        candidates.append(match.group(0))
+
+    subjects: list[str] = []
+    seen: set[str] = set()
+    for raw_name in candidates:
+        cleaned = raw_name.strip()
+        key = cleaned.lower()
+        if not key or key in seen or key in _KITE_QUESTION_STARTERS:
+            continue
+        seen.add(key)
+        subjects.append(cleaned)
+
+    absent_subjects: list[str] = []
+    for subject in subjects:
+        stems = [
+            stem
+            for stem in stem_lexical_tokens(subject)
+            if len(stem) >= 3 and stem not in _KITE_TIME_WORD_STEMS
+        ]
+        if stems and all(_lookup_stem_df(stem, df_index) == 0 for stem in stems):
+            absent_subjects.append(subject)
+
+    premise_risk = bool(absent_subjects)
+    stood_down_reason: str | None = None
+    if premise_risk and (norm_intent == "speculative" or bool(advice_re.search(q))):
+        premise_risk = False
+        stood_down_reason = "speculative_intent" if norm_intent == "speculative" else "advice_question"
+
+    return {
+        "subjects": subjects,
+        "absent_subjects": absent_subjects,
+        "premise_risk": premise_risk,
+        "stood_down_reason": stood_down_reason,
+    }
+
+
+def apply_epistemic_postproc(
+    question: Any,
+    answer: Any,
+    *,
+    premise_gate: Mapping[str, Any] | None = None,
+    rules: Sequence[str] | str | None = None,
+    allow_refusal: bool = True,
+    advice_pattern: re.Pattern[str] | None = None,
+    canonical_refusal: str = KITE_CANONICAL_REFUSAL,
+) -> dict[str, Any]:
+    """Deterministic zero-LLM answer post-processing with closed registry (`premise`, `hedge`)."""
+    refusal = (
+        canonical_refusal.strip()
+        if isinstance(canonical_refusal, str) and canonical_refusal.strip()
+        else KITE_CANONICAL_REFUSAL
+    )
+    if rules is None:
+        raw_rules = list(KITE_POSTPROC_RULES)
+    elif isinstance(rules, str):
+        raw_rules = [part.strip() for part in rules.split(",") if part.strip()]
+    elif isinstance(rules, Sequence) and not isinstance(rules, (bytes, bytearray)):
+        raw_rules = [str(part).strip() for part in rules if str(part).strip()]
+    else:
+        raise TypeError("rules must be a string or sequence of rule names")
+
+    enabled: set[str] = set()
+    unknown: list[str] = []
+    for rule_name in raw_rules:
+        norm = rule_name.lower()
+        if norm not in KITE_POSTPROC_RULES:
+            unknown.append(norm)
+        else:
+            enabled.add(norm)
+    if unknown:
+        joined = ", ".join(sorted(unknown))
+        raise ValueError(f"unknown post-processing rule(s): {joined}")
+
+    q = question if isinstance(question, str) else ""
+    original_answer = answer if isinstance(answer, str) else ""
+    advice_re = advice_pattern if isinstance(advice_pattern, re.Pattern) else _KITE_ADVICE_QUESTION_RE
+    is_advice = bool(advice_re.search(q))
+    refusal_allowed = allow_refusal is not False
+
+    if not enabled or not refusal_allowed or is_advice:
+        return {
+            "answer": original_answer,
+            "pre_postproc_answer": original_answer,
+            "refused_by_postproc": False,
+            "fired": [],
+        }
+
+    fired: list[dict[str, Any]] = []
+    current = original_answer
+    gate = premise_gate if isinstance(premise_gate, Mapping) else None
+
+    for rule_name in KITE_POSTPROC_RULES:
+        if rule_name not in enabled or fired:
+            continue
+        if rule_name == "premise":
+            trimmed = current.strip()
+            gate_risk = bool(gate and (gate.get("premise_risk") is True or gate.get("premiseRisk") is True))
+            if gate_risk and trimmed and not _KITE_REFUSAL_LIKE_RE.search(trimmed):
+                current = refusal
+                raw_subjects = gate.get("subjects") if gate else None
+                raw_absent = (
+                    gate.get("absent_subjects")
+                    if gate and gate.get("absent_subjects") is not None
+                    else (gate.get("absentSubjects") if gate else None)
+                )
+                fired.append(
+                    {
+                        "rule": "premise_refusal",
+                        "subjects": list(raw_subjects) if isinstance(raw_subjects, Sequence) and not isinstance(raw_subjects, (str, bytes)) else [],
+                        "absent_subjects": list(raw_absent) if isinstance(raw_absent, Sequence) and not isinstance(raw_absent, (str, bytes)) else [],
+                    }
+                )
+        elif rule_name == "hedge":
+            trimmed = current.strip()
+            if len(trimmed) >= 40:
+                match = _KITE_HEDGE_RE.search(trimmed)
+                if match is not None:
+                    remainder = (trimmed[: match.start()] + trimmed[match.end() :]).strip(" .,;\u2014-")
+                    if len(remainder) >= 25 and _KITE_REFUSAL_LIKE_RE.match(trimmed) is None:
+                        current = refusal
+                        fired.append({"rule": "hedge_refusal", "hedge": match.group(0)})
+
+    return {
+        "answer": current,
+        "pre_postproc_answer": original_answer,
+        "refused_by_postproc": bool(fired),
+        "fired": fired,
+    }
+
+
+def _non_neg_int(value: Any, fallback: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return fallback
+    return max(0, int(value))
+
+
+class ChannelLedger:
+    """Observation-only per-query channel token ledger excluding subset channels from totals."""
+
+    def __init__(
+        self,
+        *,
+        token_counter: Callable[[str], int] | None = None,
+        subset_channels: Sequence[str] | set[str] | frozenset[str] | None = None,
+    ) -> None:
+        self._token_counter = token_counter if callable(token_counter) else estimate_token_count
+        self._subset_channels = (
+            frozenset(str(c) for c in subset_channels)
+            if subset_channels is not None
+            else frozenset({"bound_rows"})
+        )
+        self._channels: dict[str, dict[str, int]] = {}
+        self._calls: list[dict[str, Any]] = []
+        self._notes: dict[str, Any] = {}
+
+    def charge(self, channel: str, *, compact: int = 0, real: int = 0, count: int = 1) -> None:
+        name = str(channel or "").strip()
+        if not name:
+            raise ValueError("channel name must be non-empty")
+        entry = self._channels.setdefault(name, {"compact": 0, "real": 0, "n": 0})
+        entry["compact"] += _non_neg_int(compact, 0)
+        entry["real"] += _non_neg_int(real, 0)
+        entry["n"] += _non_neg_int(count, 0)
+
+    def record_call(self, site: str, prompt_text: str = "") -> int:
+        site_name = str(site or "").strip() or "unknown"
+        tokens = _non_neg_int(self._token_counter(prompt_text if isinstance(prompt_text, str) else ""), 0)
+        self._calls.append({"site": site_name, "prompt_tokens": tokens})
+        return tokens
+
+    def note(self, key: str, value: Any) -> None:
+        k = str(key or "").strip()
+        if not k:
+            return
+        self._notes[k] = value
+
+    def snapshot(self) -> dict[str, Any]:
+        channels_copy: dict[str, dict[str, int]] = {}
+        compact_total = 0
+        real_total = 0
+        for name, entry in self._channels.items():
+            channels_copy[name] = {
+                "compact": entry["compact"],
+                "real": entry["real"],
+                "n": entry["n"],
+            }
+            if name not in self._subset_channels:
+                compact_total += entry["compact"]
+                real_total += entry["real"]
+        reader_calls = [{"site": c["site"], "prompt_tokens": c["prompt_tokens"]} for c in self._calls]
+        prompt_tokens_max = max((c["prompt_tokens"] for c in reader_calls), default=0)
+        return {
+            "channels": channels_copy,
+            "reader_calls": reader_calls,
+            "compact_total": compact_total,
+            "real_total": real_total,
+            "call_total": len(reader_calls),
+            "prompt_tokens_max": prompt_tokens_max,
+            "notes": dict(self._notes),
+        }
+
+    def reset(self) -> None:
+        self._channels.clear()
+        self._calls.clear()
+        self._notes.clear()
+
+
+def create_channel_ledger(
+    *,
+    token_counter: Callable[[str], int] | None = None,
+    subset_channels: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> ChannelLedger:
+    """Create a fresh observation-only ChannelLedger."""
+    return ChannelLedger(token_counter=token_counter, subset_channels=subset_channels)
+
+
+def displace_evidence_token_neutral(
+    existing_rows: Sequence[Mapping[str, Any]] | None = None,
+    incoming_rows: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    token_cap: int = 0,
+    strict_swap: bool | None = None,
+    enforce_hard_cap: bool = True,
+    max_incoming: int = 8,
+    row_overhead_tokens: int = 8,
+    chronological_order: bool = False,
+    token_counter: Callable[[Mapping[str, Any]], int] | None = None,
+) -> dict[str, Any]:
+    """Token-neutral second-round evidence displacement protecting bound/pinned rows."""
+    existing = [
+        row for row in (existing_rows or ()) if isinstance(row, Mapping)
+    ]
+    incoming = [
+        row for row in (incoming_rows or ()) if isinstance(row, Mapping)
+    ]
+    cap = _non_neg_int(token_cap, 0)
+    use_strict_swap = bool(strict_swap) if strict_swap is not None else (cap == 0)
+    limit_in = (
+        max_incoming
+        if isinstance(max_incoming, int) and not isinstance(max_incoming, bool) and max_incoming > 0
+        else 8
+    )
+    overhead = (
+        int(row_overhead_tokens)
+        if isinstance(row_overhead_tokens, (int, float))
+        and not isinstance(row_overhead_tokens, bool)
+        and math.isfinite(row_overhead_tokens)
+        and row_overhead_tokens >= 0
+        else 8
+    )
+
+    def _row_id(row: Mapping[str, Any], fallback_idx: int) -> str:
+        for key in ("id", "entry_id", "entryId", "window_id", "windowId"):
+            raw = row.get(key)
+            if raw is not None and str(raw).strip() != "":
+                return str(raw)
+        return f"__row_{fallback_idx}"
+
+    def _row_cost(row: Mapping[str, Any]) -> int:
+        if callable(token_counter):
+            return _non_neg_int(token_counter(row), 0)
+        for key in ("token_count", "tokenCount"):
+            raw = row.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+                return int(raw) + overhead
+        text = str(row.get("text") if row.get("text") is not None else row.get("content") or "")
+        return estimate_token_count(text) + overhead
+
+    existing_id_set: set[str] = set()
+    existing_meta: list[dict[str, Any]] = []
+    for idx, row in enumerate(existing):
+        rid = _row_id(row, idx)
+        existing_id_set.add(rid)
+        raw_score = None
+        for key in ("score", "blended_score", "blendedScore", "rerank_score", "rerankScore", "dense_score", "denseScore"):
+            if row.get(key) is not None:
+                raw_score = row.get(key)
+                break
+        score = _parse_finite_float(raw_score, 0.0)
+        existing_meta.append(
+            {
+                "row": row,
+                "id": rid,
+                "cost": _row_cost(row),
+                "score": score if score is not None else 0.0,
+                "pinned": bool(row.get("bound") or row.get("pinned")),
+                "orig_idx": idx,
+            }
+        )
+
+    dedup_incoming: list[dict[str, Any]] = []
+    seen_incoming: set[str] = set()
+    for i, row in enumerate(incoming):
+        if len(dedup_incoming) >= limit_in:
+            break
+        rid = _row_id(row, len(existing) + i)
+        if rid in existing_id_set or rid in seen_incoming:
+            continue
+        seen_incoming.add(rid)
+        dedup_incoming.append({"row": row, "id": rid, "cost": _row_cost(row)})
+
+    current_total = sum(item["cost"] for item in existing_meta)
+    if not dedup_incoming:
+        return {
+            "rows": [item["row"] for item in existing_meta],
+            "added_rows": [],
+            "dropped_rows": [],
+            "added_ids": [],
+            "dropped_ids": [],
+            "incoming_tokens": 0,
+            "freed_tokens": 0,
+            "total_tokens": current_total,
+        }
+
+    removable = sorted(
+        (item for item in existing_meta if not item["pinned"]),
+        key=lambda item: (item["score"], item["id"], item["orig_idx"]),
+    )
+    max_evictable = sum(item["cost"] for item in removable)
+    pinned_total = current_total - max_evictable
+
+    admitted = dedup_incoming
+    if cap > 0 and enforce_hard_cap:
+        max_incoming_budget = max(0, cap - pinned_total)
+        admitted = []
+        acc = 0
+        for item in dedup_incoming:
+            if acc + item["cost"] <= max_incoming_budget:
+                admitted.append(item)
+                acc += item["cost"]
+
+    incoming_tokens = sum(item["cost"] for item in admitted)
+    if not admitted:
+        return {
+            "rows": [item["row"] for item in existing_meta],
+            "added_rows": [],
+            "dropped_rows": [],
+            "added_ids": [],
+            "dropped_ids": [],
+            "incoming_tokens": 0,
+            "freed_tokens": 0,
+            "total_tokens": current_total,
+        }
+
+    overflow = max(0, current_total + incoming_tokens - cap) if cap > 0 else 0
+    to_free = max(overflow, incoming_tokens) if use_strict_swap else overflow
+
+    dropped_idx_set: set[int] = set()
+    dropped_rows: list[Mapping[str, Any]] = []
+    dropped_ids: list[str] = []
+    freed_tokens = 0
+    if to_free > 0:
+        for item in removable:
+            if freed_tokens >= to_free:
+                break
+            dropped_idx_set.add(item["orig_idx"])
+            dropped_rows.append(item["row"])
+            dropped_ids.append(item["id"])
+            freed_tokens += item["cost"]
+
+    kept_entries = [item for item in existing_meta if item["orig_idx"] not in dropped_idx_set]
+    combined_entries = kept_entries + admitted
+
+    if chronological_order:
+        def _sort_key(item: dict[str, Any]) -> tuple[str, int, float, str]:
+            r = item["row"]
+            dt = str(r.get("date") or r.get("event_date") or r.get("eventDate") or r.get("session_date") or r.get("sessionDate") or "")
+            raw_num = r.get("timestamp") if r.get("timestamp") is not None else r.get("order_key", r.get("orderKey"))
+            num = _parse_finite_float(raw_num, None)
+            return (dt, 0 if num is not None else 1, num if num is not None else 0.0, item["id"])
+
+        combined_entries.sort(key=_sort_key)
+
+    total_tokens = sum(item["cost"] for item in combined_entries)
+    return {
+        "rows": [item["row"] for item in combined_entries],
+        "added_rows": [item["row"] for item in admitted],
+        "dropped_rows": dropped_rows,
+        "added_ids": [item["id"] for item in admitted],
+        "dropped_ids": dropped_ids,
+        "incoming_tokens": incoming_tokens,
+        "freed_tokens": freed_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
+def has_relative_time_phrase(text: Any) -> bool:
+    """Return True when text carries relative temporal phrasing."""
+    if not isinstance(text, str) or not text:
+        return False
+    return bool(_KITE_RELATIVE_TIME_RE.search(text))
+
+
+def execute_constraint_relaxation(
+    query_constraints: Mapping[str, Any],
+    *,
+    match_fn: Callable[[dict[str, Any]], Sequence[str] | set[str]],
+    has_postings_fn: Callable[[str, Any], bool] | None = None,
+    relax_step_fn: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None,
+    min_hits: int = 1,
+    relax_order: Sequence[str] | None = None,
+    posting_keys: Sequence[str] | None = None,
+    pinned_keys: Sequence[str] | None = None,
+    content_keys: Sequence[str] | None = None,
+    require_content_anchor: bool = True,
+) -> dict[str, Any]:
+    """Two-phase symbolic constraint execution: dead-value pruning then ordered RELAX_ORDER."""
+    if not callable(match_fn):
+        raise TypeError("match_fn must be callable")
+    min_needed = max(1, _non_neg_int(min_hits, 1))
+    order = tuple(relax_order) if relax_order is not None else KITE_DEFAULT_RELAX_ORDER
+    p_keys = set(posting_keys if posting_keys is not None else ("topics", "kind", "entities", "obj", "place", "event"))
+    pin_keys = set(pinned_keys if pinned_keys is not None else ("units",))
+    c_keys = set(
+        content_keys
+        if content_keys is not None
+        else ("topics", "entities", "obj", "place", "event", "kind", "units", "grep", "grep_all", "grepAll", "entity_kind", "entityKind")
+    )
+
+    def _clone(src: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in (src.items() if isinstance(src, Mapping) else ()):
+            if isinstance(v, list):
+                out[k] = [dict(x) if isinstance(x, Mapping) else x for x in v]
+            elif isinstance(v, tuple):
+                out[k] = [dict(x) if isinstance(x, Mapping) else x for x in v]
+            elif isinstance(v, Mapping):
+                out[k] = dict(v)
+            else:
+                out[k] = v
+        return out
+
+    def _is_active(c: Mapping[str, Any], key: str) -> bool:
+        if key not in c:
+            return False
+        v = c[key]
+        if v is None or v == "":
+            return False
+        if isinstance(v, (list, tuple, set)):
+            if key == "time":
+                return any(isinstance(part, str) and part.strip() != "" for part in v)
+            return len(v) > 0
+        return True
+
+    def _count_content(c: Mapping[str, Any]) -> int:
+        return sum(1 for key in c_keys if _is_active(c, key))
+
+    def _default_relax(c: dict[str, Any], key: str) -> dict[str, Any] | None:
+        if not _is_active(c, key):
+            return None
+        nxt = _clone(c)
+        if key == "topics" and isinstance(nxt.get("topics"), list):
+            has_closed = any(isinstance(t, Mapping) and t.get("closure") is False for t in nxt["topics"])
+            if has_closed:
+                nxt["topics"] = [
+                    {**t, "closure": True} if isinstance(t, Mapping) else t
+                    for t in nxt["topics"]
+                ]
+                return nxt
+            nxt["topics"] = []
+            return nxt
+        if key == "time":
+            nxt["time"] = ["", ""]
+            return nxt
+        if isinstance(nxt.get(key), list):
+            nxt[key] = []
+            return nxt
+        nxt[key] = ""
+        return nxt
+
+    def _norm_ids(res: Any) -> list[str]:
+        if isinstance(res, (set, frozenset)):
+            return sorted(str(x) for x in res)
+        if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
+            out: list[str] = []
+            seen_ids: set[str] = set()
+            for x in res:
+                s = str(x)
+                if s not in seen_ids:
+                    seen_ids.add(s)
+                    out.append(s)
+            return out
+        return []
+
+    active = _clone(query_constraints)
+    had_content = _count_content(active) > 0
+    trace: list[dict[str, Any]] = []
+    pruned_values: dict[str, list[Any]] = {}
+
+    if callable(has_postings_fn):
+        for key in sorted(p_keys):
+            vals = active.get(key)
+            if not isinstance(vals, list) or not vals:
+                continue
+            live: list[Any] = []
+            dead: list[Any] = []
+            for val in vals:
+                if has_postings_fn(key, val):
+                    live.append(val)
+                else:
+                    dead.append(val)
+            if dead:
+                active[key] = live
+                pruned_values[key] = dead
+        if pruned_values:
+            trace.append({"stage": "prune_dead", "pruned": pruned_values})
+
+    if require_content_anchor and had_content and _count_content(active) == 0:
+        trace.append({"stage": "halt_empty_anchor", "hits": 0})
+        return {
+            "ids": [],
+            "active_constraints": active,
+            "pruned_values": pruned_values,
+            "relaxed_keys": [],
+            "exhausted": True,
+            "trace": trace,
+        }
+
+    ids = _norm_ids(match_fn(_clone(active)))
+    trace.append({"stage": "initial_match", "hits": len(ids)})
+
+    relaxed_keys: list[str] = []
+    if len(ids) < min_needed:
+        for key in order:
+            if len(ids) >= min_needed:
+                break
+            if key in pin_keys or not _is_active(active, key):
+                continue
+            candidate = relax_step_fn(_clone(active), key) if callable(relax_step_fn) else _default_relax(active, key)
+            if candidate is None:
+                continue
+            if require_content_anchor and had_content and _count_content(candidate) == 0:
+                trace.append({"stage": "skip_last_anchor", "key": key})
+                continue
+            active = candidate
+            relaxed_keys.append(key)
+            ids = _norm_ids(match_fn(_clone(active)))
+            trace.append({"stage": "relax", "key": key, "hits": len(ids)})
+
+    return {
+        "ids": ids,
+        "active_constraints": active,
+        "pruned_values": pruned_values,
+        "relaxed_keys": relaxed_keys,
+        "exhausted": len(ids) < min_needed,
+        "trace": trace,
+    }
+
+
+def render_dual_date_fact(
+    record: Mapping[str, Any],
+    *,
+    dual_date: bool = True,
+    annotate_all: bool = False,
+    speaker_label: bool = False,
+    max_speaker_chars: int = 32,
+) -> dict[str, Any]:
+    """Dual-date + bounded speaker-label fact renderer preventing relative-date double shifts."""
+    rec = record if isinstance(record, Mapping) else {}
+    max_spk = (
+        int(max_speaker_chars)
+        if isinstance(max_speaker_chars, (int, float))
+        and not isinstance(max_speaker_chars, bool)
+        and math.isfinite(max_speaker_chars)
+        and int(max_speaker_chars) >= 1
+        else 32
+    )
+    text = str(rec.get("text") if rec.get("text") is not None else rec.get("content") or "").strip()
+
+    raw_event = str(rec.get("event_date") or rec.get("eventDate") or "").strip()
+    raw_session = str(rec.get("session_date") or rec.get("sessionDate") or "").strip()
+    event_match = _KITE_ISO_DATE_PREFIX_RE.match(raw_event)
+    session_match = _KITE_ISO_DATE_PREFIX_RE.match(raw_session)
+    event_date = event_match.group(0) if event_match else ""
+    session_date = session_match.group(0) if session_match else ""
+    has_rel = has_relative_time_phrase(text)
+
+    dates_differ = bool(event_date and session_date and event_date != session_date)
+    dual_applied = bool(dual_date and dates_differ and (annotate_all or has_rel))
+    effective_date = event_date or session_date
+
+    if dual_applied:
+        date_tag = f"[event: {event_date} | said: {session_date}]"
+    elif effective_date:
+        date_tag = f"[{effective_date}]"
+    else:
+        date_tag = ""
+
+    raw_id = rec.get("id")
+    id_part = f"({str(raw_id).strip()})" if raw_id is not None and str(raw_id).strip() else ""
+    raw_src = rec.get("src")
+    if isinstance(raw_src, str):
+        src_list = [part for part in raw_src.strip().split() if part]
+    elif isinstance(raw_src, Sequence) and not isinstance(raw_src, (bytes, bytearray)):
+        src_list = [str(part).strip() for part in raw_src if str(part).strip()]
+    else:
+        src_list = []
+    src_part = f"(src={' '.join(src_list)})" if src_list else ""
+
+    body = text
+    raw_speaker = rec.get("speaker")
+    if speaker_label and raw_speaker:
+        clean_speaker = re.sub(r"\s+", " ", str(raw_speaker)).strip()[:max_spk]
+        if clean_speaker:
+            body = f"{clean_speaker}: {body}"
+
+    prefix = " ".join(part for part in (date_tag, id_part, src_part) if part)
+    rendered = f"{prefix} {body}".strip() if prefix else body
+    return {
+        "rendered": rendered,
+        "dual_date_applied": dual_applied,
+        "has_relative_phrase": has_rel,
+        "effective_date": effective_date,
+    }
+
+
+def normalize_vocab_code(value: Any) -> str:
+    """Normalize a governed vocabulary / entity code (lowercase ASCII + CJK, `_` separator)."""
+    s = str("" if value is None else value).strip().lower()
+    return re.sub(r"[^a-z0-9_\u4e00-\u9fff]+", "_", s).strip("_")
+
+
+class GovernedTopicDag:
+    """Governed Topic DAG with admission caps, promotion, acyclicity, and merge rewrite maps."""
+
+    def __init__(
+        self,
+        *,
+        admission_k: int = 5,
+        promote_units: int = 3,
+        promote_buckets: int = 2,
+        pool_max: int = 60,
+    ) -> None:
+        self.admission_k = max(1, _non_neg_int(admission_k, 5))
+        self.promote_units = max(1, _non_neg_int(promote_units, 3))
+        self.promote_buckets = max(1, _non_neg_int(promote_buckets, 2))
+        self.pool_max = max(1, _non_neg_int(pool_max, 60))
+        self._topics: dict[str, dict[str, Any]] = {}
+        self._alias_to_topic: dict[str, str] = {}
+        self._oplog: list[str] = []
+
+    def _assert_acyclic(self) -> None:
+        color: dict[str, int] = {}
+
+        def _visit(code: str) -> None:
+            color[code] = 1
+            topic = self._topics.get(code)
+            if topic is not None:
+                for parent in sorted(topic["parents"]):
+                    if parent not in self._topics:
+                        continue
+                    st = color.get(parent, 0)
+                    if st == 1:
+                        raise ValueError(f"taxonomy cycle at {parent}")
+                    if st == 0:
+                        _visit(parent)
+            color[code] = 2
+
+        for code in sorted(self._topics):
+            if color.get(code, 0) == 0:
+                _visit(code)
+
+    def _children_of(self, code: str) -> list[str]:
+        return sorted(c for c, t in self._topics.items() if code in t["parents"])
+
+    def _touch(self, code: str, unit_id: str, bucket: str = "") -> None:
+        topic = self._topics.get(code)
+        if topic is not None and unit_id:
+            topic["usage"][unit_id] = str("" if bucket is None else bucket)
+
+    def define_root(self, code: str) -> str:
+        norm = normalize_vocab_code(code)
+        if not norm:
+            raise ValueError("root topic code must be non-empty")
+        if norm in self._topics:
+            return norm
+        self._topics[norm] = {
+            "code": norm,
+            "parents": set(),
+            "status": "canonical",
+            "aliases": set(),
+            "born": "",
+            "usage": {},
+        }
+        self._oplog.append(f"define_root {norm}")
+        return norm
+
+    def resolve_topic(self, surface: str) -> str | None:
+        s = normalize_vocab_code(surface)
+        if not s:
+            return None
+        direct = self._topics.get(s)
+        if direct is not None and direct["status"] != "deprecated":
+            return s
+        return self._alias_to_topic.get(s)
+
+    def propose_topic(self, code: str, parent: str, unit_id: str, bucket: str = "") -> str | None:
+        norm = normalize_vocab_code(code)
+        norm_parent = normalize_vocab_code(parent)
+        unit = str("" if unit_id is None else unit_id).strip()
+        if not norm:
+            return None
+        existing = self.resolve_topic(norm)
+        if existing is not None:
+            self._touch(existing, unit, bucket)
+            return existing
+        parent_code = self.resolve_topic(norm_parent)
+        if parent_code is None:
+            return None
+        if unit:
+            admitted = sum(1 for t in self._topics.values() if t["born"] == unit)
+            if admitted >= self.admission_k:
+                self._touch(parent_code, unit, bucket)
+                return parent_code
+        usage = {unit: str("" if bucket is None else bucket)} if unit else {}
+        self._topics[norm] = {
+            "code": norm,
+            "parents": {parent_code},
+            "status": "candidate",
+            "aliases": set(),
+            "born": unit,
+            "usage": usage,
+        }
+        self._oplog.append(f"propose {norm} < {parent_code} @{unit}")
+        return norm
+
+    def alias_topic(self, surface: str, target_code: str) -> None:
+        s = normalize_vocab_code(surface)
+        code = normalize_vocab_code(target_code)
+        if not s:
+            raise ValueError("alias surface must be non-empty")
+        if code not in self._topics:
+            raise ValueError(f"alias target missing: {code}")
+        if s in self._topics and s != code:
+            raise ValueError(f"alias conflicts with existing topic code: {s}")
+        if s != code:
+            self._topics[code]["aliases"].add(s)
+            self._alias_to_topic[s] = code
+            self._oplog.append(f"alias {s} -> {code}")
+
+    def downset(
+        self,
+        code: str,
+        *,
+        max_depth: int = 3,
+        max_width: int = 40,
+        include_candidates: bool = False,
+    ) -> list[str]:
+        root = normalize_vocab_code(code)
+        if root not in self._topics:
+            return []
+        bounded_width = max(1, _non_neg_int(max_width, 40))
+        bounded_depth = _non_neg_int(max_depth, 3)
+        out = {root}
+        frontier = [root]
+        for _ in range(bounded_depth):
+            if not frontier:
+                break
+            nxt: set[str] = set()
+            for c in frontier:
+                for ch in self._children_of(c):
+                    t = self._topics[ch]
+                    if t["status"] == "deprecated":
+                        continue
+                    if t["status"] == "candidate" and not include_candidates:
+                        continue
+                    if ch not in out:
+                        nxt.add(ch)
+            remaining = bounded_width - len(out)
+            if remaining <= 0:
+                break
+            sorted_nxt = sorted(nxt)
+            admitted = sorted_nxt[:remaining]
+            out.update(admitted)
+            if len(admitted) < len(sorted_nxt):
+                break
+            frontier = admitted
+        return sorted(out)
+
+    def run_promotion_pass(self) -> list[str]:
+        promoted: list[str] = []
+        for code in sorted(self._topics):
+            t = self._topics[code]
+            if t["status"] != "candidate":
+                continue
+            distinct_buckets = {b for b in t["usage"].values() if b != ""}
+            if len(t["usage"]) >= self.promote_units and len(distinct_buckets) >= self.promote_buckets:
+                t["status"] = "canonical"
+                promoted.append(code)
+                self._oplog.append(f"promote {code}")
+        return promoted
+
+    def has_consolidation_pressure(self, pool_max: int | None = None) -> bool:
+        limit = self.pool_max if pool_max is None else max(1, _non_neg_int(pool_max, self.pool_max))
+        return sum(1 for t in self._topics.values() if t["status"] == "candidate") > limit
+
+    def propose_topic_merges(self, *, min_shared: int = 2) -> list[tuple[str, str]]:
+        by_parent: dict[str, list[dict[str, Any]]] = {}
+        for t in self._topics.values():
+            if t["status"] != "candidate":
+                continue
+            for parent in t["parents"]:
+                by_parent.setdefault(parent, []).append(t)
+        seen: set[tuple[str, str]] = set()
+        pairs: list[tuple[str, str]] = []
+        for group in by_parent.values():
+            group.sort(key=lambda item: item["code"])
+            for i, a in enumerate(group):
+                for b in group[i + 1 :]:
+                    key = (a["code"], b["code"])
+                    if key in seen:
+                        continue
+                    shared = len(set(a["usage"]) & set(b["usage"]))
+                    affix = (
+                        a["code"].startswith(b["code"])
+                        or b["code"].startswith(a["code"])
+                        or a["code"].endswith(b["code"])
+                        or b["code"].endswith(a["code"])
+                    )
+                    if shared >= min_shared or affix:
+                        seen.add(key)
+                        pairs.append(key)
+        pairs.sort()
+        return pairs
+
+    def merge_topics(self, losers: Sequence[str], winner: str) -> dict[str, str]:
+        win_code = normalize_vocab_code(winner)
+        if win_code not in self._topics:
+            raise ValueError(f"merge winner missing: {win_code}")
+
+        backup_topics = {
+            k: {
+                "code": t["code"],
+                "parents": set(t["parents"]),
+                "status": t["status"],
+                "aliases": set(t["aliases"]),
+                "born": t["born"],
+                "usage": dict(t["usage"]),
+            }
+            for k, t in self._topics.items()
+        }
+        backup_aliases = dict(self._alias_to_topic)
+        backup_oplog_len = len(self._oplog)
+
+        try:
+            rewrite: dict[str, str] = {}
+            win_obj = self._topics[win_code]
+            for raw_lo in losers or ():
+                lo = normalize_vocab_code(raw_lo)
+                if not lo or lo == win_code or lo not in self._topics:
+                    continue
+                lo_obj = self._topics[lo]
+                for ch in self._children_of(lo):
+                    ch_obj = self._topics[ch]
+                    ch_obj["parents"].discard(lo)
+                    if ch == win_code:
+                        for gp in lo_obj["parents"]:
+                            if gp != win_code and gp != lo and gp in self._topics:
+                                ch_obj["parents"].add(gp)
+                    else:
+                        ch_obj["parents"].add(win_code)
+                win_obj["usage"].update(lo_obj["usage"])
+                for alias in lo_obj["aliases"] | {lo}:
+                    if alias != win_code:
+                        win_obj["aliases"].add(alias)
+                        self._alias_to_topic[alias] = win_code
+                for surf, tgt in list(self._alias_to_topic.items()):
+                    if tgt == lo:
+                        self._alias_to_topic[surf] = win_code
+                del self._topics[lo]
+                rewrite[lo] = win_code
+                self._oplog.append(f"merge {lo} -> {win_code}")
+            self._assert_acyclic()
+            return rewrite
+        except Exception:
+            self._topics = backup_topics
+            self._alias_to_topic = backup_aliases
+            del self._oplog[backup_oplog_len:]
+            raise
+
+    def check_invariants(self) -> list[str]:
+        problems: list[str] = []
+        try:
+            self._assert_acyclic()
+        except ValueError as exc:
+            problems.append(str(exc))
+        for code in sorted(self._topics):
+            t = self._topics[code]
+            for parent in sorted(t["parents"]):
+                if parent not in self._topics:
+                    problems.append(f"missing parent {parent} of {code}")
+            if t["status"] == "candidate" and not t["parents"]:
+                problems.append(f"orphan candidate {code}")
+        for surf in sorted(self._alias_to_topic):
+            target = self._alias_to_topic[surf]
+            if target not in self._topics:
+                problems.append(f"dangling topic alias {surf}->{target}")
+            if surf in self._topics:
+                problems.append(f"topic alias conflicts with topic code {surf}")
+        return problems
+
+    def render_tree(self, *, max_lines: int = 200, include_candidates: bool = True) -> str:
+        roots = sorted(
+            c for c, t in self._topics.items() if not t["parents"] and t["status"] != "deprecated"
+        )
+        lines: list[str] = []
+
+        def _walk(code: str, depth: int) -> None:
+            if len(lines) >= max_lines:
+                return
+            t = self._topics.get(code)
+            if t is None or t["status"] == "deprecated":
+                return
+            if t["status"] == "candidate" and not include_candidates:
+                return
+            suffix = "?" if t["status"] == "candidate" else ""
+            lines.append("  " * depth + code + suffix)
+            for ch in self._children_of(code):
+                _walk(ch, depth + 1)
+
+        for root in roots:
+            _walk(root, 0)
+        return "\n".join(lines)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "topics": {
+                c: {
+                    "code": t["code"],
+                    "status": t["status"],
+                    "parents": sorted(t["parents"]),
+                    "aliases": sorted(t["aliases"]),
+                    "born": t["born"],
+                    "usage": dict(sorted(t["usage"].items())),
+                }
+                for c, t in sorted(self._topics.items())
+            },
+            "aliases": dict(sorted(self._alias_to_topic.items())),
+            "oplog": list(self._oplog),
+        }
+
+
+def create_governed_topic_dag(
+    *,
+    admission_k: int = 5,
+    promote_units: int = 3,
+    promote_buckets: int = 2,
+    pool_max: int = 60,
+) -> GovernedTopicDag:
+    """Create a governed Topic DAG with bounded admission, promotion, and merge rewrites."""
+    return GovernedTopicDag(
+        admission_k=admission_k,
+        promote_units=promote_units,
+        promote_buckets=promote_buckets,
+        pool_max=pool_max,
+    )
+
+
+def propose_entity_merges(
+    entity_codes: Sequence[str] | None = None,
+    *,
+    min_len: int = 2,
+    min_contain_len: int = 3,
+    min_hamming_len: int = 4,
+) -> list[dict[str, Any]]:
+    """Deterministic entity alias-merge proposals with digit-bearing value guardrail."""
+    if not isinstance(entity_codes, Sequence) or isinstance(entity_codes, (str, bytes)):
+        return []
+    m_len = max(1, _non_neg_int(min_len, 2))
+    m_contain = max(1, _non_neg_int(min_contain_len, 3))
+    m_hamming = max(1, _non_neg_int(min_hamming_len, 4))
+
+    cleaned = sorted(
+        {
+            norm
+            for raw in entity_codes
+            if (norm := normalize_vocab_code(raw))
+            and len(norm) >= m_len
+            and not re.search(r"\d", norm)
+        }
+    )
+    proposals: list[dict[str, Any]] = []
+    for i, a in enumerate(cleaned):
+        for b in cleaned[i + 1 :]:
+            if a in b or b in a:
+                if min(len(a), len(b)) >= m_contain:
+                    proposals.append({"pair": (a, b), "reason": "containment"})
+            elif len(a) == len(b) and len(a) >= m_hamming:
+                if sum(x != y for x, y in zip(a, b)) == 1:
+                    proposals.append({"pair": (a, b), "reason": "hamming_1"})
+    return proposals

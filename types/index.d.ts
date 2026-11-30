@@ -301,11 +301,14 @@ export {
     localizeTrajectorySplicePoint,
     computeContinuationTaskCorrelation,
     scoreSpliceOptionContinuations,
+    evaluateTrajectoryDetourMetrics,
+    summarizeDetourCohort,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
     SIM_CONTEXT_MODES,
     SPLICE_TRIGGER_REASONS,
+    DETOUR_EFFICIENCY_CLASSES,
     SIM_GUIDANCE_RULES,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS
@@ -315,6 +318,7 @@ export type {
     SimTransferMode,
     SimContextMode,
     SpliceTriggerReason,
+    DetourEfficiencyClass,
     SimAttemptRecord,
     SimProblemEntry,
     SimJsonRecord,
@@ -338,7 +342,10 @@ export type {
     ContinuationTaskCorrelationResult,
     SpliceOptionContinuationInput,
     ScoredSpliceOption,
-    ScoreSpliceOptionsResult
+    ScoreSpliceOptionsResult,
+    DetourTrajectoryMetricsInput,
+    DetourTrajectoryMetricsResult,
+    DetourCohortSummaryResult
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
@@ -450,7 +457,22 @@ export {
     fuseHeterogeneousRecall,
     computeRecallDelta,
     buildCorpusInformationIndex,
-    rerankWithInformationTheoreticRelevance
+    rerankWithInformationTheoreticRelevance,
+    KITE_CANONICAL_REFUSAL,
+    KITE_POSTPROC_RULES,
+    KITE_DEFAULT_RELAX_ORDER,
+    stemLexicalTokens,
+    buildDocumentFrequencyIndex,
+    evaluatePremiseGate,
+    applyEpistemicPostproc,
+    createChannelLedger,
+    displaceEvidenceTokenNeutral,
+    hasRelativeTimePhrase,
+    executeConstraintRelaxation,
+    renderDualDateFact,
+    normalizeVocabCode,
+    createGovernedTopicDag,
+    proposeEntityMerges
 } from './raw-rag.js';
 export type {
     TokenWithOffset,
@@ -481,7 +503,33 @@ export type {
     InformationTheoreticCandidateInput,
     InformationTheoreticBreakdown,
     InformationTheoreticRerankedCandidate,
-    InformationTheoreticRerankOptions
+    InformationTheoreticRerankOptions,
+    DocumentFrequencyIndex,
+    DocumentFrequencyLookup,
+    PremiseGateOptions,
+    PremiseGateResult,
+    EpistemicPostprocInput,
+    EpistemicPostprocOptions,
+    EpistemicPostprocResult,
+    ChannelLedgerCharge,
+    ChannelLedgerEntry,
+    ChannelLedgerSnapshot,
+    ChannelLedger,
+    ChannelLedgerOptions,
+    DisplaceEvidenceOptions,
+    DisplaceEvidenceResult,
+    ConstraintRelaxationEvaluators,
+    ConstraintRelaxationOptions,
+    ConstraintRelaxationResult,
+    DualDateFactRecord,
+    DualDateRenderOptions,
+    DualDateRenderResult,
+    GovernedTopicDagOptions,
+    GovernedTopicSnapshotEntry,
+    GovernedTopicDagSnapshot,
+    GovernedTopicDag,
+    EntityMergeProposalOptions,
+    EntityMergeProposal
 } from './raw-rag.js';
 
 // Lego Backend HTTP, Bounded Body & Graceful Shutdown Bricks (@krusch/toolkit/http)
