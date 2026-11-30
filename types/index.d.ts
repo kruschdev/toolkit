@@ -301,14 +301,11 @@ export {
     localizeTrajectorySplicePoint,
     computeContinuationTaskCorrelation,
     scoreSpliceOptionContinuations,
-    evaluateTrajectoryDetourMetrics,
-    summarizeDetourCohort,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
     SIM_CONTEXT_MODES,
     SPLICE_TRIGGER_REASONS,
-    DETOUR_EFFICIENCY_CLASSES,
     SIM_GUIDANCE_RULES,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS
@@ -318,7 +315,6 @@ export type {
     SimTransferMode,
     SimContextMode,
     SpliceTriggerReason,
-    DetourEfficiencyClass,
     SimAttemptRecord,
     SimProblemEntry,
     SimJsonRecord,
@@ -342,10 +338,7 @@ export type {
     ContinuationTaskCorrelationResult,
     SpliceOptionContinuationInput,
     ScoredSpliceOption,
-    ScoreSpliceOptionsResult,
-    DetourTrajectoryMetricsInput,
-    DetourTrajectoryMetricsResult,
-    DetourCohortSummaryResult
+    ScoreSpliceOptionsResult
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
