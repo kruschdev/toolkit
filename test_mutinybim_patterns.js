@@ -520,13 +520,16 @@ test('Pattern 4: detectNoisyPerfHost & evaluatePerfBudgetGate enforce hardware m
     assert.ok(PERF_TIMING_UNITS.includes('ms'));
     assert.ok(PERF_STRUCTURAL_UNITS.includes('MB'));
 
-    const quietHost = detectNoisyPerfHost({
-        cpu: 'Xeon E5-2680',
-        cores: 16,
-        memoryGB: 64,
-        freeMemoryGB: 24,
-        loadAvg1m: 2.0,
-    });
+    const quietHost = detectNoisyPerfHost(
+        {
+            cpu: 'Xeon E5-2680',
+            cores: 16,
+            memoryGB: 64,
+            freeMemoryGB: 24,
+            loadAvg1m: 2.0,
+        },
+        { runnerPrefix: '' }
+    );
     assert.equal(quietHost.noisy, false);
     assert.equal(quietHost.hardwareClass, 'xeon-e5-2680-16c-64g');
 
