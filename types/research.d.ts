@@ -502,6 +502,56 @@ export declare function checkArtifactDrift(
     currentFiles?: ReadonlyArray<Record<string, any>>
 ): Record<string, any>;
 
+export type MergeConflictReason =
+    | 'max_count_contended_slot'
+    | 'delete_modify_contention'
+    | 'immutable_slot_mutation'
+    | 'disjoint_predicate_conflict';
+
+export declare const MERGE_CONFLICT_REASONS: {
+    readonly MAX_COUNT_CONTENDED_SLOT: 'max_count_contended_slot';
+    readonly DELETE_MODIFY_CONTENTION: 'delete_modify_contention';
+    readonly IMMUTABLE_SLOT_MUTATION: 'immutable_slot_mutation';
+    readonly DISJOINT_PREDICATE_CONFLICT: 'disjoint_predicate_conflict';
+};
+
+export interface KnowledgeTriple {
+    subject: string;
+    predicate: string;
+    object: any;
+}
+
+export interface PredicateShapeConstraint {
+    maxCount?: number | null;
+    minCount?: number | null;
+    immutable?: boolean;
+    disjointWith?: string[];
+}
+
+export interface ShapeAwareThreeWayMergeResult {
+    clean: boolean;
+    mergedTriples: KnowledgeTriple[];
+    conflicts: Array<Record<string, any>>;
+    stats: {
+        baseCount: number;
+        oursCount: number;
+        theirsCount: number;
+        mergedCount: number;
+        conflictCount: number;
+        addedOursCount: number;
+        addedTheirsCount: number;
+        deletedOursCount: number;
+        deletedTheirsCount: number;
+    };
+}
+
+export declare function shapeAwareThreeWayMerge(params?: {
+    base?: KnowledgeTriple[];
+    ours?: KnowledgeTriple[];
+    theirs?: KnowledgeTriple[];
+    shapes?: Record<string, PredicateShapeConstraint>;
+}): ShapeAwareThreeWayMergeResult;
+
 // ============================================================================
 // 16. modular-rsi.js — Modular Recursive Harness Self-Improvement
 // ============================================================================

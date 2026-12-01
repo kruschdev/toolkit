@@ -447,3 +447,307 @@ export function checkArtifactDrift(claims = [], currentFiles = []) {
     return graph.checkArtifactDrift(currentFiles);
 }
 
+/**
+ * Conflict reason taxonomy for Shape-Aware Three-Way Knowledge Graph Merge (arXiv:2611.34870).
+ */
+export const MERGE_CONFLICT_REASONS = Object.freeze({
+    MAX_COUNT_CONTENDED_SLOT: 'max_count_contended_slot',
+    DELETE_MODIFY_CONTENTION: 'delete_modify_contention',
+    IMMUTABLE_SLOT_MUTATION: 'immutable_slot_mutation',
+    DISJOINT_PREDICATE_CONFLICT: 'disjoint_predicate_conflict'
+});
+
+function stableSerializeValue(val) {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    if (typeof val !== 'object') return `${typeof val}:${JSON.stringify(val)}`;
+    if (Array.isArray(val)) return `arr:[${val.map(stableSerializeValue).join(',')}]`;
+    const keys = Object.keys(val).sort();
+    return `obj:{${keys.map((k) => `${JSON.stringify(k)}:${stableSerializeValue(val[k])}`).join(',')}}`;
+}
+
+function normalizeTripleList(triples = []) {
+    const map = Object.create(null);
+    for (const raw of Array.isArray(triples) ? triples : []) {
+        if (!raw || typeof raw !== 'object') continue;
+        const subject = String(raw.subject ?? '').trim();
+        const predicate = String(raw.predicate ?? '').trim();
+        if (!subject || !predicate || raw.object === undefined) continue;
+        const valKey = stableSerializeValue(raw.object);
+        const key = `${JSON.stringify(subject)}|${JSON.stringify(predicate)}|${valKey}`;
+        if (!Object.hasOwn(map, key)) {
+            map[key] = {
+                subject,
+                predicate,
+                object: typeof raw.object === 'object' && raw.object !== null
+                    ? JSON.parse(JSON.stringify(raw.object))
+                    : raw.object,
+                valKey
+            };
+        }
+    }
+    return map;
+}
+
+/**
+ * Shape-Aware Three-Way Merge for Knowledge Graphs & Entity Triples (arXiv:2611.34870):
+ * "The schema defines the conflict."
+ *
+ * - Unbounded predicates (`maxCount` omitted/null) union concurrent additions and honor uncontested
+ *   deletions with zero lost or fabricated triples.
+ * - Bounded functional/cardinality-constrained predicates (`maxCount >= 1`), required slots (`minCount >= 1`),
+ *   immutable anchors (`immutable: true`), and mutually exclusive predicates (`disjointWith: [...]`)
+ *   surface exact true-positive conflicts without silently overwriting or fabricating multi-valued slots.
+ *
+ * @param {Object} [params={}]
+ * @param {Array<{subject: string, predicate: string, object: any}>} [params.base=[]]
+ * @param {Array<{subject: string, predicate: string, object: any}>} [params.ours=[]]
+ * @param {Array<{subject: string, predicate: string, object: any}>} [params.theirs=[]]
+ * @param {Record<string, {maxCount?: number|null, minCount?: number|null, immutable?: boolean, disjointWith?: string[]}>} [params.shapes={}]
+ * @returns {Object}
+ */
+export function shapeAwareThreeWayMerge(params = {}) {
+    if (!params || typeof params !== 'object') {
+        throw new Error('[shapeAwareThreeWayMerge] params object is required.');
+    }
+
+    const baseMap = normalizeTripleList(params.base);
+    const oursMap = normalizeTripleList(params.ours);
+    const theirsMap = normalizeTripleList(params.theirs);
+
+    const shapes = Object.create(null);
+    if (params.shapes && typeof params.shapes === 'object' && !Array.isArray(params.shapes)) {
+        for (const [pred, spec] of Object.entries(params.shapes)) {
+            if (spec && typeof spec === 'object') {
+                shapes[pred] = {
+                    maxCount: Number.isInteger(spec.maxCount) && spec.maxCount >= 1 ? spec.maxCount : null,
+                    minCount: Number.isInteger(spec.minCount) && spec.minCount >= 1 ? spec.minCount : null,
+                    immutable: spec.immutable === true,
+                    disjointWith: Array.isArray(spec.disjointWith)
+                        ? spec.disjointWith.map((p) => String(p).trim()).filter(Boolean)
+                        : []
+                };
+            }
+        }
+    }
+
+    const addedOurs = Object.create(null);
+    const deletedOurs = Object.create(null);
+    const addedTheirs = Object.create(null);
+    const deletedTheirs = Object.create(null);
+
+    for (const k of Object.keys(oursMap)) {
+        if (!Object.hasOwn(baseMap, k)) addedOurs[k] = oursMap[k];
+    }
+    for (const k of Object.keys(baseMap)) {
+        if (!Object.hasOwn(oursMap, k)) deletedOurs[k] = baseMap[k];
+    }
+    for (const k of Object.keys(theirsMap)) {
+        if (!Object.hasOwn(baseMap, k)) addedTheirs[k] = theirsMap[k];
+    }
+    for (const k of Object.keys(baseMap)) {
+        if (!Object.hasOwn(theirsMap, k)) deletedTheirs[k] = baseMap[k];
+    }
+
+    // Candidate set-algebraic merge M_0 = (B \ (D_O U D_T)) U A_O U A_T
+    const candidateMap = Object.create(null);
+    for (const k of Object.keys(baseMap)) {
+        if (!Object.hasOwn(deletedOurs, k) && !Object.hasOwn(deletedTheirs, k)) {
+            candidateMap[k] = baseMap[k];
+        }
+    }
+    for (const k of Object.keys(addedOurs)) candidateMap[k] = addedOurs[k];
+    for (const k of Object.keys(addedTheirs)) candidateMap[k] = addedTheirs[k];
+
+    // Group triples by (subject, predicate) across base, ours, theirs, and candidateMap
+    const slotIds = new Set();
+    const collectSlots = (m) => {
+        for (const t of Object.values(m)) {
+            slotIds.add(`${JSON.stringify(t.subject)}|${JSON.stringify(t.predicate)}`);
+        }
+    };
+    collectSlots(baseMap);
+    collectSlots(oursMap);
+    collectSlots(theirsMap);
+
+    const groupBySlot = (m) => {
+        const grouped = Object.create(null);
+        for (const [tKey, t] of Object.entries(m)) {
+            const sKey = `${JSON.stringify(t.subject)}|${JSON.stringify(t.predicate)}`;
+            if (!Object.hasOwn(grouped, sKey)) grouped[sKey] = [];
+            grouped[sKey].push({ tKey, ...t });
+        }
+        return grouped;
+    };
+
+    const baseSlots = groupBySlot(baseMap);
+    const oursSlots = groupBySlot(oursMap);
+    const theirsSlots = groupBySlot(theirsMap);
+    const candSlots = groupBySlot(candidateMap);
+
+    const conflicts = [];
+    const withheldTripleKeys = new Set();
+
+    for (const sKey of [...slotIds].sort()) {
+        const sample =
+            (baseSlots[sKey] && baseSlots[sKey][0]) ||
+            (oursSlots[sKey] && oursSlots[sKey][0]) ||
+            (theirsSlots[sKey] && theirsSlots[sKey][0]);
+        if (!sample) continue;
+
+        const { subject, predicate } = sample;
+        const shape = Object.hasOwn(shapes, predicate) ? shapes[predicate] : null;
+        if (!shape) continue;
+
+        const bList = baseSlots[sKey] || [];
+        const oList = oursSlots[sKey] || [];
+        const tList = theirsSlots[sKey] || [];
+        const cList = candSlots[sKey] || [];
+
+        const bKeys = new Set(bList.map((x) => x.valKey));
+        const oKeys = new Set(oList.map((x) => x.valKey));
+        const tKeys = new Set(tList.map((x) => x.valKey));
+        const sameKeySets = (a, b) => a.size === b.size && [...a].every((v) => b.has(v));
+
+        const oursChanged = !sameKeySets(bKeys, oKeys);
+        const theirsChanged = !sameKeySets(bKeys, tKeys);
+
+        // 1. Immutable slot guard
+        if (shape.immutable && bList.length > 0 && (oursChanged || theirsChanged)) {
+            for (const item of cList) withheldTripleKeys.add(item.tKey);
+            for (const item of bList) candidateMap[item.tKey] = baseMap[item.tKey];
+            for (const item of cList) {
+                if (!bKeys.has(item.valKey)) withheldTripleKeys.add(item.tKey);
+                else withheldTripleKeys.delete(item.tKey);
+            }
+            conflicts.push({
+                subject,
+                predicate,
+                reason: MERGE_CONFLICT_REASONS.IMMUTABLE_SLOT_MUTATION,
+                baseValues: bList.map((x) => x.object),
+                oursValues: oList.map((x) => x.object),
+                theirsValues: tList.map((x) => x.object)
+            });
+            continue;
+        }
+
+        // 2. Contended maxCount slot (e.g. functional single-valued slot where ours != theirs)
+        if (shape.maxCount !== null && cList.length > shape.maxCount) {
+            for (const item of cList) {
+                if (!bKeys.has(item.valKey)) {
+                    withheldTripleKeys.add(item.tKey);
+                }
+            }
+            // Restore base value(s) when contended edits cannot both occupy the slot
+            for (const item of bList) {
+                candidateMap[item.tKey] = baseMap[item.tKey];
+                withheldTripleKeys.delete(item.tKey);
+            }
+            conflicts.push({
+                subject,
+                predicate,
+                reason: MERGE_CONFLICT_REASONS.MAX_COUNT_CONTENDED_SLOT,
+                maxCount: shape.maxCount,
+                baseValues: bList.map((x) => x.object),
+                oursValues: oList.map((x) => x.object),
+                theirsValues: tList.map((x) => x.object)
+            });
+            continue;
+        }
+
+        // 3. Delete-vs-keep / delete-vs-modify violating minCount (or asymmetric delete vs modify)
+        const asymmetricDelete =
+            (oList.length === 0 && tList.length > 0 && bList.length > 0 && (theirsChanged || (shape.minCount && shape.minCount >= 1))) ||
+            (tList.length === 0 && oList.length > 0 && bList.length > 0 && (oursChanged || (shape.minCount && shape.minCount >= 1)));
+
+        if (asymmetricDelete || (shape.minCount !== null && cList.length < shape.minCount && bList.length >= shape.minCount)) {
+            for (const item of cList) withheldTripleKeys.add(item.tKey);
+            for (const item of bList) {
+                candidateMap[item.tKey] = baseMap[item.tKey];
+                withheldTripleKeys.delete(item.tKey);
+            }
+            conflicts.push({
+                subject,
+                predicate,
+                reason: MERGE_CONFLICT_REASONS.DELETE_MODIFY_CONTENTION,
+                minCount: shape.minCount,
+                baseValues: bList.map((x) => x.object),
+                oursValues: oList.map((x) => x.object),
+                theirsValues: tList.map((x) => x.object)
+            });
+        }
+    }
+
+    // 4. Disjoint predicate check across surviving candidate triples
+    const activeBySubjPred = Object.create(null);
+    for (const [tKey, t] of Object.entries(candidateMap)) {
+        if (withheldTripleKeys.has(tKey)) continue;
+        const spKey = `${JSON.stringify(t.subject)}|${JSON.stringify(t.predicate)}`;
+        if (!Object.hasOwn(activeBySubjPred, spKey)) activeBySubjPred[spKey] = [];
+        activeBySubjPred[spKey].push({ tKey, ...t });
+    }
+
+    const seenDisjointPairs = new Set();
+    for (const [spKey, list] of Object.entries(activeBySubjPred)) {
+        if (list.length === 0) continue;
+        const { subject, predicate } = list[0];
+        const shape = Object.hasOwn(shapes, predicate) ? shapes[predicate] : null;
+        if (!shape || shape.disjointWith.length === 0) continue;
+
+        for (const otherPred of shape.disjointWith) {
+            const otherSpKey = `${JSON.stringify(subject)}|${JSON.stringify(otherPred)}`;
+            const otherList = Object.hasOwn(activeBySubjPred, otherSpKey) ? activeBySubjPred[otherSpKey] : [];
+            if (otherList.length === 0) continue;
+
+            for (const a of list) {
+                const matchOther = otherList.find((b) => b.valKey === a.valKey);
+                if (matchOther) {
+                    const pairKey = [predicate, otherPred].sort().join('||') + `|${JSON.stringify(subject)}|${a.valKey}`;
+                    if (seenDisjointPairs.has(pairKey)) continue;
+                    seenDisjointPairs.add(pairKey);
+                    withheldTripleKeys.add(a.tKey);
+                    withheldTripleKeys.add(matchOther.tKey);
+                    conflicts.push({
+                        subject,
+                        predicate,
+                        disjointPredicate: otherPred,
+                        reason: MERGE_CONFLICT_REASONS.DISJOINT_PREDICATE_CONFLICT,
+                        contendedValue: a.object
+                    });
+                }
+            }
+        }
+    }
+
+    const mergedTriples = Object.entries(candidateMap)
+        .filter(([tKey]) => !withheldTripleKeys.has(tKey))
+        .map(([, t]) => ({
+            subject: t.subject,
+            predicate: t.predicate,
+            object: t.object
+        }))
+        .sort((a, b) =>
+            a.subject.localeCompare(b.subject) ||
+            a.predicate.localeCompare(b.predicate) ||
+            stableSerializeValue(a.object).localeCompare(stableSerializeValue(b.object))
+        );
+
+    return {
+        clean: conflicts.length === 0,
+        mergedTriples,
+        conflicts,
+        stats: {
+            baseCount: Object.keys(baseMap).length,
+            oursCount: Object.keys(oursMap).length,
+            theirsCount: Object.keys(theirsMap).length,
+            mergedCount: mergedTriples.length,
+            conflictCount: conflicts.length,
+            addedOursCount: Object.keys(addedOurs).length,
+            addedTheirsCount: Object.keys(addedTheirs).length,
+            deletedOursCount: Object.keys(deletedOurs).length,
+            deletedTheirsCount: Object.keys(deletedTheirs).length
+        }
+    };
+}
+
+

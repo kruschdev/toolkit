@@ -53,6 +53,19 @@ export declare const SPLICE_TRIGGER_REASONS: {
     readonly NONE: 'none';
 };
 
+export type DetourEfficiencyClass =
+    | 'optimal'
+    | 'bounded_detour'
+    | 'stopped_short'
+    | 'wandering_exhausted';
+
+export declare const DETOUR_EFFICIENCY_CLASSES: {
+    readonly OPTIMAL: 'optimal';
+    readonly BOUNDED_DETOUR: 'bounded_detour';
+    readonly STOPPED_SHORT: 'stopped_short';
+    readonly WANDERING_EXHAUSTED: 'wandering_exhausted';
+};
+
 export declare const SIM_GUIDANCE_RULES: ReadonlyArray<string>;
 
 export type SoftHurtDecision = 'PROMOTE' | 'REPAIR_IFF' | 'REJECT';
@@ -477,5 +490,87 @@ export declare function scoreSpliceOptionContinuations(
     optionsInput?: SpliceOptionContinuationInput[],
     config?: { baselineValue?: number }
 ): ScoreSpliceOptionsResult;
+
+export interface DetourTrajectoryMetricsInput {
+    taskId?: string | null;
+    minActionBound: number;
+    actualSteps?: number;
+    totalToolSteps?: number;
+    failedSteps?: number;
+    failedToolSteps?: number;
+    criteriaPassed?: number;
+    criteriaTotal?: number;
+    strictPassed?: boolean;
+    turnsExecuted?: number;
+    maxTurns?: number;
+    aborted?: boolean;
+    optimalDetourRatioCeiling?: number;
+}
+
+export interface DetourTrajectoryMetricsResult {
+    taskId: string | null;
+    minActionBound: number;
+    actualSteps: number;
+    detourSteps: number;
+    detourRatio: number;
+    failedSteps: number;
+    actionOptimality: number;
+    criteriaPassed: number;
+    criteriaTotal: number;
+    residualWork: number;
+    residualRatio: number;
+    efficiencyClass: DetourEfficiencyClass;
+}
+
+export interface DetourCohortSummaryResult {
+    totalTasks: number;
+    solvedCount: number;
+    meanDetourRatio: number;
+    meanSolvedDetourRatio: number | null;
+    meanActionOptimality: number;
+    totalResidualWork: number;
+    classBreakdown: Record<DetourEfficiencyClass, number>;
+    rows: DetourTrajectoryMetricsResult[];
+}
+
+export declare function evaluateTrajectoryDetourMetrics(
+    input?: DetourTrajectoryMetricsInput
+): DetourTrajectoryMetricsResult;
+
+export declare function summarizeDetourCohort(
+    items?: Array<DetourTrajectoryMetricsInput | DetourTrajectoryMetricsResult>
+): DetourCohortSummaryResult;
+
+export interface KnowledgeChainStepSpec {
+    stepId?: string;
+    id?: string;
+    requiredTerms?: string[];
+    requiresEvidence?: boolean;
+    verifyFn?: (finding: { text: string; citations: string[]; verified: boolean }) => boolean;
+}
+
+export interface KnowledgeDirectionSpec {
+    directionId?: string;
+    id?: string;
+    weight?: number;
+    chain: KnowledgeChainStepSpec[];
+}
+
+export interface KnowledgeChainCoverageResult {
+    directionCount: number;
+    coveredDirections: number;
+    breadthScore: number;
+    contiguousDepthScore: number;
+    rawDepthScore: number;
+    overallCoverageScore: number;
+    leapfrogHallucinationCount: number;
+    perDirection: Array<Record<string, any>>;
+}
+
+export declare function evaluateKnowledgeChainCoverage(params?: {
+    directions?: KnowledgeDirectionSpec[];
+    findings?: Array<string | { text?: string; claim?: string; content?: string; citations?: string[]; citation?: string; verified?: boolean }>;
+}): KnowledgeChainCoverageResult;
+
 
 

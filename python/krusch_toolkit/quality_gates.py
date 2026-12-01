@@ -16,10 +16,12 @@ MutinyBIM (Apache-2.0) harvested patterns:
 from __future__ import annotations
 
 import bisect
+from collections import deque
 import math
 import os
 import platform as _platform
 import re
+import stat
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal, ROUND_HALF_UP
@@ -47,6 +49,27 @@ __all__ = [
     "detect_noisy_perf_host",
     "evaluate_perf_regression",
     "evaluate_perf_budget_gate",
+    # EchoMERIT deterministic post-tool output contract validator
+    "TOOL_OUTPUT_DEFECT_CODES",
+    "validate_tool_output_contract",
+    # ChanMeng666/archlang harvested primitives
+    "evaluate_snapshot_update_command",
+    "inspect_recursive_delete_symlinks",
+    "DeterministicStepMeter",
+    "create_deterministic_step_meter",
+    # Roomsmith architectural pattern harvest
+    "SPATIAL_GROUNDING_DEFAULTS",
+    "compile_spatial_room_model",
+    "project_plan_point_to_svg",
+    "audit_spatial_layout_containment",
+    "compile_spatial_camera_prompt",
+    "DEFAULT_STRUCTURAL_DESIGN_AXES",
+    "evaluate_structural_axes_diversity",
+    "BATCH_RENDER_GATE_CODES",
+    "VALID_BATCH_RENDER_GATES",
+    "validate_render_batch_dry_run",
+    "PilotSpendBatchGate",
+    "create_pilot_spend_batch_gate",
 ]
 
 _REGEX_PREFIX_KEYWORDS = frozenset(
@@ -1793,3 +1816,6066 @@ def evaluate_perf_budget_gate(
         "stale_known_failures": stale_known_failures,
         "failures": failures,
     }
+
+
+# ============================================================================
+# EchoMERIT Deterministic Post-Tool Output Contract Validator (arXiv:2611.37877)
+# ============================================================================
+
+import json as _json
+
+TOOL_OUTPUT_DEFECT_CODES = MappingProxyType(
+    {
+        "OUT_OF_SCOPE_QUERY": "OUT_OF_SCOPE_QUERY",
+        "MALFORMED_JSON_OUTPUT": "MALFORMED_JSON_OUTPUT",
+        "MISSING_REQUIRED_OBJECT": "MISSING_REQUIRED_OBJECT",
+        "MISSING_REQUIRED_FIELD": "MISSING_REQUIRED_FIELD",
+        "MISSING_NUMERIC_FIELD": "MISSING_NUMERIC_FIELD",
+        "NON_FINITE_NUMBER": "NON_FINITE_NUMBER",
+        "NON_INTEGER_NUMBER": "NON_INTEGER_NUMBER",
+        "NUMERIC_OUT_OF_RANGE": "NUMERIC_OUT_OF_RANGE",
+        "UNIT_MISMATCH": "UNIT_MISMATCH",
+        "INVALID_CONTRACT_REGEX": "INVALID_CONTRACT_REGEX",
+        "MISSING_EVIDENCE_CITATION": "MISSING_EVIDENCE_CITATION",
+        "FORMULA_CONSISTENCY_MISMATCH": "FORMULA_CONSISTENCY_MISMATCH",
+    }
+)
+
+_CONTRACT_FORBIDDEN_DOT_SEGMENTS = frozenset({"__proto__", "prototype", "constructor"})
+_CONTRACT_TRIVIAL_REGEX_PATTERNS = frozenset({".*", ".+", "^.*$", "^.+$", "[\\s\\S]*", "[\\s\\S]+"})
+_CONTRACT_NESTED_QUANTIFIER_RE = re.compile(
+    r"\([^()\\]*(?:\+|\*|\{\d+,?\d*\})[^()\\]*\)\s*(?:\+|\*|\{\d+,?\d*\})"
+)
+_CONTRACT_BACKREFERENCE_RE = re.compile(r"(?:^|[^\\])(?:\\\\)*\\[1-9]")
+_STRICT_NUMERIC_LITERAL_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$", re.IGNORECASE)
+
+
+def _has_forbidden_contract_segment(raw_path: Any) -> bool:
+    clean = str("" if raw_path is None else raw_path).strip()
+    if not clean:
+        return True
+    return any((not seg) or (seg in _CONTRACT_FORBIDDEN_DOT_SEGMENTS) for seg in clean.split("."))
+
+
+def _resolve_contract_dot_path(root_obj: Any, raw_path: Any) -> tuple[bool, Any]:
+    if not isinstance(root_obj, Mapping):
+        return (False, None)
+    clean_path = str("" if raw_path is None else raw_path).strip()
+    if not clean_path or _has_forbidden_contract_segment(clean_path):
+        return (False, None)
+    curr: Any = root_obj
+    for seg in clean_path.split("."):
+        if curr is None:
+            return (False, None)
+        if isinstance(curr, Mapping):
+            if seg in curr:
+                curr = curr[seg]
+            else:
+                return (False, None)
+        elif isinstance(curr, Sequence) and not isinstance(curr, (str, bytes, bytearray)):
+            if not seg.isdigit():
+                return (False, None)
+            idx = int(seg)
+            if idx < 0 or idx >= len(curr):
+                return (False, None)
+            curr = curr[idx]
+        else:
+            return (False, None)
+    return (True, curr)
+
+
+def _extract_strict_contract_number(val: Any, coerce_numeric_strings: bool = False) -> tuple[bool, float]:
+    candidate = val["value"] if isinstance(val, Mapping) and "value" in val else val
+    if isinstance(candidate, bool):
+        return (False, float("nan"))
+    if isinstance(candidate, (int, float)):
+        return (True, float(candidate)) if math.isfinite(candidate) else (False, float("nan"))
+    if coerce_numeric_strings and isinstance(candidate, str):
+        trimmed = candidate.strip()
+        if trimmed and _STRICT_NUMERIC_LITERAL_RE.match(trimmed):
+            try:
+                parsed = float(trimmed)
+                if math.isfinite(parsed):
+                    return (True, parsed)
+            except ValueError:
+                pass
+    return (False, float("nan"))
+
+
+def _value_matches_contract_units(
+    raw_val: Any,
+    allowed_units: Sequence[str],
+    case_insensitive: bool = False,
+) -> bool:
+    if isinstance(raw_val, str):
+        candidate_str = raw_val.strip()
+    elif isinstance(raw_val, Mapping) and isinstance(raw_val.get("unit"), str):
+        candidate_str = raw_val["unit"].strip()
+    else:
+        return False
+    if not candidate_str:
+        return False
+    cmp_str = candidate_str.lower() if case_insensitive else candidate_str
+    for raw_allowed in allowed_units:
+        clean_allowed = str("" if raw_allowed is None else raw_allowed).strip()
+        if not clean_allowed:
+            continue
+        cmp_allowed = clean_allowed.lower() if case_insensitive else clean_allowed
+        if cmp_str == cmp_allowed:
+            return True
+        if cmp_str.endswith(cmp_allowed):
+            prefix = cmp_str[: len(cmp_str) - len(cmp_allowed)].strip()
+            if prefix and _STRICT_NUMERIC_LITERAL_RE.match(prefix):
+                return True
+    return False
+
+
+def _compile_safe_contract_regex(pattern: Any) -> tuple[bool, re.Pattern[str] | None, str | None]:
+    raw = str("" if pattern is None else pattern).strip()
+    if len(raw) < 4:
+        return (False, None, "Regex pattern too short (< 4 chars).")
+    if len(raw) > 256:
+        return (False, None, "Regex pattern exceeds 256-char safety bound.")
+    if raw in _CONTRACT_TRIVIAL_REGEX_PATTERNS:
+        return (False, None, f'Trivial catch-all pattern "{raw}" is forbidden.')
+    if _CONTRACT_NESTED_QUANTIFIER_RE.search(raw) or _CONTRACT_BACKREFERENCE_RE.search(raw):
+        return (False, None, "Nested quantifier or backreference rejected (ReDoS guard).")
+    try:
+        return (True, re.compile(raw, re.IGNORECASE), None)
+    except re.error as exc:
+        return (False, None, f"Invalid RegExp syntax: {exc}")
+
+
+def _safe_json_preview(val: Any) -> str:
+    try:
+        return _json.dumps(val)
+    except (TypeError, ValueError):
+        return repr(val)
+
+
+def validate_tool_output_contract(
+    payload: Any,
+    contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Asymmetric deterministic post-tool output validator (arXiv:2611.37877 EchoMERIT pattern).
+    Audits structured or JSON-serialized tool outputs against required fields, finite numeric
+    ranges, unit consistency, citation/provenance presence, conservation/sum formulas, and
+    out-of-scope flags in < 0.1ms with 0 LLM calls.
+    """
+    safe_contract: Mapping[str, Any] = contract if isinstance(contract, Mapping) else {}
+    parse_json = safe_contract.get("parse_json", safe_contract.get("parseJson", True)) is not False
+    require_json_object = bool(
+        safe_contract.get("require_json_object", safe_contract.get("requireJsonObject", False)) is True
+    )
+    allow_empty_strings = bool(
+        safe_contract.get("allow_empty_strings", safe_contract.get("allowEmptyStrings", False)) is True
+    )
+    coerce_numeric_strings = bool(
+        safe_contract.get("coerce_numeric_strings", safe_contract.get("coerceNumericStrings", False)) is True
+    )
+    case_insensitive_units = bool(
+        safe_contract.get("case_insensitive_units", safe_contract.get("caseInsensitiveUnits", False)) is True
+    )
+
+    defects: list[dict[str, Any]] = []
+    parsed: Any = payload
+    json_parse_failed = False
+
+    if isinstance(payload, str) and parse_json:
+        trimmed = payload.strip()
+        if trimmed.startswith("{") or trimmed.startswith("["):
+            try:
+                parsed = _json.loads(trimmed)
+            except (ValueError, TypeError):
+                json_parse_failed = True
+        elif require_json_object:
+            json_parse_failed = True
+
+    target_obj: Mapping[str, Any] | None = parsed if isinstance(parsed, Mapping) else None
+
+    # 0. Explicit or field-signaled Out-of-Scope refusal gate
+    raw_oos_field = safe_contract.get("out_of_scope_field", safe_contract.get("outOfScopeField", ""))
+    oos_field = raw_oos_field.strip() if isinstance(raw_oos_field, str) else ""
+    field_flagged_oos = False
+    if oos_field and not _has_forbidden_contract_segment(oos_field) and target_obj is not None:
+        oos_found, oos_val = _resolve_contract_dot_path(target_obj, oos_field)
+        field_flagged_oos = bool(oos_found and oos_val is True)
+
+    explicit_oos = bool(safe_contract.get("out_of_scope", safe_contract.get("outOfScope", False)) is True)
+    raw_refusal_msg = safe_contract.get("refusal_message", safe_contract.get("refusalMessage"))
+
+    if explicit_oos or field_flagged_oos:
+        refusal_message = (
+            raw_refusal_msg.strip()
+            if isinstance(raw_refusal_msg, str) and raw_refusal_msg.strip()
+            else "Refused: requested calculation or query is outside deterministic tool scope or lacks supported evidence."
+        )
+        return {
+            "valid": False,
+            "status": "OUT_OF_SCOPE_REFUSED",
+            "defects": [
+                {
+                    "code": TOOL_OUTPUT_DEFECT_CODES["OUT_OF_SCOPE_QUERY"],
+                    "field": oos_field or None,
+                    "message": refusal_message,
+                }
+            ],
+            "corrective_prompt": None,
+            "refusal_message": refusal_message,
+        }
+
+    if json_parse_failed:
+        defects.append(
+            {
+                "code": TOOL_OUTPUT_DEFECT_CODES["MALFORMED_JSON_OUTPUT"],
+                "field": None,
+                "message": "Tool output failed JSON parsing while a structured contract was expected.",
+            }
+        )
+    elif require_json_object and target_obj is None:
+        defects.append(
+            {
+                "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_OBJECT"],
+                "field": None,
+                "message": "Tool output must be a plain JSON object.",
+            }
+        )
+
+    # 1. Required fields (0 and False are valid; None, NaN/Inf, and "" fail)
+    raw_req = safe_contract.get("required_fields", safe_contract.get("requiredFields"))
+    req_fields = (
+        list(raw_req)
+        if isinstance(raw_req, Sequence) and not isinstance(raw_req, (str, bytes, bytearray))
+        else []
+    )
+    if req_fields and target_obj is None:
+        if not json_parse_failed and not require_json_object:
+            req_joined = ", ".join(str(x) for x in req_fields)
+            defects.append(
+                {
+                    "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_OBJECT"],
+                    "field": None,
+                    "message": f"Tool output must be a structured object containing required fields: {req_joined}.",
+                }
+            )
+    elif target_obj is not None:
+        for raw_field in req_fields:
+            field = str("" if raw_field is None else raw_field).strip()
+            if not field or _has_forbidden_contract_segment(field):
+                continue
+            found, val = _resolve_contract_dot_path(target_obj, field)
+            if (
+                not found
+                or val is None
+                or (isinstance(val, str) and not allow_empty_strings and val.strip() == "")
+            ):
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_FIELD"],
+                        "field": field,
+                        "message": f'Required output field "{field}" is missing, null, or empty.',
+                    }
+                )
+            elif isinstance(val, (int, float)) and not isinstance(val, bool) and not math.isfinite(val):
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"],
+                        "field": field,
+                        "message": f'Output field "{field}" contains non-finite numeric value ({val}).',
+                    }
+                )
+
+    # 2. Finite numeric & domain range checks
+    raw_ranges = safe_contract.get("numeric_ranges", safe_contract.get("numericRanges"))
+    if isinstance(raw_ranges, Mapping):
+        for raw_field, spec in raw_ranges.items():
+            if _has_forbidden_contract_segment(raw_field) or not isinstance(spec, Mapping):
+                continue
+            found, val = (
+                _resolve_contract_dot_path(target_obj, raw_field)
+                if target_obj is not None
+                else (False, None)
+            )
+            if not found or val is None:
+                if spec.get("optional") is True:
+                    continue
+                if not any(
+                    d["field"] == raw_field and d["code"] == TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_FIELD"]
+                    for d in defects
+                ):
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_NUMERIC_FIELD"],
+                            "field": raw_field,
+                            "message": f'Numeric output field "{raw_field}" is missing or null.',
+                        }
+                    )
+                continue
+            num_ok, num = _extract_strict_contract_number(val, coerce_numeric_strings)
+            if not num_ok:
+                if not any(
+                    d["field"] == raw_field and d["code"] == TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"]
+                    for d in defects
+                ):
+                    preview = _safe_json_preview(val)
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"],
+                            "field": raw_field,
+                            "message": f'Output field "{raw_field}" must be a finite number (received {preview}).',
+                        }
+                    )
+                continue
+            if spec.get("integer") is True and not float(num).is_integer():
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["NON_INTEGER_NUMBER"],
+                        "field": raw_field,
+                        "message": f'Output field "{raw_field}" must be an integer (received {num}).',
+                    }
+                )
+            min_bound = spec.get("min")
+            if _is_finite_number(min_bound) and num < float(min_bound):
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["NUMERIC_OUT_OF_RANGE"],
+                        "field": raw_field,
+                        "message": f'Output field "{raw_field}" ({num}) is below minimum bound {min_bound}.',
+                    }
+                )
+            max_bound = spec.get("max")
+            if _is_finite_number(max_bound) and num > float(max_bound):
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["NUMERIC_OUT_OF_RANGE"],
+                        "field": raw_field,
+                        "message": f'Output field "{raw_field}" ({num}) exceeds maximum bound {max_bound}.',
+                    }
+                )
+
+    # 3. Unit consistency checks
+    raw_units = safe_contract.get("expected_units", safe_contract.get("expectedUnits"))
+    if isinstance(raw_units, Mapping):
+        for raw_field, raw_allowed in raw_units.items():
+            if _has_forbidden_contract_segment(raw_field):
+                continue
+            allowed_list = (
+                list(raw_allowed)
+                if isinstance(raw_allowed, Sequence) and not isinstance(raw_allowed, (str, bytes, bytearray))
+                else [raw_allowed]
+            )
+            clean_allowed = [
+                str("" if u is None else u).strip()
+                for u in allowed_list
+                if str("" if u is None else u).strip()
+            ]
+            if not clean_allowed:
+                continue
+            found, val = (
+                _resolve_contract_dot_path(target_obj, raw_field)
+                if target_obj is not None
+                else (False, None)
+            )
+            if not found or not _value_matches_contract_units(val, clean_allowed, case_insensitive_units):
+                expected_label = " | ".join(clean_allowed)
+                preview = _safe_json_preview(val)
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["UNIT_MISMATCH"],
+                        "field": raw_field,
+                        "message": f'Output field "{raw_field}" failed unit verification (expected {expected_label}; received {preview}).',
+                    }
+                )
+
+    # 4. Evidence citation / provenance presence checks
+    cite_spec = safe_contract.get("require_citations", safe_contract.get("requireCitations"))
+    if cite_spec:
+        spec_obj: Mapping[str, Any] = cite_spec if isinstance(cite_spec, Mapping) else {}
+        raw_min = spec_obj.get("min_count", spec_obj.get("minCount", 1))
+        min_count = max(1, int(raw_min)) if _is_finite_number(raw_min) else 1
+        raw_pattern = spec_obj.get("pattern")
+        if isinstance(raw_pattern, str) and raw_pattern.strip():
+            reg_ok, reg, reg_err = _compile_safe_contract_regex(raw_pattern)
+            if not reg_ok or reg is None:
+                err_label = reg_err or "rejected"
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["INVALID_CONTRACT_REGEX"],
+                        "field": "requireCitations.pattern",
+                        "message": f"Invalid citation regex pattern: {err_label}.",
+                    }
+                )
+            else:
+                text_surface = payload if isinstance(payload, str) else _safe_json_preview(payload)
+                match_count = 0
+                for m in reg.finditer(text_surface):
+                    if m.group(0):
+                        match_count += 1
+                        if match_count >= min_count:
+                            break
+                if match_count < min_count:
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_EVIDENCE_CITATION"],
+                            "field": None,
+                            "message": f"Tool output lacks required evidence citation matching /{raw_pattern}/ (found {match_count}, minCount={min_count}).",
+                        }
+                    )
+        else:
+            raw_cfield = spec_obj.get("field")
+            candidate_fields = (
+                [raw_cfield.strip()]
+                if isinstance(raw_cfield, str) and raw_cfield.strip()
+                else ["citations", "provenance", "sources", "evidence_ids"]
+            )
+            citation_satisfied = False
+            if target_obj is not None:
+                for cf in candidate_fields:
+                    found, val = _resolve_contract_dot_path(target_obj, cf)
+                    if not found or val is None:
+                        continue
+                    if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+                        valid_items = [
+                            entry
+                            for entry in val
+                            if (isinstance(entry, str) and entry.strip())
+                            or (isinstance(entry, Mapping) and len(entry) > 0)
+                        ]
+                        if len(valid_items) >= min_count:
+                            citation_satisfied = True
+                            break
+                    elif min_count == 1:
+                        if isinstance(val, str) and val.strip():
+                            citation_satisfied = True
+                            break
+                        if isinstance(val, Mapping) and len(val) > 0:
+                            citation_satisfied = True
+                            break
+            if not citation_satisfied:
+                joined_cf = " | ".join(candidate_fields)
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["MISSING_EVIDENCE_CITATION"],
+                        "field": candidate_fields[0],
+                        "message": f"Tool output is missing required non-empty evidence citations ({joined_cf}, minCount={min_count}).",
+                    }
+                )
+
+    # 5. Formula / sum conservation consistency checks
+    raw_sum_rules = safe_contract.get("sum_consistency", safe_contract.get("sumConsistency"))
+    sum_rules = (
+        list(raw_sum_rules)
+        if isinstance(raw_sum_rules, Sequence) and not isinstance(raw_sum_rules, (str, bytes, bytearray))
+        else []
+    )
+    if sum_rules:
+        flagged_codes = {
+            TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_FIELD"],
+            TOOL_OUTPUT_DEFECT_CODES["MISSING_NUMERIC_FIELD"],
+            TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"],
+        }
+        for rule in sum_rules:
+            if not isinstance(rule, Mapping):
+                continue
+            raw_parts = rule.get("parts")
+            raw_total = rule.get("total")
+            if (
+                not isinstance(raw_parts, Sequence)
+                or isinstance(raw_parts, (str, bytes, bytearray))
+                or len(raw_parts) == 0
+                or not isinstance(raw_total, str)
+                or _has_forbidden_contract_segment(raw_total)
+                or any(_has_forbidden_contract_segment(p) for p in raw_parts)
+            ):
+                continue
+            if target_obj is None:
+                if (
+                    rule.get("optional") is not True
+                    and not json_parse_failed
+                    and not any(d["code"] == TOOL_OUTPUT_DEFECT_CODES["MISSING_REQUIRED_OBJECT"] for d in defects)
+                ):
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["FORMULA_CONSISTENCY_MISMATCH"],
+                            "field": raw_total,
+                            "message": f'Sum consistency check for "{raw_total}" requires a structured JSON object.',
+                        }
+                    )
+                continue
+            raw_tol = rule.get("tolerance")
+            tol = float(raw_tol) if _is_finite_number(raw_tol) and float(raw_tol) >= 0 else 1e-4
+            total_found, total_val = _resolve_contract_dot_path(target_obj, raw_total)
+            part_resolved = [
+                (str(p).strip(), _resolve_contract_dot_path(target_obj, str(p).strip()))
+                for p in raw_parts
+            ]
+            total_absent = (not total_found) or (total_val is None)
+            all_parts_absent = all((not fnd) or (pval is None) for _, (fnd, pval) in part_resolved)
+            if rule.get("optional") is True and total_absent and all_parts_absent:
+                continue
+            total_ok, total_num = _extract_strict_contract_number(total_val, coerce_numeric_strings)
+            if not total_found or not total_ok:
+                if not any(d["field"] == raw_total and d["code"] in flagged_codes for d in defects):
+                    preview = _safe_json_preview(total_val)
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["FORMULA_CONSISTENCY_MISMATCH"],
+                            "field": raw_total,
+                            "message": f'Sum consistency failed for "{raw_total}": total field is missing or non-finite ({preview}).',
+                        }
+                    )
+                continue
+
+            sum_parts = 0.0
+            missing_part: tuple[str, Any] | None = None
+            for part_name, (p_found, p_val) in part_resolved:
+                p_ok, p_num = _extract_strict_contract_number(p_val, coerce_numeric_strings)
+                if not p_found or not p_ok:
+                    missing_part = (part_name, p_val)
+                    break
+                sum_parts += p_num
+            if missing_part is not None:
+                miss_name, miss_val = missing_part
+                if not any(d["field"] == miss_name and d["code"] in flagged_codes for d in defects):
+                    preview = _safe_json_preview(miss_val)
+                    defects.append(
+                        {
+                            "code": TOOL_OUTPUT_DEFECT_CODES["FORMULA_CONSISTENCY_MISMATCH"],
+                            "field": miss_name,
+                            "message": f'Sum consistency failed for "{raw_total}": part field "{miss_name}" is missing or non-finite ({preview}).',
+                        }
+                    )
+                continue
+            if abs(sum_parts - total_num) > tol:
+                parts_joined = " + ".join(str(p).strip() for p in raw_parts)
+                rounded_sum = round(sum_parts, 6)
+                defects.append(
+                    {
+                        "code": TOOL_OUTPUT_DEFECT_CODES["FORMULA_CONSISTENCY_MISMATCH"],
+                        "field": raw_total,
+                        "message": f'Sum consistency failed for "{raw_total}": sum({parts_joined}) = {rounded_sum} != {total_num} (tol ±{tol}).',
+                    }
+                )
+
+    if not defects:
+        return {
+            "valid": True,
+            "status": "VALID",
+            "defects": [],
+            "corrective_prompt": None,
+            "refusal_message": None,
+        }
+
+    summary_msg = " ".join(f"[{d['code']}] {d['message']}" for d in defects[:3])
+    refusal_msg = (
+        raw_refusal_msg.strip()
+        if isinstance(raw_refusal_msg, str) and raw_refusal_msg.strip()
+        else "Cannot provide a verified answer because tool outputs failed deterministic schema/unit/citation checks."
+    )
+    return {
+        "valid": False,
+        "status": "OUTPUT_CONTRACT_DEFECT",
+        "defects": defects,
+        "corrective_prompt": (
+            f"Deterministic post-tool output audit rejected the returned payload ({len(defects)} defect(s): {summary_msg}). "
+            "Do not rely on or repeat the unverified payload; repair your tool parameters/calculation or explicitly abstain if grounded inputs are unavailable."
+        ),
+        "refusal_message": refusal_msg,
+    }
+
+
+# ---------------------------------------------------------------------------
+# ChanMeng666/archlang Harvested Primitives:
+# 1. Filtered Snapshot Update Guard (`evaluate_snapshot_update_command`)
+# 2. Symlink / Junction-Safe Recursive Delete Guard (`inspect_recursive_delete_symlinks`)
+# 3. Count-Based Pre-Allocation Step & Output Budget Meter (`DeterministicStepMeter`)
+# ---------------------------------------------------------------------------
+
+_UNSET = object()
+_MAX_SAFE_INTEGER = 9_007_199_254_740_991
+
+_VITEST_JEST_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "--config",
+        "-r",
+        "--root",
+        "--dir",
+        "--project",
+        "--shard",
+        "--reporter",
+        "--outputFile",
+        "--output-file",
+        "--environment",
+        "--pool",
+        "--mode",
+        "--exclude",
+        "--maxWorkers",
+        "--max-workers",
+        "--testTimeout",
+        "--test-timeout",
+        "--timeout",
+        "--hookTimeout",
+        "--hook-timeout",
+        "--seed",
+        "--preload",
+        "--rerun-each",
+    }
+)
+
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-m",
+        "-c",
+        "--config-file",
+        "-o",
+        "--override-ini",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--durations",
+        "--durations-min",
+        "--maxfail",
+        "--tb",
+        "--capture",
+        "--log-level",
+        "--log-cli-level",
+        "--junitxml",
+        "--cov",
+        "--cov-report",
+        "--cov-config",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "-p",
+        "-W",
+        "--numprocesses",
+        "-n",
+    }
+)
+
+_VITEST_SUBCOMMANDS = frozenset(
+    {
+        "run",
+        "watch",
+        "dev",
+        "related",
+        "bench",
+        "typecheck",
+        "coverage",
+        "list",
+        "init",
+    }
+)
+
+_PWSH_NON_RECURSIVE_LONG_FLAGS = frozenset(
+    {
+        "-force",
+        "-confirm",
+        "-whatif",
+        "-verbose",
+        "-debug",
+        "-erroraction",
+        "-warningaction",
+        "-informationaction",
+        "-outvariable",
+        "-outbuffer",
+        "-pipelinevariable",
+    }
+)
+
+_PKG_MGR_VALUE_FLAGS = frozenset(
+    {
+        "--prefix",
+        "-C",
+        "--dir",
+        "--workspace",
+        "-F",
+        "--filter",
+        "--cwd",
+        "--script-shell",
+        "--env-file",
+    }
+)
+
+_PKG_MGR_UNAMBIGUOUS_VALUE_FLAGS = frozenset(
+    {
+        "--prefix",
+        "-C",
+        "--dir",
+        "--workspace",
+        "-F",
+        "--filter",
+        "--cwd",
+        "--script-shell",
+        "--env-file",
+    }
+)
+
+_PKG_MGR_BOOL_FLAGS = frozenset(
+    {
+        "--silent",
+        "-s",
+        "--quiet",
+        "-q",
+        "--if-present",
+        "--workspaces",
+        "-ws",
+        "--workspace-root",
+        "--include-workspace-root",
+        "--stream",
+        "--parallel",
+        "--recursive",
+        "--bun",
+        "-b",
+    }
+)
+
+_PKG_MGR_EQ_PREFIXES = (
+    "--prefix=",
+    "--dir=",
+    "--workspace=",
+    "--filter=",
+    "--cwd=",
+    "--script-shell=",
+    "--env-file=",
+    "--if-present=",
+    "--workspaces=",
+)
+
+_JS_UPDATE_TRUE_FLAGS = frozenset(
+    {
+        "-u",
+        "--update",
+        "--update=true",
+        "--update=1",
+        "--updateSnapshot",
+        "--updateSnapshot=true",
+        "--updateSnapshot=1",
+        "--update-snapshot",
+        "--update-snapshot=true",
+        "--update-snapshot=1",
+        "--update-snapshots",
+        "--update-snapshots=true",
+        "--update-snapshots=1",
+        "--updateSnapshots",
+        "--updateSnapshots=true",
+        "--updateSnapshots=1",
+    }
+)
+
+_JS_UPDATE_FALSE_FLAGS = frozenset(
+    {
+        "--update=false",
+        "--update=0",
+        "--no-update",
+        "--updateSnapshot=false",
+        "--updateSnapshot=0",
+        "--update-snapshot=false",
+        "--update-snapshot=0",
+        "--update-snapshots=false",
+        "--update-snapshots=0",
+        "--updateSnapshots=false",
+        "--updateSnapshots=0",
+    }
+)
+
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_REDIR_TOKEN_RE = re.compile(r"^(?:[0-9]*>>?|[0-9]*<>?|&>>?|[0-9]*>&[0-9-]*|[0-9]*<&[0-9-]*)$")
+_SHELL_REDIR_NEEDS_TARGET_RE = re.compile(r"^(?:[0-9]*>>?|[0-9]*<>?|&>>?)$")
+_SHELL_VAR_FOLLOW_RE = re.compile(r"[A-Za-z_({0-9#@*?!$-]")
+
+
+def _normalize_archlang_options(options: Any, fn_name: str) -> Mapping[str, Any]:
+    if options is None:
+        return {}
+    if not isinstance(options, Mapping):
+        raise TypeError(f'[{fn_name}] "options" must be a mapping.')
+    return options
+
+
+def _is_powershell_dialect(shell: str) -> bool:
+    clean = (shell or "bash").strip().lower()
+    return clean in ("powershell", "pwsh", "ps1")
+
+
+def _scan_dollar_paren_subst(text: str, start_idx: int, pwsh: bool) -> tuple[int, str, str]:
+    n = len(text)
+    esc_char = "`" if pwsh else "\\"
+    depth = 1
+    j = start_idx + 2
+    sub_single = False
+    sub_double = False
+
+    while j < n and depth > 0:
+        sc = text[j]
+        if sub_single:
+            if pwsh and sc == "'" and j + 1 < n and text[j + 1] == "'":
+                j += 2
+                continue
+            if sc == "'":
+                sub_single = False
+            j += 1
+            continue
+        if sub_double:
+            if sc == esc_char and j + 1 < n:
+                j += 2
+                continue
+            if sc == "$" and j + 1 < n and text[j + 1] == "(":
+                end_j, _full, _inner = _scan_dollar_paren_subst(text, j, pwsh)
+                j = end_j
+                continue
+            if not pwsh and sc == "`":
+                end_bt, _full_bt, _inner_bt = _scan_backtick_subst(text, j, True)
+                j = end_bt
+                continue
+            if sc == '"':
+                sub_double = False
+            j += 1
+            continue
+        if sc == esc_char and j + 1 < n:
+            j += 2
+            continue
+        if sc == "'":
+            sub_single = True
+            j += 1
+            continue
+        if sc == '"':
+            sub_double = True
+            j += 1
+            continue
+        if sc == "$" and j + 1 < n and text[j + 1] == "(":
+            end_j, _full, _inner = _scan_dollar_paren_subst(text, j, pwsh)
+            j = end_j
+            continue
+        if not pwsh and sc == "`":
+            end_bt, _full_bt, _inner_bt = _scan_backtick_subst(text, j, False)
+            j = end_bt
+            continue
+        if pwsh and sc == "<" and j + 1 < n and text[j + 1] == "#":
+            close_idx = text.find("#>", j + 2)
+            if close_idx != -1:
+                j = close_idx + 2
+                continue
+        if sc == "#":
+            prev = text[j - 1] if j > start_idx + 2 else ""
+            if not prev or prev.isspace() or prev in ";&|()<>":
+                while j < n and text[j] != "\n":
+                    j += 1
+                continue
+        if sc == "(":
+            depth += 1
+        elif sc == ")":
+            depth -= 1
+        j += 1
+
+    full_subst = text[start_idx:j]
+    inner_subst = text[start_idx + 2 : j - 1] if depth == 0 else text[start_idx + 2 :]
+    return j, full_subst, inner_subst
+
+
+def _scan_backtick_subst(text: str, start_idx: int, in_outer_double: bool) -> tuple[int, str, str]:
+    n = len(text)
+    j = start_idx + 1
+    inner_chars: list[str] = []
+
+    while j < n:
+        bc = text[j]
+        if bc == "\\" and j + 1 < n:
+            nxt = text[j + 1]
+            if nxt in ("`", "\\", "$") or (in_outer_double and nxt == '"'):
+                inner_chars.append(nxt)
+            elif nxt == "\n":
+                inner_chars.append(" ")
+            else:
+                inner_chars.append(f"\\{nxt}")
+            j += 2
+            continue
+        if bc == "`":
+            return j + 1, text[start_idx : j + 1], "".join(inner_chars)
+        inner_chars.append(bc)
+        j += 1
+
+    return j, text[start_idx:j], "".join(inner_chars)
+
+
+def _parse_heredoc_delimiter_token(line: str, start_idx: int) -> tuple[str, bool, int] | None:
+    idx = start_idx
+    n = len(line)
+    strip_tabs = False
+    if idx < n and line[idx] == "-":
+        strip_tabs = True
+        idx += 1
+    while idx < n and line[idx] in (" ", "\t"):
+        idx += 1
+    if idx >= n:
+        return None
+
+    delim_chars: list[str] = []
+    in_single = False
+    in_double = False
+    while idx < n:
+        ch = line[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                delim_chars.append(ch)
+            idx += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "\\" and idx + 1 < n and line[idx + 1] in ('"', "\\"):
+                delim_chars.append(line[idx + 1])
+                idx += 2
+                continue
+            else:
+                delim_chars.append(ch)
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            idx += 1
+            continue
+        if ch == "\\" and idx + 1 < n:
+            delim_chars.append(line[idx + 1])
+            idx += 2
+            continue
+        if ch in (" ", "\t", ";", "&", "|", ")", "(", "<", ">"):
+            break
+        delim_chars.append(ch)
+        idx += 1
+
+    delimiter = "".join(delim_chars)
+    if not delimiter or in_single or in_double:
+        return None
+    return delimiter, strip_tabs, idx
+
+
+def _strip_shell_heredocs_and_comments(raw_command: str, shell: str = "bash") -> str:
+    normalized = (raw_command or "").replace("\r\n", "\n")
+    if not normalized:
+        return ""
+    pwsh = _is_powershell_dialect(shell)
+    esc_char = "`" if pwsh else "\\"
+    n = len(normalized)
+    pending_heredocs: deque[tuple[str, bool]] = deque()
+    frames: list[dict[str, Any]] = [
+        {"subst": False, "in_single": False, "in_double": False, "paren_depth": 0}
+    ]
+    out_chars: list[str] = []
+    i = 0
+
+    def consume_pending_heredocs() -> None:
+        nonlocal i
+        while pending_heredocs and i < n:
+            nl_pos = normalized.find("\n", i)
+            raw_line = normalized[i:] if nl_pos == -1 else normalized[i:nl_pos]
+            i = n if nl_pos == -1 else nl_pos + 1
+            delim, strip_tabs = pending_heredocs[0]
+            candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
+            if candidate == delim:
+                pending_heredocs.popleft()
+
+    while i < n:
+        ch = normalized[i]
+        frame = frames[-1]
+
+        if ch == "\n" and pending_heredocs:
+            out_chars.append("\n")
+            i += 1
+            consume_pending_heredocs()
+            continue
+
+        if frame["in_single"]:
+            out_chars.append(ch)
+            if pwsh and ch == "'" and i + 1 < n and normalized[i + 1] == "'":
+                out_chars.append(normalized[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                frame["in_single"] = False
+            i += 1
+            continue
+
+        if frame["in_double"]:
+            if ch == esc_char and i + 1 < n:
+                out_chars.append(ch)
+                out_chars.append(normalized[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+                frames.append(
+                    {"subst": True, "in_single": False, "in_double": False, "paren_depth": 1}
+                )
+                out_chars.append("$(")
+                i += 2
+                continue
+            if not pwsh and ch == "`":
+                end_bt, full_bt, _inner_bt = _scan_backtick_subst(normalized, i, True)
+                out_chars.append(full_bt)
+                i = end_bt
+                continue
+            out_chars.append(ch)
+            if ch == '"':
+                frame["in_double"] = False
+            i += 1
+            continue
+
+        if ch == esc_char and i + 1 < n:
+            out_chars.append(ch)
+            out_chars.append(normalized[i + 1])
+            i += 2
+            continue
+
+        if ch == "'":
+            frame["in_single"] = True
+            out_chars.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            frame["in_double"] = True
+            out_chars.append(ch)
+            i += 1
+            continue
+
+        if ch == "$" and i + 1 < n and normalized[i + 1] == "(":
+            frames.append(
+                {"subst": True, "in_single": False, "in_double": False, "paren_depth": 1}
+            )
+            out_chars.append("$(")
+            i += 2
+            continue
+
+        if not pwsh and ch == "`":
+            end_bt, full_bt, _inner_bt = _scan_backtick_subst(normalized, i, False)
+            out_chars.append(full_bt)
+            i = end_bt
+            continue
+
+        if pwsh and ch == "<" and i + 1 < n and normalized[i + 1] == "#":
+            close_idx = normalized.find("#>", i + 2)
+            if close_idx != -1:
+                skipped = normalized[i + 2 : close_idx]
+                out_chars.append("\n" if "\n" in skipped else " ")
+                i = close_idx + 2
+                continue
+
+        if ch == "#":
+            prev = out_chars[-1][-1] if out_chars else ""
+            if not prev or prev.isspace() or prev in ";&|()<>":
+                while i < n and normalized[i] != "\n":
+                    i += 1
+                continue
+
+        if (
+            not pwsh
+            and ch == "<"
+            and i + 1 < n
+            and normalized[i + 1] == "<"
+            and (i + 2 >= n or normalized[i + 2] != "<")
+            and (i == 0 or normalized[i - 1] != "<")
+        ):
+            line_end = normalized.find("\n", i)
+            line_slice = normalized if line_end == -1 else normalized[:line_end]
+            parsed = _parse_heredoc_delimiter_token(line_slice, i + 2)
+            if parsed is not None:
+                delim, strip_tabs, end_idx = parsed
+                pending_heredocs.append((delim, strip_tabs))
+                out_chars.append(" ")
+                i = end_idx
+                continue
+
+        if frame["subst"]:
+            if ch == "(":
+                frame["paren_depth"] += 1
+            elif ch == ")":
+                frame["paren_depth"] -= 1
+                if frame["paren_depth"] == 0:
+                    frames.pop()
+
+        out_chars.append(ch)
+        i += 1
+
+    return "".join(out_chars)
+
+
+def _parse_shell_command_items(cleaned_command: str, shell: str = "bash") -> list[dict[str, str]]:
+    pwsh = _is_powershell_dialect(shell)
+    items: list[dict[str, str]] = []
+    extra_inner: list[str] = []
+    cur_chars: list[str] = []
+    in_single = False
+    in_double = False
+    n = len(cleaned_command)
+    i = 0
+
+    def flush_cur() -> None:
+        nonlocal extra_inner
+        text = "".join(cur_chars).strip()
+        cur_chars.clear()
+        if extra_inner:
+            pending_inner = extra_inner
+            extra_inner = []
+            for inner in pending_inner:
+                items.append({"type": "subst", "script": inner})
+        if text:
+            items.append({"type": "cmd", "segment": text})
+
+    while i < n:
+        ch = cleaned_command[i]
+        if in_single:
+            cur_chars.append(ch)
+            if pwsh and ch == "'" and i + 1 < n and cleaned_command[i + 1] == "'":
+                cur_chars.append(cleaned_command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            esc_char = "`" if pwsh else "\\"
+            if ch == esc_char and i + 1 < n:
+                cur_chars.append(ch)
+                cur_chars.append(cleaned_command[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and cleaned_command[i + 1] == "(":
+                end_j, full_subst, inner_subst = _scan_dollar_paren_subst(cleaned_command, i, pwsh)
+                if inner_subst.strip():
+                    extra_inner.append(inner_subst)
+                cur_chars.append(full_subst)
+                i = end_j
+                continue
+            if not pwsh and ch == "`":
+                end_j, full_subst, inner_subst = _scan_backtick_subst(cleaned_command, i, True)
+                if inner_subst.strip():
+                    extra_inner.append(inner_subst)
+                cur_chars.append(full_subst)
+                i = end_j
+                continue
+            cur_chars.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        esc_char = "`" if pwsh else "\\"
+        if ch == esc_char and i + 1 < n:
+            if not pwsh and cleaned_command[i + 1] == "\n":
+                cur_chars.append(" ")
+                i += 2
+                continue
+            cur_chars.append(ch)
+            cur_chars.append(cleaned_command[i + 1])
+            i += 2
+            continue
+
+        if ch == "'":
+            in_single = True
+            cur_chars.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cur_chars.append(ch)
+            i += 1
+            continue
+        if not pwsh and ch == "`":
+            end_j, full_subst, inner_subst = _scan_backtick_subst(cleaned_command, i, False)
+            if inner_subst.strip():
+                extra_inner.append(inner_subst)
+            cur_chars.append(full_subst)
+            i = end_j
+            continue
+
+        if ch == "$" and i + 1 < n and cleaned_command[i + 1] == "(":
+            end_j, full_subst, inner_subst = _scan_dollar_paren_subst(cleaned_command, i, pwsh)
+            if inner_subst.strip():
+                extra_inner.append(inner_subst)
+            cur_chars.append(full_subst)
+            i = end_j
+            continue
+
+        if ch == "(":
+            flush_cur()
+            items.append({"type": "enter_subshell"})
+            i += 1
+            continue
+        if ch == ")":
+            flush_cur()
+            items.append({"type": "exit_subshell"})
+            i += 1
+            continue
+        if ch in ("\n", ";"):
+            flush_cur()
+            i += 1
+            continue
+        if ch == "&":
+            prev = cleaned_command[i - 1] if i > 0 else ""
+            nxt = cleaned_command[i + 1] if i + 1 < n else ""
+            if nxt == "&":
+                flush_cur()
+                i += 2
+                continue
+            if prev in (">", "<") or nxt == ">":
+                cur_chars.append(ch)
+                i += 1
+                continue
+            flush_cur()
+            i += 1
+            continue
+        if ch == "|":
+            flush_cur()
+            if i + 1 < n and cleaned_command[i + 1] in ("|", "&"):
+                i += 2
+            else:
+                i += 1
+            continue
+
+        cur_chars.append(ch)
+        i += 1
+
+    flush_cur()
+    return items
+
+
+def _split_shell_command_segments(cleaned_command: str, shell: str = "bash") -> list[str]:
+    items = _parse_shell_command_items(cleaned_command, shell)
+    segments: list[str] = []
+    for item in items:
+        if item["type"] == "cmd":
+            segments.append(item["segment"])
+        elif item["type"] == "subst":
+            inner_cleaned = _strip_shell_heredocs_and_comments(item["script"], shell)
+            segments.extend(_split_shell_command_segments(inner_cleaned, shell))
+    return segments
+
+
+def _tokenize_shell_segment(segment: str, shell: str = "bash") -> list[dict[str, Any]]:
+    pwsh = _is_powershell_dialect(shell)
+    tokens: list[dict[str, Any]] = []
+    val_chars: list[str] = []
+    raw_chars: list[str] = []
+    quoted = False
+    single_quoted_only = True
+    has_any_part = False
+    in_single = False
+    in_double = False
+    n = len(segment)
+    i = 0
+
+    def push_tok() -> None:
+        nonlocal quoted, single_quoted_only, has_any_part
+        if not has_any_part:
+            return
+        tokens.append(
+            {
+                "value": "".join(val_chars),
+                "raw": "".join(raw_chars),
+                "quoted": quoted,
+                "single_quoted": quoted and single_quoted_only,
+            }
+        )
+        val_chars.clear()
+        raw_chars.clear()
+        quoted = False
+        single_quoted_only = True
+        has_any_part = False
+
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            if pwsh and ch == "'" and i + 1 < n and segment[i + 1] == "'":
+                val_chars.append("'")
+                raw_chars.append("''")
+                i += 2
+                continue
+            raw_chars.append(ch)
+            if ch == "'":
+                in_single = False
+            else:
+                val_chars.append(ch)
+            i += 1
+            continue
+
+        if in_double:
+            esc_char = "`" if pwsh else "\\"
+            if ch == esc_char and i + 1 < n:
+                nxt = segment[i + 1]
+                raw_chars.append(ch + nxt)
+                if pwsh or nxt in ('"', "\\", "$", "`"):
+                    val_chars.append(nxt)
+                else:
+                    val_chars.append(ch + nxt)
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and segment[i + 1] == "(":
+                end_j, full_subst, _inner = _scan_dollar_paren_subst(segment, i, pwsh)
+                raw_chars.append(full_subst)
+                val_chars.append(full_subst)
+                i = end_j
+                continue
+            if not pwsh and ch == "`":
+                end_j, full_subst, _inner = _scan_backtick_subst(segment, i, True)
+                raw_chars.append(full_subst)
+                val_chars.append(full_subst)
+                i = end_j
+                continue
+            raw_chars.append(ch)
+            if ch == '"':
+                in_double = False
+            else:
+                val_chars.append(ch)
+            i += 1
+            continue
+
+        if ch in (" ", "\t", "\r", "\n"):
+            push_tok()
+            i += 1
+            continue
+
+        esc_char = "`" if pwsh else "\\"
+        if ch == esc_char and i + 1 < n:
+            has_any_part = True
+            single_quoted_only = False
+            raw_chars.append(ch + segment[i + 1])
+            val_chars.append(segment[i + 1])
+            i += 2
+            continue
+
+        if ch == "'":
+            has_any_part = True
+            quoted = True
+            raw_chars.append(ch)
+            in_single = True
+            i += 1
+            continue
+
+        if ch == '"':
+            has_any_part = True
+            quoted = True
+            single_quoted_only = False
+            raw_chars.append(ch)
+            in_double = True
+            i += 1
+            continue
+
+        if ch == "$" and i + 1 < n and segment[i + 1] == "(":
+            end_j, full_subst, _inner = _scan_dollar_paren_subst(segment, i, pwsh)
+            has_any_part = True
+            single_quoted_only = False
+            raw_chars.append(full_subst)
+            val_chars.append(full_subst)
+            i = end_j
+            continue
+
+        if not pwsh and ch == "`":
+            end_j, full_subst, _inner = _scan_backtick_subst(segment, i, False)
+            has_any_part = True
+            single_quoted_only = False
+            raw_chars.append(full_subst)
+            val_chars.append(full_subst)
+            i = end_j
+            continue
+
+        has_any_part = True
+        single_quoted_only = False
+        raw_chars.append(ch)
+        val_chars.append(ch)
+        i += 1
+
+    push_tok()
+
+    filtered: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        val = tok["value"]
+        if not tok["quoted"] and _SHELL_REDIR_TOKEN_RE.match(val):
+            idx += 2 if _SHELL_REDIR_NEEDS_TARGET_RE.match(val) else 1
+            continue
+        if not tok["quoted"] and re.match(r"^(?:[0-9]*>>?|[0-9]*<>?|&>>?).+", val):
+            idx += 1
+            continue
+        filtered.append(tok)
+        idx += 1
+    return filtered
+
+
+def _has_unescaped_shell_expansion(raw_token: str | None, pwsh: bool = False) -> bool:
+    if not isinstance(raw_token, str) or not raw_token:
+        return False
+    esc_char = "`" if pwsh else "\\"
+    in_single = False
+    in_double = False
+    n = len(raw_token)
+    i = 0
+
+    while i < n:
+        ch = raw_token[i]
+        if in_single:
+            if pwsh and ch == "'" and i + 1 < n and raw_token[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == esc_char and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if not pwsh and ch == "`":
+                return True
+            if ch == "$" and i + 1 < n and _SHELL_VAR_FOLLOW_RE.match(raw_token[i + 1]):
+                return True
+            i += 1
+            continue
+        if ch == esc_char and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if not pwsh and ch == "`":
+            return True
+        if ch == "$" and i + 1 < n and _SHELL_VAR_FOLLOW_RE.match(raw_token[i + 1]):
+            return True
+        if ch == "%" and i == 0 and re.match(r"^%[A-Za-z_][A-Za-z0-9_]*%", raw_token):
+            return True
+        i += 1
+
+    return False
+
+
+def _has_unquoted_shell_glob(raw_token: str | None, pwsh: bool = False) -> bool:
+    if not isinstance(raw_token, str) or not raw_token:
+        return False
+    esc_char = "`" if pwsh else "\\"
+    in_single = False
+    in_double = False
+    n = len(raw_token)
+    i = 0
+
+    while i < n:
+        ch = raw_token[i]
+        if in_single:
+            if pwsh and ch == "'" and i + 1 < n and raw_token[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == esc_char and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == esc_char and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch in ("*", "?"):
+            return True
+        i += 1
+
+    return False
+
+
+def _slice_raw_token_after_prefix(tok: Mapping[str, Any], prefix: str) -> str:
+    raw = tok.get("raw")
+    if not isinstance(raw, str):
+        return ""
+    if raw.startswith(prefix):
+        return raw[len(prefix) :]
+    if raw.startswith(f'"{prefix}'):
+        return f'"{raw[1 + len(prefix) :]}'
+    return raw
+
+
+def _resolve_shell_dir_change(
+    raw_dir_val: str,
+    raw_dir_token: str | None,
+    current_cwd: str,
+    pwsh: bool = False,
+    is_literal: bool = False,
+) -> str:
+    if not isinstance(raw_dir_val, str) or not raw_dir_val.strip():
+        return current_cwd
+    if not is_literal and _has_unescaped_shell_expansion(
+        raw_dir_token if raw_dir_token is not None else raw_dir_val, pwsh
+    ):
+        return current_cwd
+    dir_str = raw_dir_val.strip()
+    if pwsh and os.sep == "/":
+        dir_str = dir_str.replace("\\", "/")
+    if not is_literal:
+        if dir_str == "~":
+            dir_str = os.path.expanduser("~")
+        elif dir_str.startswith("~/") or dir_str.startswith("~\\"):
+            dir_str = os.path.join(os.path.expanduser("~"), dir_str[2:])
+    return os.path.abspath(os.path.join(current_cwd, dir_str))
+
+
+def _normalize_binary_name(token_value: str, strip_version: bool = False) -> str:
+    clean = (token_value or "").strip().replace("\\", "/")
+    base = clean.rsplit("/", 1)[-1] if clean else ""
+    if strip_version:
+        at_idx = base.find("@", 1)
+        if at_idx > 0:
+            base = base[:at_idx]
+    return re.sub(r"\.(?:cmd|exe|bat|ps1|js|mjs|cjs)$", "", base, flags=re.IGNORECASE).lower()
+
+
+_SUDO_LONG_VALUE_FLAGS = frozenset(
+    {
+        "--user",
+        "--group",
+        "--chdir",
+        "--chroot",
+        "--host",
+        "--prompt",
+        "--role",
+        "--type",
+        "--other-user",
+        "--close-from",
+        "--command-timeout",
+    }
+)
+
+
+def _unwrap_leading_command_wrappers(
+    tokens: list[dict[str, Any]], base_cwd: str | None = None, pwsh: bool = False
+) -> tuple[list[dict[str, Any]], str | None]:
+    idx = 0
+    n = len(tokens)
+    effective_cwd = base_cwd
+
+    while idx < n:
+        tok = tokens[idx]
+        if not tok["quoted"] and _SHELL_ENV_ASSIGN_RE.match(tok["value"]):
+            idx += 1
+            continue
+        bin_name = _normalize_binary_name(tok["value"])
+        if bin_name == "env":
+            idx += 1
+            while idx < n:
+                sub = tokens[idx]
+                sv: str = sub["value"]
+                if not sub["quoted"] and _SHELL_ENV_ASSIGN_RE.match(sv):
+                    idx += 1
+                    continue
+                if sv in ("-C", "--chdir"):
+                    if idx + 1 < n:
+                        if effective_cwd is not None:
+                            effective_cwd = _resolve_shell_dir_change(
+                                tokens[idx + 1]["value"],
+                                tokens[idx + 1]["raw"],
+                                effective_cwd,
+                                pwsh,
+                                bool(tokens[idx + 1]["single_quoted"]),
+                            )
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+                if sv.startswith("--chdir="):
+                    if effective_cwd is not None:
+                        effective_cwd = _resolve_shell_dir_change(
+                            sv[len("--chdir=") :],
+                            _slice_raw_token_after_prefix(sub, "--chdir="),
+                            effective_cwd,
+                            pwsh,
+                            bool(sub["single_quoted"]),
+                        )
+                    idx += 1
+                    continue
+                if sv.startswith("-C") and not sv.startswith("--") and len(sv) > 2:
+                    if effective_cwd is not None:
+                        effective_cwd = _resolve_shell_dir_change(
+                            sv[2:],
+                            _slice_raw_token_after_prefix(sub, "-C"),
+                            effective_cwd,
+                            pwsh,
+                            bool(sub["single_quoted"]),
+                        )
+                    idx += 1
+                    continue
+                if sv in ("-u", "--unset"):
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                if sv.startswith("-") and sv != "--":
+                    idx += 1
+                    continue
+                if sv == "--":
+                    idx += 1
+                break
+            continue
+        if bin_name == "timeout":
+            idx += 1
+            while idx < n:
+                sv = tokens[idx]["value"]
+                if sv == "--":
+                    idx += 1
+                    break
+                if sv in ("-k", "--kill-after", "-s", "--signal"):
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                if sv.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if idx < n:
+                idx += 1
+            continue
+        if bin_name == "nice":
+            idx += 1
+            while idx < n and tokens[idx]["value"].startswith("-"):
+                sv = tokens[idx]["value"]
+                if sv == "--":
+                    idx += 1
+                    break
+                if sv in ("-n", "--adjustment"):
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                idx += 1
+            continue
+        if bin_name == "command":
+            idx += 1
+            query_only = False
+            while idx < n and tokens[idx]["value"].startswith("-"):
+                sv = tokens[idx]["value"]
+                if sv == "--":
+                    idx += 1
+                    break
+                if re.match(r"^-[pVv]+$", sv) and ("v" in sv or "V" in sv):
+                    query_only = True
+                idx += 1
+            if query_only:
+                return [], effective_cwd
+            continue
+        if bin_name in ("exec", "nohup", "time"):
+            idx += 1
+            while idx < n and tokens[idx]["value"].startswith("-"):
+                sv = tokens[idx]["value"]
+                if sv == "--":
+                    idx += 1
+                    break
+                if bin_name == "exec" and sv == "-a":
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                if bin_name == "time" and sv in ("-f", "-o", "--format", "--output"):
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                idx += 1
+            continue
+        if bin_name == "sudo":
+            idx += 1
+            while idx < n and tokens[idx]["value"].startswith("-"):
+                sub_tok = tokens[idx]
+                flag = sub_tok["value"]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in _SUDO_LONG_VALUE_FLAGS:
+                    if flag == "--chdir" and idx + 1 < n and effective_cwd is not None:
+                        effective_cwd = _resolve_shell_dir_change(
+                            tokens[idx + 1]["value"],
+                            tokens[idx + 1]["raw"],
+                            effective_cwd,
+                            pwsh,
+                            bool(tokens[idx + 1]["single_quoted"]),
+                        )
+                    idx += 2 if idx + 1 < n else 1
+                    continue
+                if flag.startswith("--") and "=" in flag:
+                    if flag.startswith("--chdir=") and effective_cwd is not None:
+                        effective_cwd = _resolve_shell_dir_change(
+                            flag[len("--chdir=") :],
+                            _slice_raw_token_after_prefix(sub_tok, "--chdir="),
+                            effective_cwd,
+                            pwsh,
+                            bool(sub_tok["single_quoted"]),
+                        )
+                    idx += 1
+                    continue
+                short_m = (
+                    re.match(r"^-[AbEeHiKklnPSsVv]*([ugCDhprtTUR])(.*)$", flag)
+                    if not flag.startswith("--")
+                    else None
+                )
+                if short_m is not None:
+                    opt_char = short_m.group(1)
+                    tail = short_m.group(2)
+                    if not tail:
+                        if opt_char == "D" and idx + 1 < n and effective_cwd is not None:
+                            effective_cwd = _resolve_shell_dir_change(
+                                tokens[idx + 1]["value"],
+                                tokens[idx + 1]["raw"],
+                                effective_cwd,
+                                pwsh,
+                                bool(tokens[idx + 1]["single_quoted"]),
+                            )
+                        idx += 2 if idx + 1 < n else 1
+                    else:
+                        if opt_char == "D" and effective_cwd is not None:
+                            pref = flag[: len(flag) - len(tail)]
+                            effective_cwd = _resolve_shell_dir_change(
+                                tail,
+                                _slice_raw_token_after_prefix(sub_tok, pref),
+                                effective_cwd,
+                                pwsh,
+                                bool(sub_tok["single_quoted"]),
+                            )
+                        idx += 1
+                    continue
+                idx += 1
+            continue
+        break
+
+    return tokens[idx:], effective_cwd
+
+
+def _strip_leading_command_wrappers(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unwrapped, _cwd = _unwrap_leading_command_wrappers(tokens, None, False)
+    return unwrapped
+
+
+def _extract_nested_shell_eval_command(
+    tokens: list[dict[str, Any]], default_shell: str = "bash"
+) -> tuple[str, str] | None:
+    if len(tokens) < 2:
+        return None
+    bin_name = _normalize_binary_name(tokens[0]["value"])
+
+    if bin_name == "eval":
+        start = 1
+        if start < len(tokens) and not tokens[start]["quoted"] and tokens[start]["value"] == "--":
+            start += 1
+        if start >= len(tokens):
+            return None
+        joined = " ".join(t["value"] for t in tokens[start:])
+        if not joined.strip():
+            return None
+        return joined, default_shell or "bash"
+
+    if len(tokens) < 3:
+        return None
+
+    if bin_name in ("sh", "bash", "zsh", "dash", "ksh"):
+        i = 1
+        while i < len(tokens) - 1:
+            val = tokens[i]["value"]
+            if val == "--":
+                break
+            if val in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                i += 2
+                continue
+            if val == "--command" or re.match(r"^-[A-Za-z]*c[A-Za-z]*$", val):
+                if i + 1 < len(tokens):
+                    return tokens[i + 1]["value"], "bash"
+                break
+            if val.startswith("-") or val.startswith("+"):
+                i += 1
+                continue
+            break
+
+    if bin_name in ("pwsh", "powershell"):
+        pwsh_shell_value_flags = {
+            "-executionpolicy",
+            "-ep",
+            "-windowstyle",
+            "-w",
+            "-inputformat",
+            "-outputformat",
+            "-configurationname",
+        }
+        i = 1
+        while i < len(tokens) - 1:
+            lower = tokens[i]["value"].lower()
+            if lower in ("-c", "-command"):
+                if i + 1 < len(tokens):
+                    return tokens[i + 1]["value"], "powershell"
+                break
+            if lower in pwsh_shell_value_flags:
+                i += 2
+                continue
+            if lower.startswith("-"):
+                i += 1
+                continue
+            break
+
+    return None
+
+
+def _advance_past_run_post_flags_and_double_dash(
+    tokens: list[dict[str, Any]], start_idx: int, first_bin: str = ""
+) -> int:
+    scan = start_idx
+    n = len(tokens)
+    while scan < n:
+        tok = tokens[scan]
+        v: str = tok["value"]
+        if not tok["quoted"] and v == "--":
+            return scan + 1
+        if v in _PKG_MGR_VALUE_FLAGS or (first_bin == "npm" and v == "-w"):
+            scan += 2 if scan + 1 < n and not tokens[scan + 1]["value"].startswith("-") else 1
+            continue
+        if (
+            v in _PKG_MGR_BOOL_FLAGS
+            or v.startswith(_PKG_MGR_EQ_PREFIXES)
+            or (first_bin == "pnpm" and re.match(r"^-[rwsqb]+$", v) is not None)
+        ):
+            scan += 1
+            continue
+        break
+
+    pos = start_idx
+    while pos < n:
+        tok = tokens[pos]
+        v = tok["value"]
+        if v in _PKG_MGR_UNAMBIGUOUS_VALUE_FLAGS:
+            pos += 2 if pos + 1 < n and not tokens[pos + 1]["value"].startswith("-") else 1
+            continue
+        if v in _PKG_MGR_BOOL_FLAGS or v.startswith(_PKG_MGR_EQ_PREFIXES):
+            pos += 1
+            continue
+        break
+    return pos
+
+
+def _detect_test_runner_invocation(
+    raw_tokens: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]] | None:
+    tokens = _strip_leading_command_wrappers(raw_tokens)
+    if not tokens:
+        return None
+
+    first_bin = _normalize_binary_name(tokens[0]["value"])
+
+    def resolve_direct(name: str) -> str | None:
+        if name == "vitest":
+            return "vitest"
+        if name == "jest":
+            return "jest"
+        if name in ("pytest", "py.test"):
+            return "pytest"
+        return None
+
+    direct = resolve_direct(_normalize_binary_name(tokens[0]["value"], strip_version=True))
+    if direct is not None:
+        return direct, tokens[1:]
+
+    if first_bin == "node":
+        node_value_flags = {
+            "-r",
+            "--require",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+            "--env-file",
+            "-C",
+            "--conditions",
+        }
+        i = 1
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if v == "--":
+                i += 1
+                break
+            if v in ("-e", "--eval", "-p", "--print"):
+                return None
+            if v in node_value_flags:
+                i += 2 if i + 1 < len(tokens) and not tokens[i + 1]["value"].startswith("-") else 1
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(tokens):
+            sub_runner = resolve_direct(_normalize_binary_name(tokens[i]["value"], strip_version=True))
+            if sub_runner is not None:
+                return sub_runner, tokens[i + 1 :]
+        return None
+
+    if first_bin in ("npx", "bunx", "pnpx", "uvx"):
+        i = 1
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if v == "--":
+                i += 1
+                break
+            if v in ("-p", "--package", "--from"):
+                i += 2 if i + 1 < len(tokens) and not tokens[i + 1]["value"].startswith("-") else 1
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(tokens):
+            sub_runner = resolve_direct(_normalize_binary_name(tokens[i]["value"], strip_version=True))
+            if sub_runner is not None:
+                return sub_runner, tokens[i + 1 :]
+        return None
+
+    if first_bin in ("npm", "pnpm", "yarn", "bun"):
+        i = 1
+        top_mgr_value_flags = set(_PKG_MGR_VALUE_FLAGS) | {"--config", "-c"}
+        if first_bin == "npm":
+            top_mgr_value_flags.add("-w")
+        if first_bin == "bun":
+            top_mgr_value_flags.update(("--preload", "-r"))
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if v in top_mgr_value_flags:
+                i += 2 if i + 1 < len(tokens) and not tokens[i + 1]["value"].startswith("-") else 1
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= len(tokens):
+            return None
+        sub = tokens[i]["value"]
+        sub_bin = _normalize_binary_name(sub, strip_version=True)
+        direct_sub = resolve_direct(sub_bin)
+        if direct_sub is not None:
+            return direct_sub, tokens[i + 1 :]
+
+        if first_bin == "bun" and sub == "test":
+            args_start = i + 1
+            if (
+                args_start < len(tokens)
+                and not tokens[args_start]["quoted"]
+                and tokens[args_start]["value"] == "--"
+            ):
+                args_start += 1
+            return "bun", tokens[args_start:]
+
+        if sub in ("exec", "dlx") or (first_bin == "bun" and sub == "x"):
+            j = i + 1
+            while j < len(tokens) and tokens[j]["value"].startswith("-") and tokens[j]["value"] != "--":
+                jv = tokens[j]["value"]
+                if jv in ("-p", "--package"):
+                    j += 2 if j + 1 < len(tokens) and not tokens[j + 1]["value"].startswith("-") else 1
+                    continue
+                j += 1
+            if j < len(tokens) and tokens[j]["value"] == "--":
+                j += 1
+            if j < len(tokens):
+                exec_runner = resolve_direct(_normalize_binary_name(tokens[j]["value"], strip_version=True))
+                if exec_runner is not None:
+                    return exec_runner, tokens[j + 1 :]
+            return None
+
+        script_name: str | None = None
+        args_start = -1
+        if sub in ("test", "t", "tst"):
+            script_name = "test"
+            args_start = _advance_past_run_post_flags_and_double_dash(tokens, i + 1, first_bin)
+        elif sub in ("run", "run-script"):
+            k = i + 1
+            while k < len(tokens):
+                kv = tokens[k]["value"]
+                if not tokens[k]["quoted"] and kv == "--":
+                    break
+                if kv in _PKG_MGR_VALUE_FLAGS or (first_bin == "npm" and kv == "-w"):
+                    k += 2 if k + 1 < len(tokens) and not tokens[k + 1]["value"].startswith("-") else 1
+                    continue
+                if kv.startswith("-"):
+                    k += 1
+                    continue
+                break
+            if k < len(tokens) and (tokens[k]["quoted"] or tokens[k]["value"] != "--"):
+                cand_script = tokens[k]["value"]
+                direct_script = resolve_direct(_normalize_binary_name(cand_script, strip_version=True))
+                if direct_script is not None:
+                    args_start = _advance_past_run_post_flags_and_double_dash(tokens, k + 1, first_bin)
+                    return direct_script, tokens[args_start:]
+                if re.match(r"^(?:test|test[:_-].*|.*[:_-]test)$", cand_script, flags=re.IGNORECASE):
+                    script_name = cand_script
+                    args_start = _advance_past_run_post_flags_and_double_dash(tokens, k + 1, first_bin)
+
+        if script_name is not None and args_start != -1:
+            rest = tokens[args_start:]
+            raw_vals = [t["value"] for t in rest]
+            guessed = "bun" if first_bin == "bun" else "vitest"
+            lower_script = script_name.lower()
+            if "vitest" in lower_script:
+                guessed = "vitest"
+            elif "jest" in lower_script:
+                guessed = "jest"
+            elif "pytest" in lower_script or any(
+                re.match(r"^--snapshot-update(?:=|$)", rv) is not None for rv in raw_vals
+            ):
+                guessed = "pytest"
+            elif (
+                any(re.match(r"^--updateSnapshots?(?:=|$)", rv) is not None for rv in raw_vals)
+                and "vitest" not in lower_script
+            ):
+                guessed = "jest"
+            return guessed, rest
+        return None
+
+    if re.match(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$", first_bin):
+        i = 1
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if v == "-m" and i + 1 < len(tokens):
+                if tokens[i + 1]["value"].lower() == "pytest":
+                    return "pytest", tokens[i + 2 :]
+                return None
+            if v in ("-W", "-X", "-c"):
+                if v == "-c":
+                    return None
+                i += 2
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            break
+        return None
+
+    if first_bin in ("uv", "poetry", "pipenv", "pdm", "hatch"):
+        i = 1
+        uv_top_flags = {"--directory", "--project", "--config-file", "--python", "-p"}
+        while i < len(tokens) and tokens[i]["value"] != "run":
+            v = tokens[i]["value"]
+            if v in uv_top_flags:
+                i += 2 if i + 1 < len(tokens) and not tokens[i + 1]["value"].startswith("-") else 1
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            return None
+        if i >= len(tokens) or tokens[i]["value"] != "run":
+            return None
+        i += 1
+        uv_run_flags = {"--with", "--with-editable", "--extra", "--group", "--python", "-p", "--env-file"}
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if v == "--":
+                i += 1
+                break
+            if v in uv_run_flags:
+                i += 2 if i + 1 < len(tokens) and not tokens[i + 1]["value"].startswith("-") else 1
+                continue
+            if v.startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(tokens):
+            return _detect_test_runner_invocation(tokens[i:])
+
+    return None
+
+
+def _parse_runner_snapshot_and_filter_args(
+    runner: str, arg_tokens: list[dict[str, Any]]
+) -> tuple[bool, str | None, list[str]]:
+    has_update = False
+    filter_val: str | None = None
+    files: list[str] = []
+    end_of_flags = False
+    subcommand_consumed = False
+    idx = 0
+    n = len(arg_tokens)
+
+    while idx < n:
+        tok = arg_tokens[idx]
+        val: str = tok["value"]
+
+        if end_of_flags:
+            if val:
+                files.append(val)
+            idx += 1
+            continue
+
+        if not tok["quoted"] and val == "--":
+            end_of_flags = True
+            idx += 1
+            continue
+
+        if runner in ("vitest", "jest", "bun"):
+            if (
+                runner == "vitest"
+                and not subcommand_consumed
+                and not files
+                and not val.startswith("-")
+                and val in _VITEST_SUBCOMMANDS
+            ):
+                subcommand_consumed = True
+                idx += 1
+                continue
+            if val in _JS_UPDATE_TRUE_FLAGS:
+                has_update = True
+                idx += 1
+                continue
+            if val in _JS_UPDATE_FALSE_FLAGS:
+                has_update = False
+                idx += 1
+                continue
+            if val in ("-t", "--testNamePattern", "--test-name-pattern"):
+                if idx + 1 < n and (not arg_tokens[idx + 1]["value"].startswith("-") or arg_tokens[idx + 1]["quoted"]):
+                    filter_val = arg_tokens[idx + 1]["value"]
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if val.startswith("-t="):
+                filter_val = val[3:]
+                idx += 1
+                continue
+            if val.startswith("--testNamePattern="):
+                filter_val = val[len("--testNamePattern=") :]
+                idx += 1
+                continue
+            if val.startswith("--test-name-pattern="):
+                filter_val = val[len("--test-name-pattern=") :]
+                idx += 1
+                continue
+            if val in _VITEST_JEST_VALUE_FLAGS or (runner == "jest" and val == "-w"):
+                idx += 2 if idx + 1 < n and not arg_tokens[idx + 1]["value"].startswith("-") else 1
+                continue
+            eq_pos = val.find("=")
+            if eq_pos > 0 and (
+                val[:eq_pos] in _VITEST_JEST_VALUE_FLAGS or (runner == "jest" and val[:eq_pos] == "-w")
+            ):
+                idx += 1
+                continue
+            if val.startswith("-") and not val.startswith("--") and len(val) > 1:
+                short_body = val[1:]
+                if short_body[0] in ("c", "r") or (runner == "jest" and short_body[0] == "w"):
+                    idx += 1
+                    continue
+                if (
+                    re.match(r"^[uwtibefov]+$", short_body)
+                    and "u" in short_body
+                    and "t" in short_body
+                    and short_body.find("t") < short_body.find("u")
+                ):
+                    has_update = True
+                    if idx + 1 < n and (
+                        not arg_tokens[idx + 1]["value"].startswith("-") or arg_tokens[idx + 1]["quoted"]
+                    ):
+                        filter_val = arg_tokens[idx + 1]["value"]
+                        idx += 2
+                    else:
+                        filter_val = short_body[short_body.find("t") + 1 :] or "true"
+                        idx += 1
+                    continue
+                if short_body[0].isalpha():
+                    t_idx = short_body.find("t")
+                    if t_idx != -1 and (t_idx == 0 or short_body[:t_idx].isalpha()):
+                        before_t = short_body[:t_idx]
+                        after_t = short_body[t_idx + 1 :]
+                        if "u" in before_t:
+                            has_update = True
+                        if not after_t:
+                            if idx + 1 < n and (
+                                not arg_tokens[idx + 1]["value"].startswith("-") or arg_tokens[idx + 1]["quoted"]
+                            ):
+                                filter_val = arg_tokens[idx + 1]["value"]
+                                idx += 2
+                            else:
+                                filter_val = "true"
+                                idx += 1
+                        else:
+                            filter_val = after_t[1:] if after_t.startswith("=") else after_t
+                            idx += 1
+                        continue
+                    if short_body.isalpha() and "u" in short_body:
+                        has_update = True
+                idx += 1
+                continue
+            if val.startswith("-"):
+                idx += 1
+                continue
+            files.append(val)
+            idx += 1
+            continue
+
+        if runner == "pytest":
+            if val in ("--snapshot-update", "--snapshot-update=true", "--snapshot-update=1"):
+                has_update = True
+                idx += 1
+                continue
+            if val in ("--snapshot-update=false", "--snapshot-update=0"):
+                has_update = False
+                idx += 1
+                continue
+            if val in _PYTEST_VALUE_FLAGS:
+                idx += 2 if idx + 1 < n and not arg_tokens[idx + 1]["value"].startswith("-") else 1
+                continue
+            eq_pos = val.find("=")
+            if eq_pos > 0 and val[:eq_pos] in _PYTEST_VALUE_FLAGS:
+                idx += 1
+                continue
+            if not val.startswith("--"):
+                k_match = re.match(r"^-[vqxslf]*k(.*)$", val)
+                if k_match is not None:
+                    tail = k_match.group(1)
+                    if tail:
+                        filter_val = tail[1:] if tail.startswith("=") else tail
+                        idx += 1
+                    elif idx + 1 < n and (
+                        not arg_tokens[idx + 1]["value"].startswith("-") or arg_tokens[idx + 1]["quoted"]
+                    ):
+                        filter_val = arg_tokens[idx + 1]["value"]
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+            if val.startswith("-"):
+                idx += 1
+                continue
+            files.append(val)
+            idx += 1
+            continue
+
+        idx += 1
+
+    return has_update, filter_val, files
+
+
+def _matches_allowed_scoped_updates(
+    files: list[str],
+    filter_val: str | None,
+    allowed_scoped_updates: Sequence[Mapping[str, str]] | None,
+) -> bool:
+    import posixpath
+
+    if not files or filter_val is None or not isinstance(filter_val, str):
+        return False
+    if (
+        not allowed_scoped_updates
+        or not isinstance(allowed_scoped_updates, Sequence)
+        or isinstance(allowed_scoped_updates, (str, bytes, bytearray))
+    ):
+        return False
+
+    for target_file in files:
+        norm_target = posixpath.normpath(str(target_file).replace("\\", "/"))
+        if norm_target.startswith("//") and not norm_target.startswith("///"):
+            norm_target = norm_target[1:]
+        matched = False
+        for entry in allowed_scoped_updates:
+            if not isinstance(entry, Mapping):
+                continue
+            file_sub = entry.get("file_substring", entry.get("fileSubstring"))
+            entry_filter = entry.get("filter")
+            if not isinstance(file_sub, str) or not file_sub or not isinstance(entry_filter, str):
+                continue
+            if entry_filter == filter_val and file_sub.replace("\\", "/") in norm_target:
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _evaluate_snapshot_update_internal(
+    command: Any,
+    shell: str,
+    allowed_scoped_updates: Sequence[Mapping[str, str]] | None,
+    depth: int,
+) -> dict[str, Any]:
+    if not isinstance(command, str) or not command.strip() or depth > 3:
+        return {
+            "allowed": True,
+            "code": None,
+            "runner": None,
+            "filter": None,
+            "files": [],
+            "reason": None,
+            "corrective_prompt": None,
+        }
+
+    stripped = _strip_shell_heredocs_and_comments(command, shell)
+    segments = _split_shell_command_segments(stripped, shell)
+    last_allowed_runner: dict[str, Any] | None = None
+
+    for seg in segments:
+        tokens = _tokenize_shell_segment(seg, shell)
+        if not tokens:
+            continue
+
+        nested = _extract_nested_shell_eval_command(_strip_leading_command_wrappers(tokens), shell)
+        if nested is not None:
+            nested_cmd, nested_shell = nested
+            nested_verdict = _evaluate_snapshot_update_internal(
+                nested_cmd, nested_shell, allowed_scoped_updates, depth + 1
+            )
+            if not nested_verdict["allowed"]:
+                return nested_verdict
+            if nested_verdict["runner"] is not None:
+                last_allowed_runner = nested_verdict
+            continue
+
+        detected = _detect_test_runner_invocation(tokens)
+        if detected is None:
+            continue
+
+        runner, arg_tokens = detected
+        has_update, filter_val, files = _parse_runner_snapshot_and_filter_args(runner, arg_tokens)
+
+        if (
+            has_update
+            and filter_val is not None
+            and not _matches_allowed_scoped_updates(files, filter_val, allowed_scoped_updates)
+        ):
+            filter_flag = "-k" if runner == "pytest" else "-t"
+            update_flag = "--snapshot-update" if runner == "pytest" else "-u"
+            reason = (
+                f'Refused filtered snapshot update on {runner} (combining {update_flag} with {filter_flag} "{filter_val}" '
+                "marks unmatched snapshots in the same snapshot file obsolete or corrupts sibling snapshots)."
+            )
+            corrective_prompt = (
+                f'Do not combine snapshot update ({update_flag}) with test-name filtering ({filter_flag} "{filter_val}") '
+                f"on {runner}. Run snapshot updates against the full target test file(s) without {filter_flag}, "
+                f"or remove {update_flag} while filtering."
+            )
+            return {
+                "allowed": False,
+                "code": "SNAPSHOT_FILTERED_UPDATE",
+                "runner": runner,
+                "filter": filter_val,
+                "files": files,
+                "reason": reason,
+                "corrective_prompt": corrective_prompt,
+            }
+
+        last_allowed_runner = {
+            "allowed": True,
+            "code": None,
+            "runner": runner,
+            "filter": filter_val,
+            "files": files,
+            "reason": None,
+            "corrective_prompt": None,
+        }
+
+    if last_allowed_runner is not None:
+        return last_allowed_runner
+
+    return {
+        "allowed": True,
+        "code": None,
+        "runner": None,
+        "filter": None,
+        "files": [],
+        "reason": None,
+        "corrective_prompt": None,
+    }
+
+
+def evaluate_snapshot_update_command(
+    command: str,
+    options: Mapping[str, Any] | None = None,
+    *,
+    shell: Any = _UNSET,
+    allowed_scoped_updates: Any = _UNSET,
+) -> dict[str, Any]:
+    """
+    Deterministically guard against filtered snapshot updates (`vitest -u -t`,
+    `jest --updateSnapshot --testNamePattern`, `bun test -u -t`, `pytest --snapshot-update -k`).
+    """
+    opts = _normalize_archlang_options(options, "evaluate_snapshot_update_command")
+    raw_shell = shell if shell is not _UNSET else opts.get("shell", "bash")
+    if raw_shell is not None and not isinstance(raw_shell, str):
+        raise TypeError('[evaluate_snapshot_update_command] "shell" must be a string.')
+    clean_shell = raw_shell.strip() if isinstance(raw_shell, str) and raw_shell.strip() else "bash"
+
+    raw_scoped = (
+        allowed_scoped_updates
+        if allowed_scoped_updates is not _UNSET
+        else opts.get("allowed_scoped_updates", opts.get("allowedScopedUpdates"))
+    )
+    if raw_scoped is not None and (
+        not isinstance(raw_scoped, Sequence) or isinstance(raw_scoped, (str, bytes, bytearray))
+    ):
+        raise TypeError('[evaluate_snapshot_update_command] "allowed_scoped_updates" must be a sequence or None.')
+
+    return _evaluate_snapshot_update_internal(command, clean_shell, raw_scoped, 0)
+
+
+def _compile_single_segment_glob(pattern: str) -> re.Pattern[str]:
+    parts = ["^"]
+    for ch in pattern:
+        if ch == "*":
+            parts.append(r"[^/\\]*")
+        elif ch == "?":
+            parts.append(r"[^/\\]")
+        else:
+            parts.append(re.escape(ch))
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _expand_target_spec_against_cwd(
+    raw_target: str,
+    base_cwd: str,
+    *,
+    is_literal_path: bool = False,
+    raw_token: str | None = None,
+    shell: str = "bash",
+    normalize_backslashes: bool = False,
+    scan_state: dict[str, bool] | None = None,
+) -> list[str]:
+    if not isinstance(raw_target, str):
+        return []
+    trimmed = raw_target.strip()
+    if not trimmed:
+        return []
+
+    pwsh = _is_powershell_dialect(shell)
+    if not is_literal_path:
+        token_for_check = raw_token if isinstance(raw_token, str) else trimmed
+        if _has_unescaped_shell_expansion(token_for_check, pwsh):
+            return []
+
+    expanded = trimmed
+    if (pwsh or normalize_backslashes) and os.sep == "/":
+        expanded = expanded.replace("\\", "/")
+
+    if not is_literal_path:
+        if expanded == "~":
+            expanded = os.path.expanduser("~")
+        elif expanded.startswith("~/") or expanded.startswith("~\\"):
+            expanded = os.path.join(os.path.expanduser("~"), expanded[2:])
+
+    stripped_trailing = expanded.rstrip("/\\") if len(expanded) > 1 else expanded
+    if not stripped_trailing:
+        stripped_trailing = expanded
+
+    base_name = os.path.basename(stripped_trailing)
+    dir_part = os.path.dirname(stripped_trailing)
+
+    allow_glob = not is_literal_path and (
+        _has_unquoted_shell_glob(raw_token, pwsh)
+        if isinstance(raw_token, str)
+        else ("*" in base_name or "?" in base_name)
+    )
+
+    if allow_glob and ("*" in base_name or "?" in base_name or "*" in dir_part or "?" in dir_part):
+        if "*" in dir_part or "?" in dir_part:
+            parts = [p for p in re.split(r"[/\\]+", dir_part) if p]
+            static_parts: list[str] = []
+            for p in parts:
+                if "*" in p or "?" in p:
+                    break
+                static_parts.append(p)
+            if static_parts:
+                prefix_str = ("/" if dir_part.startswith("/") else "") + os.sep.join(static_parts)
+                resolved_prefix = os.path.abspath(os.path.join(base_cwd, prefix_str))
+                if _find_intermediate_symlink_under_base(resolved_prefix, base_cwd, scan_state) is not None:
+                    return [resolved_prefix]
+                try:
+                    pref_st = os.lstat(resolved_prefix)
+                    if _is_stat_symlink_or_junction(resolved_prefix, pref_st):
+                        return [resolved_prefix]
+                except PermissionError:
+                    if scan_state is not None:
+                        scan_state["truncated_scan"] = True
+                except OSError:
+                    pass
+            return []
+        resolved_parent = os.path.abspath(os.path.join(base_cwd, dir_part))
+        if _find_intermediate_symlink_under_base(resolved_parent, base_cwd, scan_state) is not None:
+            return [resolved_parent]
+        try:
+            parent_st = os.lstat(resolved_parent)
+            if _is_stat_symlink_or_junction(resolved_parent, parent_st):
+                return [resolved_parent]
+        except PermissionError:
+            if scan_state is not None:
+                scan_state["truncated_scan"] = True
+            return []
+        except OSError:
+            return []
+        try:
+            entries = sorted(os.listdir(resolved_parent))
+        except PermissionError:
+            if scan_state is not None:
+                scan_state["truncated_scan"] = True
+            return []
+        except OSError:
+            return []
+        matcher = _compile_single_segment_glob(base_name)
+        matches_hidden = base_name.startswith(".")
+        out: list[str] = []
+        for entry in entries:
+            if entry in (".", ".."):
+                continue
+            if not matches_hidden and entry.startswith("."):
+                continue
+            if matcher.match(entry):
+                out.append(os.path.join(resolved_parent, entry))
+        return out
+
+    return [os.path.abspath(os.path.join(base_cwd, stripped_trailing))]
+
+
+def _is_rm_or_unlink_token_list(cmd_tokens: list[dict[str, Any]]) -> bool:
+    if not cmd_tokens:
+        return False
+    unwrapped = _strip_leading_command_wrappers(cmd_tokens)
+    if not unwrapped:
+        return False
+    bin_name = _normalize_binary_name(unwrapped[0]["value"])
+    return bin_name in ("rm", "unlink", "remove-item", "ri", "del", "erase")
+
+
+def _is_rm_token_list_recursive(rm_tokens: list[dict[str, Any]], pwsh: bool = False) -> bool:
+    if not rm_tokens:
+        return False
+    unwrapped = _strip_leading_command_wrappers(rm_tokens)
+    if not unwrapped or _normalize_binary_name(unwrapped[0]["value"]) != "rm":
+        return False
+    pwsh_value_flags = {"-filter", "-include", "-exclude", "-credential", "-stream", "-erroraction", "-ea"}
+    pwsh_path_flags = {"-path", "-literalpath", "-lp"}
+
+    i = 1
+    while i < len(unwrapped):
+        tok = unwrapped[i]
+        val: str = tok["value"]
+        lower = val.lower()
+        flag_base = lower[: lower.find(":")] if ":" in lower else lower
+        if not tok["quoted"] and val == "--":
+            break
+        if lower == "--recursive" or flag_base == "-recurse":
+            if not lower.endswith(":$false"):
+                return True
+            i += 1
+            continue
+        if flag_base in pwsh_path_flags or flag_base in pwsh_value_flags:
+            i += 1 if ":" in lower else 2
+            continue
+        if flag_base in _PWSH_NON_RECURSIVE_LONG_FLAGS:
+            i += 1
+            continue
+        if pwsh and lower in ("-r", "-rec"):
+            return True
+        if not pwsh and val.startswith("-") and not val.startswith("--") and len(val) > 1:
+            short_chars = val[1:]
+            if short_chars.isalpha() and ("r" in short_chars or "R" in short_chars):
+                return True
+        i += 1
+    return False
+
+
+def _extract_recursive_delete_targets_from_tokens(
+    raw_tokens: list[dict[str, Any]], base_cwd: str, shell: str = "bash"
+) -> list[dict[str, Any]]:
+    pwsh = _is_powershell_dialect(shell)
+    tokens, resolved_cwd = _unwrap_leading_command_wrappers(raw_tokens, base_cwd, pwsh)
+    effective_base_cwd = resolved_cwd if resolved_cwd is not None else base_cwd
+    if not tokens:
+        return []
+
+    first_bin = _normalize_binary_name(tokens[0]["value"])
+    results: list[dict[str, Any]] = []
+    pwsh_value_flags = {"-filter", "-include", "-exclude", "-credential", "-stream", "-erroraction", "-ea"}
+    pwsh_path_flags = {"-path", "-literalpath", "-lp"}
+
+    if first_bin == "rm":
+        is_recursive = False
+        end_of_flags = False
+        cand_tokens: list[dict[str, Any]] = []
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            val = tok["value"]
+            lower = val.lower()
+            flag_base = lower[: lower.find(":")] if ":" in lower else lower
+
+            if end_of_flags:
+                cand_tokens.append(tok)
+                i += 1
+                continue
+            if not tok["quoted"] and val == "--":
+                end_of_flags = True
+                i += 1
+                continue
+            if lower == "--recursive" or flag_base == "-recurse":
+                is_recursive = not lower.endswith(":$false")
+                i += 1
+                continue
+            if flag_base in pwsh_path_flags:
+                if ":" not in lower and i + 1 < len(tokens):
+                    cand_tokens.append(tokens[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if flag_base in pwsh_value_flags:
+                i += 1 if ":" in lower else 2
+                continue
+            if flag_base in _PWSH_NON_RECURSIVE_LONG_FLAGS:
+                i += 1
+                continue
+            if pwsh:
+                if lower in ("-r", "-rec"):
+                    is_recursive = True
+                    i += 1
+                    continue
+                if val.startswith("-"):
+                    i += 1
+                    continue
+            elif val.startswith("-") and not val.startswith("--") and len(val) > 1:
+                short_chars = val[1:]
+                if short_chars.isalpha() and ("r" in short_chars or "R" in short_chars):
+                    is_recursive = True
+                i += 1
+                continue
+            elif val.startswith("-"):
+                i += 1
+                continue
+            cand_tokens.append(tok)
+            i += 1
+
+        if is_recursive:
+            for ct in cand_tokens:
+                results.append(
+                    {
+                        "raw_target": ct["value"],
+                        "raw_token": ct["raw"],
+                        "cwd": effective_base_cwd,
+                        "is_literal_path": bool(ct["single_quoted"]),
+                        "normalize_backslashes": pwsh,
+                    }
+                )
+        return results
+
+    if first_bin == "find":
+        i = 1
+        symlink_mode = "P"
+        start_tokens: list[dict[str, Any]] = []
+        while i < len(tokens):
+            v = tokens[i]["value"]
+            if re.match(r"^-[HLPEXsx]+$", v) is not None:
+                for flag_ch in v[1:]:
+                    if flag_ch in ("L", "H", "P"):
+                        symlink_mode = flag_ch
+                i += 1
+                continue
+            if re.match(r"^-O[0-3]$", v) is not None:
+                i += 1
+                continue
+            if v == "-D" and i + 1 < len(tokens):
+                i += 2
+                continue
+            if v == "-f" and i + 1 < len(tokens):
+                start_tokens.append(tokens[i + 1])
+                i += 2
+                continue
+            if not tokens[i]["quoted"] and v == "--":
+                i += 1
+                break
+            break
+
+        while i < len(tokens):
+            tok = tokens[i]
+            v = tok["value"]
+            if v.startswith("-") or v in ("(", "!"):
+                break
+            start_tokens.append(tok)
+            i += 1
+
+        has_explicit_delete = False
+        has_any_rm_or_unlink = False
+        has_follow_predicate = False
+        k = i
+        while k < len(tokens):
+            kv = tokens[k]["value"]
+            if kv == "-follow":
+                has_follow_predicate = True
+                k += 1
+                continue
+            if kv == "-delete":
+                has_explicit_delete = True
+                k += 1
+                continue
+            if kv in ("-exec", "-execdir", "-ok", "-okdir"):
+                clause_tokens: list[dict[str, Any]] = []
+                m = k + 1
+                while m < len(tokens):
+                    mv = tokens[m]["value"]
+                    if mv == ";" or (mv == "+" and m > k + 1 and tokens[m - 1]["value"] == "{}"):
+                        break
+                    clause_tokens.append(tokens[m])
+                    m += 1
+                if _is_rm_token_list_recursive(clause_tokens, False):
+                    has_explicit_delete = True
+                elif _is_rm_or_unlink_token_list(clause_tokens):
+                    has_any_rm_or_unlink = True
+                nested_exec = _extract_nested_shell_eval_command(
+                    _strip_leading_command_wrappers(clause_tokens), "bash"
+                )
+                if nested_exec is not None:
+                    n_cmd, n_sh = nested_exec
+                    sub_stripped = _strip_shell_heredocs_and_comments(n_cmd, n_sh)
+                    sub_segs = _split_shell_command_segments(sub_stripped, n_sh)
+                    for s in sub_segs:
+                        sub_toks = _tokenize_shell_segment(s, n_sh)
+                        if _is_rm_token_list_recursive(sub_toks, False):
+                            has_explicit_delete = True
+                        elif _is_rm_or_unlink_token_list(sub_toks):
+                            has_any_rm_or_unlink = True
+                k = m + 1
+                continue
+            k += 1
+
+        cand_specs: list[dict[str, Any]] = (
+            [
+                {
+                    "raw_target": ".",
+                    "raw_token": ".",
+                    "cwd": effective_base_cwd,
+                    "is_literal_path": True,
+                    "normalize_backslashes": False,
+                }
+            ]
+            if not start_tokens
+            else [
+                {
+                    "raw_target": st_tok["value"],
+                    "raw_token": st_tok["raw"],
+                    "cwd": effective_base_cwd,
+                    "is_literal_path": bool(st_tok["single_quoted"]),
+                    "normalize_backslashes": pwsh,
+                }
+                for st_tok in start_tokens
+            ]
+        )
+
+        deref_enabled = symlink_mode != "P" or has_follow_predicate
+        if has_explicit_delete or (has_any_rm_or_unlink and deref_enabled):
+            results.extend(cand_specs)
+        elif has_any_rm_or_unlink:
+            for spec in cand_specs:
+                trimmed_raw = str(spec["raw_target"]).strip()
+                has_trailing_sep = len(trimmed_raw) > 1 and trimmed_raw.endswith(("/", "\\"))
+                if has_trailing_sep:
+                    results.append(spec)
+                    continue
+                expanded_paths = _expand_target_spec_against_cwd(
+                    spec["raw_target"],
+                    spec["cwd"],
+                    is_literal_path=spec["is_literal_path"],
+                    raw_token=spec["raw_token"],
+                    shell=shell,
+                    normalize_backslashes=spec["normalize_backslashes"],
+                )
+                traverses_symlink = False
+                for ep in expanded_paths:
+                    if _find_intermediate_symlink_under_base(ep, spec["cwd"]) is not None:
+                        traverses_symlink = True
+                        break
+                    try:
+                        ep_st = os.lstat(ep)
+                        if _is_stat_symlink_or_junction(ep, ep_st):
+                            traverses_symlink = True
+                            break
+                    except OSError:
+                        pass
+                if traverses_symlink:
+                    results.append(spec)
+        return results
+
+    if first_bin == "git":
+        i = 1
+        effective_cwd = effective_base_cwd
+        while i < len(tokens):
+            tok = tokens[i]
+            val = tok["value"]
+            if val == "-C" and i + 1 < len(tokens):
+                effective_cwd = _resolve_shell_dir_change(
+                    tokens[i + 1]["value"],
+                    tokens[i + 1]["raw"],
+                    effective_cwd,
+                    pwsh,
+                    bool(tokens[i + 1]["single_quoted"]),
+                )
+                i += 2
+                continue
+            if val.startswith("-C") and not val.startswith("--") and len(val) > 2:
+                effective_cwd = _resolve_shell_dir_change(
+                    val[2:],
+                    _slice_raw_token_after_prefix(tok, "-C"),
+                    effective_cwd,
+                    pwsh,
+                    bool(tok["single_quoted"]),
+                )
+                i += 1
+                continue
+            if val in ("-c", "--git-dir", "--work-tree", "--namespace"):
+                i += 2
+                continue
+            if val.startswith("-"):
+                i += 1
+                continue
+            break
+        if i + 1 < len(tokens) and tokens[i]["value"] == "worktree" and tokens[i + 1]["value"] == "remove":
+            end_of_flags = False
+            for j in range(i + 2, len(tokens)):
+                tok = tokens[j]
+                if not end_of_flags and not tok["quoted"] and tok["value"] == "--":
+                    end_of_flags = True
+                    continue
+                if not end_of_flags and tok["value"].startswith("-"):
+                    continue
+                results.append(
+                    {
+                        "raw_target": tok["value"],
+                        "raw_token": tok["raw"],
+                        "cwd": effective_cwd,
+                        "is_literal_path": bool(tok["single_quoted"]),
+                        "normalize_backslashes": pwsh,
+                    }
+                )
+        return results
+
+    if first_bin in ("remove-item", "ri", "rd", "rmdir", "del", "erase"):
+        is_recursive = False
+        slash_flag_used = False
+        cand_tokens = []
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            val = tok["value"]
+            lower = val.lower()
+            flag_base = lower[: lower.find(":")] if ":" in lower else lower
+
+            if re.match(r"^/(?:s/q|q/s|s)$", val, flags=re.IGNORECASE):
+                is_recursive = True
+                slash_flag_used = True
+                i += 1
+                continue
+            if flag_base == "-recurse" or lower in ("-r", "-rec"):
+                is_recursive = not lower.endswith(":$false")
+                i += 1
+                continue
+            if lower == "/q":
+                slash_flag_used = True
+                i += 1
+                continue
+            if flag_base in _PWSH_NON_RECURSIVE_LONG_FLAGS or lower == "-f":
+                i += 1
+                continue
+            if flag_base in pwsh_path_flags:
+                if ":" not in lower and i + 1 < len(tokens):
+                    cand_tokens.append(tokens[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if flag_base in pwsh_value_flags:
+                i += 1 if ":" in lower else 2
+                continue
+            if val.startswith("-") or re.match(r"^/[a-z](?:/[a-z])*$", val, flags=re.IGNORECASE):
+                i += 1
+                continue
+            cand_tokens.append(tok)
+            i += 1
+
+        if is_recursive:
+            for ct in cand_tokens:
+                win_raw_target = (
+                    (ct["raw"][1:-1] if ct["quoted"] and len(ct["raw"]) >= 2 else ct["raw"])
+                    if (not pwsh and slash_flag_used and not ct["single_quoted"])
+                    else ct["value"]
+                )
+                results.append(
+                    {
+                        "raw_target": win_raw_target,
+                        "raw_token": None if (not pwsh and slash_flag_used) else ct["raw"],
+                        "cwd": effective_base_cwd,
+                        "is_literal_path": bool(ct["single_quoted"]),
+                        "normalize_backslashes": pwsh or slash_flag_used,
+                    }
+                )
+        return results
+
+    return results
+
+
+def _try_extract_directory_change_from_segment(
+    tokens: list[dict[str, Any]],
+    current_cwd: str,
+    dir_stack: list[str],
+    prev_cwd: str | None,
+    pwsh: bool,
+) -> tuple[str, str | None] | None:
+    if not tokens:
+        return None
+    if not tokens[0]["quoted"] and _SHELL_ENV_ASSIGN_RE.match(tokens[0]["value"]):
+        return None
+    first_bin = _normalize_binary_name(tokens[0]["value"])
+    if first_bin in ("popd", "pop-location"):
+        popped = dir_stack.pop() if dir_stack else current_cwd
+        return popped, current_cwd
+    is_pushd = first_bin in ("pushd", "push-location")
+    if not is_pushd and first_bin not in ("cd", "chdir", "set-location", "sl"):
+        return None
+
+    dir_tok: dict[str, Any] | None = None
+    end_flags = False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        v: str = tok["value"]
+        lower = v.lower()
+        if not end_flags:
+            if not tok["quoted"] and v == "--":
+                end_flags = True
+                i += 1
+                continue
+            if lower in ("-path", "-literalpath", "-lp"):
+                if i + 1 < len(tokens):
+                    dir_tok = tokens[i + 1]
+                break
+            if lower.startswith(("-path:", "-literalpath:", "-lp:")):
+                colon_idx = v.find(":")
+                pref = v[: colon_idx + 1]
+                dir_tok = {
+                    "value": v[colon_idx + 1 :],
+                    "raw": _slice_raw_token_after_prefix(tok, pref),
+                    "quoted": tok["quoted"],
+                    "single_quoted": tok["single_quoted"],
+                }
+                break
+            if lower == "-stackname":
+                i += 2
+                continue
+            if lower.startswith("-stackname:") or lower == "-passthru" or re.match(r"^-[LPpe@]+$", v):
+                i += 1
+                continue
+            if v == "-":
+                dir_tok = tok
+                break
+            if v.startswith("-"):
+                i += 1
+                continue
+        dir_tok = tok
+        break
+
+    if dir_tok is None:
+        if first_bin == "cd":
+            return os.path.expanduser("~"), current_cwd
+        if is_pushd:
+            if pwsh or first_bin == "push-location":
+                dir_stack.append(current_cwd)
+                return current_cwd, current_cwd
+            if dir_stack:
+                swapped = dir_stack.pop()
+                dir_stack.append(current_cwd)
+                return swapped, current_cwd
+        return current_cwd, prev_cwd
+
+    if dir_tok["value"] == "-" and not dir_tok["quoted"]:
+        target = prev_cwd if prev_cwd is not None else current_cwd
+        if is_pushd:
+            dir_stack.append(current_cwd)
+        return target, current_cwd
+
+    next_cwd = _resolve_shell_dir_change(
+        dir_tok["value"],
+        dir_tok["raw"],
+        current_cwd,
+        pwsh,
+        bool(dir_tok["single_quoted"]),
+    )
+    if is_pushd:
+        dir_stack.append(current_cwd)
+    return next_cwd, current_cwd
+
+
+def _collect_command_delete_targets(
+    command: str,
+    base_cwd: str,
+    shell: str,
+    depth: int = 0,
+    initial_state: dict[str, Any] | None = None,
+    scan_state: dict[str, bool] | None = None,
+) -> list[str]:
+    if not isinstance(command, str) or not command.strip() or depth > 6:
+        return []
+    pwsh = _is_powershell_dialect(shell)
+    stripped = _strip_shell_heredocs_and_comments(command, shell)
+    items = _parse_shell_command_items(stripped, shell)
+    collected: list[str] = []
+    current_cwd: str = str(initial_state["cwd"]) if initial_state is not None else base_cwd
+    prev_cwd: str | None = initial_state["prev_cwd"] if initial_state is not None else None
+    dir_stack: list[str] = list(initial_state["dir_stack"]) if initial_state is not None else []
+    scope_stack: list[tuple[str, str | None, list[str]]] = []
+
+    for item in items:
+        itype = item["type"]
+        if itype == "enter_subshell":
+            scope_stack.append((current_cwd, prev_cwd, list(dir_stack)))
+            continue
+        if itype == "exit_subshell":
+            if scope_stack:
+                current_cwd, prev_cwd, dir_stack = scope_stack.pop()
+            continue
+        if itype == "subst":
+            collected.extend(
+                _collect_command_delete_targets(
+                    item["script"],
+                    current_cwd,
+                    shell,
+                    depth + 1,
+                    {"cwd": current_cwd, "prev_cwd": prev_cwd, "dir_stack": list(dir_stack)},
+                    scan_state,
+                )
+            )
+            continue
+
+        tokens = _tokenize_shell_segment(item["segment"], shell)
+        if not tokens:
+            continue
+
+        cd_res = _try_extract_directory_change_from_segment(tokens, current_cwd, dir_stack, prev_cwd, pwsh)
+        if cd_res is not None:
+            current_cwd, prev_cwd = cd_res
+            continue
+
+        unwrapped, wrapped_cwd = _unwrap_leading_command_wrappers(tokens, current_cwd, pwsh)
+        cmd_cwd = wrapped_cwd if wrapped_cwd is not None else current_cwd
+        if not unwrapped:
+            continue
+
+        nested = _extract_nested_shell_eval_command(unwrapped, shell)
+        if nested is not None:
+            nested_cmd, nested_shell = nested
+            collected.extend(
+                _collect_command_delete_targets(nested_cmd, cmd_cwd, nested_shell, depth + 1, None, scan_state)
+            )
+            continue
+
+        specs = _extract_recursive_delete_targets_from_tokens(tokens, current_cwd, shell)
+        for spec in specs:
+            collected.extend(
+                _expand_target_spec_against_cwd(
+                    spec["raw_target"],
+                    spec["cwd"],
+                    is_literal_path=spec["is_literal_path"],
+                    raw_token=spec["raw_token"],
+                    shell=shell,
+                    normalize_backslashes=spec["normalize_backslashes"],
+                    scan_state=scan_state,
+                )
+            )
+    return collected
+
+
+def _is_stat_symlink_or_junction(path_str: str, st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(hasattr(os.path, "isjunction") and os.path.isjunction(path_str))
+
+
+def _split_abs_path_root_and_parts(abs_path: str) -> tuple[str, list[str]]:
+    drive, tail = os.path.splitdrive(abs_path)
+    sep_prefix = os.sep if tail.startswith((os.sep, "/")) else ""
+    root = f"{drive}{sep_prefix}" or os.sep
+    parts = [p for p in tail.split(os.sep) if p]
+    return root, parts
+
+
+def _find_intermediate_symlink_under_base(
+    target_path: str, base_cwd: str, scan_state: dict[str, bool] | None = None
+) -> str | None:
+    abs_base = os.path.abspath(base_cwd)
+    abs_target = os.path.abspath(target_path)
+    base_root, base_parts = _split_abs_path_root_and_parts(abs_base)
+    target_root, target_parts = _split_abs_path_root_and_parts(abs_target)
+
+    if len(target_parts) <= 1:
+        return None
+
+    common_len = 0
+    if base_root.lower() == target_root.lower():
+        while (
+            common_len < len(base_parts)
+            and common_len < len(target_parts)
+            and base_parts[common_len] == target_parts[common_len]
+        ):
+            common_len += 1
+
+    start_idx = common_len if common_len > 0 else 1
+    if start_idx > len(target_parts) - 2:
+        return None
+
+    cursor = target_root
+    for part in target_parts[:start_idx]:
+        cursor = os.path.join(cursor, part)
+
+    for part in target_parts[start_idx : len(target_parts) - 1]:
+        cursor = os.path.join(cursor, part)
+        try:
+            st = os.lstat(cursor)
+        except PermissionError:
+            if scan_state is not None:
+                scan_state["truncated_scan"] = True
+            return None
+        except OSError:
+            return None
+        if _is_stat_symlink_or_junction(cursor, st):
+            return cursor
+    return None
+
+
+def _coerce_str_pathlike(val: Any, label: str) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, os.PathLike):
+        fsp = os.fspath(val)
+        if isinstance(fsp, str):
+            return fsp
+        raise TypeError(f"[inspect_recursive_delete_symlinks] {label} must resolve to str, not bytes.")
+    raise TypeError(f"[inspect_recursive_delete_symlinks] {label} must be str or os.PathLike.")
+
+
+def inspect_recursive_delete_symlinks(
+    command_or_paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    options: Mapping[str, Any] | None = None,
+    *,
+    cwd: str | os.PathLike[str] | None = _UNSET,  # type: ignore[assignment]
+    shell: Any = _UNSET,
+    max_depth: Any = _UNSET,
+    max_entries: Any = _UNSET,
+) -> dict[str, Any]:
+    """
+    Inspect recursive delete commands (`rm -rf`, `find ... -delete`, `git worktree remove`,
+    PowerShell `Remove-Item -Recurse`) or explicit path iterables via a bounded
+    breadth-first `lstat` scan that never follows symlinks or junctions.
+    """
+    opts = _normalize_archlang_options(options, "inspect_recursive_delete_symlinks")
+
+    resolved_max_depth = (
+        max_depth
+        if max_depth is not _UNSET
+        else opts.get("max_depth", opts.get("maxDepth", 6))
+    )
+    resolved_max_entries = (
+        max_entries
+        if max_entries is not _UNSET
+        else opts.get("max_entries", opts.get("maxEntries", 5000))
+    )
+
+    if isinstance(resolved_max_depth, bool) or not isinstance(resolved_max_depth, int) or resolved_max_depth < 0:
+        raise ValueError('[inspect_recursive_delete_symlinks] "max_depth" must be a non-negative integer.')
+    if isinstance(resolved_max_entries, bool) or not isinstance(resolved_max_entries, int) or resolved_max_entries < 1:
+        raise ValueError('[inspect_recursive_delete_symlinks] "max_entries" must be an integer >= 1.')
+
+    raw_cwd = cwd if cwd is not _UNSET else opts.get("cwd")
+    if raw_cwd is None:
+        base_cwd = os.getcwd()
+    else:
+        cwd_str = _coerce_str_pathlike(raw_cwd, '"cwd"')
+        base_cwd = os.path.abspath(cwd_str) if cwd_str.strip() else os.getcwd()
+
+    raw_shell = shell if shell is not _UNSET else opts.get("shell", "bash")
+    if raw_shell is not None and not isinstance(raw_shell, str):
+        raise TypeError('[inspect_recursive_delete_symlinks] "shell" must be a string.')
+    clean_shell = raw_shell.strip() if isinstance(raw_shell, str) and raw_shell.strip() else "bash"
+
+    scan_state: dict[str, bool] = {"truncated_scan": False}
+    candidate_paths: list[str] = []
+    if isinstance(command_or_paths, str):
+        candidate_paths = _collect_command_delete_targets(
+            command_or_paths, base_cwd, clean_shell, 0, None, scan_state
+        )
+    elif isinstance(command_or_paths, os.PathLike):
+        single_path = _coerce_str_pathlike(command_or_paths, '"command_or_paths"')
+        candidate_paths = _expand_target_spec_against_cwd(
+            single_path, base_cwd, is_literal_path=True, shell=clean_shell, scan_state=scan_state
+        )
+    elif isinstance(command_or_paths, (bytes, bytearray, Mapping, int, float, bool)):
+        raise TypeError(
+            '[inspect_recursive_delete_symlinks] "command_or_paths" must be str, os.PathLike, or an Iterable of paths.'
+        )
+    elif isinstance(command_or_paths, Iterable):
+        coerced_items = [
+            _coerce_str_pathlike(item, '"command_or_paths" element') for item in command_or_paths
+        ]
+        if isinstance(command_or_paths, (set, frozenset)):
+            coerced_items.sort()
+        for item_str in coerced_items:
+            candidate_paths.extend(
+                _expand_target_spec_against_cwd(
+                    item_str, base_cwd, is_literal_path=True, shell=clean_shell, scan_state=scan_state
+                )
+            )
+    else:
+        raise TypeError(
+            '[inspect_recursive_delete_symlinks] "command_or_paths" must be str, os.PathLike, or an Iterable of paths.'
+        )
+
+    seen_targets: set[str] = set()
+    targets_checked: list[str] = []
+    for p in candidate_paths:
+        if p not in seen_targets:
+            seen_targets.add(p)
+            targets_checked.append(p)
+
+    links_found: list[str] = []
+    seen_links: set[str] = set()
+
+    def record_link(link_path: str) -> None:
+        if link_path not in seen_links:
+            seen_links.add(link_path)
+            links_found.append(link_path)
+
+    queue: deque[tuple[str, int]] = deque()
+    entries_scanned = 0
+    truncated_scan = scan_state["truncated_scan"]
+
+    for target_path in targets_checked:
+        interm = _find_intermediate_symlink_under_base(target_path, base_cwd, scan_state)
+        if scan_state["truncated_scan"]:
+            truncated_scan = True
+        if interm is not None:
+            record_link(interm)
+            continue
+        if entries_scanned + len(queue) >= resolved_max_entries:
+            truncated_scan = True
+            continue
+        queue.append((target_path, 0))
+
+    while queue:
+        if entries_scanned >= resolved_max_entries:
+            truncated_scan = True
+            break
+
+        current_path, depth = queue.popleft()
+        try:
+            st = os.lstat(current_path)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            truncated_scan = True
+            continue
+        except OSError:
+            continue
+
+        entries_scanned += 1
+
+        if _is_stat_symlink_or_junction(current_path, st):
+            record_link(current_path)
+            continue
+
+        if stat.S_ISDIR(st.st_mode):
+            if depth >= resolved_max_depth:
+                try:
+                    with os.scandir(current_path) as it:
+                        if next(it, None) is not None:
+                            truncated_scan = True
+                except PermissionError:
+                    truncated_scan = True
+                except OSError:
+                    pass
+                continue
+
+            try:
+                children = sorted(os.listdir(current_path))
+            except PermissionError:
+                truncated_scan = True
+                continue
+            except OSError:
+                continue
+
+            if not children:
+                continue
+
+            for name in children:
+                if entries_scanned + len(queue) >= resolved_max_entries:
+                    truncated_scan = True
+                    break
+                queue.append((os.path.join(current_path, name), depth + 1))
+
+    safe = len(links_found) == 0
+    if safe:
+        return {
+            "safe": True,
+            "code": None,
+            "targets_checked": targets_checked,
+            "links_found": [],
+            "truncated_scan": truncated_scan,
+            "reason": None,
+            "corrective_prompt": None,
+        }
+
+    preview_links = ", ".join(links_found[:3])
+    reason = f"Detected {len(links_found)} symlink(s)/junction(s) within recursive delete target(s): {preview_links}."
+    corrective_prompt = (
+        f"Refusing recursive deletion because symlink(s) or junctions were found ({preview_links}), "
+        "which can traverse into and destroy external target directories (especially on Windows junctions "
+        "or trailing-slash paths). Unlink symlinks individually (`os.unlink`) before deleting directories."
+    )
+    return {
+        "safe": False,
+        "code": "RECURSIVE_DELETE_THROUGH_SYMLINK",
+        "targets_checked": targets_checked,
+        "links_found": links_found,
+        "truncated_scan": truncated_scan,
+        "reason": reason,
+        "corrective_prompt": corrective_prompt,
+    }
+
+
+def _evaluate_two_sum_charge(
+    used: int | float, delta: int | float, limit: int
+) -> tuple[bool, int | float, int | float, int | float]:
+    used_f = float(used)
+    delta_f = float(delta)
+    limit_f = float(limit)
+    s = used_f + delta_f
+    if math.isfinite(s):
+        v = s - used_f
+        err = (used_f - (s - v)) + (delta_f - v)
+    else:
+        err = 0.0
+
+    exceeded = (s > limit_f) or (s == limit_f and err > 0.0)
+    if exceeded:
+        if isinstance(used, int) and isinstance(delta, int) and (used + delta) > limit:
+            attempted: int | float = used + delta
+        elif s > limit_f:
+            attempted = s
+        else:
+            attempted = math.nextafter(limit_f, math.inf)
+        return True, used, 0, attempted
+
+    if isinstance(used, int) and isinstance(delta, int):
+        next_int = used + delta
+        return False, next_int, limit - next_int, next_int
+
+    next_used = s
+    if delta_f > 0.0 and next_used == used_f:
+        next_used = math.nextafter(used_f, math.inf)
+    remaining = max(0.0, limit_f - next_used)
+    return False, next_used, remaining, next_used
+
+
+class DeterministicStepMeter:
+    """
+    Deterministic, wall-clock-free pre-allocation step, output, and coordinate meter.
+    Charges step and output budgets strictly BEFORE allocating work and latches the first budget breach.
+    """
+
+    def __init__(
+        self,
+        *,
+        step_limit: int = 1_000_000,
+        output_limit: int = 100_000,
+        coordinate_limit: int | float = 33_554_432,
+    ) -> None:
+        if (
+            isinstance(step_limit, bool)
+            or not isinstance(step_limit, int)
+            or step_limit < 1
+            or step_limit > _MAX_SAFE_INTEGER
+        ):
+            raise ValueError('[DeterministicStepMeter] "step_limit" must be a positive safe integer.')
+        if (
+            isinstance(output_limit, bool)
+            or not isinstance(output_limit, int)
+            or output_limit < 1
+            or output_limit > _MAX_SAFE_INTEGER
+        ):
+            raise ValueError('[DeterministicStepMeter] "output_limit" must be a positive safe integer.')
+        if (
+            isinstance(coordinate_limit, bool)
+            or not isinstance(coordinate_limit, (int, float))
+            or not math.isfinite(coordinate_limit)
+            or coordinate_limit <= 0
+        ):
+            raise ValueError('[DeterministicStepMeter] "coordinate_limit" must be a positive finite number.')
+
+        self._step_limit: int = step_limit
+        self._output_limit: int = output_limit
+        self._coordinate_limit: int | float = coordinate_limit
+        self._steps_used: int | float = 0
+        self._output_used: int | float = 0
+        self._latched_step_diagnostic: dict[str, Any] | None = None
+        self._latched_output_diagnostic: dict[str, Any] | None = None
+        self._diagnostics: list[dict[str, Any]] = []
+        self._max_coordinate_diagnostics: int = 64
+        self._coordinate_diagnostics_count: int = 0
+
+    def charge_steps(self, count: int | float = 1, context: Any = None) -> dict[str, Any]:
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count) or count < 0:
+            raise ValueError('[DeterministicStepMeter.charge_steps] "count" must be a finite number >= 0.')
+        if self._latched_step_diagnostic is not None:
+            return {"ok": False, "diagnostic": dict(self._latched_step_diagnostic)}
+        exceeded, next_used, remaining, attempted = _evaluate_two_sum_charge(
+            self._steps_used, count, self._step_limit
+        )
+        if exceeded:
+            ctx_suffix = f" ({context})" if context is not None else ""
+            diag = {
+                "code": "E_STEP_LIMIT",
+                "limit": self._step_limit,
+                "attempted": attempted,
+                "context": context,
+                "message": f"Deterministic step budget exceeded{ctx_suffix}: attempted {attempted} > limit {self._step_limit}.",
+            }
+            self._latched_step_diagnostic = diag
+            self._diagnostics.append(dict(diag))
+            return {"ok": False, "diagnostic": dict(diag)}
+        self._steps_used = next_used
+        return {
+            "ok": True,
+            "diagnostic": None,
+            "remaining_steps": remaining,
+        }
+
+    def charge_output(self, cost: int | float = 1, context: Any = None) -> dict[str, Any]:
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+            raise ValueError('[DeterministicStepMeter.charge_output] "cost" must be a finite number >= 0.')
+        if self._latched_output_diagnostic is not None:
+            return {"ok": False, "diagnostic": dict(self._latched_output_diagnostic)}
+        exceeded, next_used, remaining, attempted = _evaluate_two_sum_charge(
+            self._output_used, cost, self._output_limit
+        )
+        if exceeded:
+            ctx_suffix = f" ({context})" if context is not None else ""
+            diag = {
+                "code": "E_DRAWING_LIMIT",
+                "limit": self._output_limit,
+                "attempted": attempted,
+                "context": context,
+                "message": f"Deterministic output budget exceeded{ctx_suffix}: attempted {attempted} > limit {self._output_limit}.",
+            }
+            self._latched_output_diagnostic = diag
+            self._diagnostics.append(dict(diag))
+            return {"ok": False, "diagnostic": dict(diag)}
+        self._output_used = next_used
+        return {
+            "ok": True,
+            "diagnostic": None,
+            "remaining_output": remaining,
+        }
+
+    def check_coordinate(self, value: Any, context: Any = None) -> dict[str, Any]:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or abs(value) > self._coordinate_limit
+        ):
+            ctx_suffix = f" ({context})" if context is not None else ""
+            diag = {
+                "code": "E_OUT_OF_RANGE",
+                "limit": self._coordinate_limit,
+                "value": value,
+                "context": context,
+                "message": f"Coordinate value {value} is non-finite or exceeds ±{self._coordinate_limit}{ctx_suffix}.",
+            }
+            if self._coordinate_diagnostics_count < self._max_coordinate_diagnostics:
+                self._diagnostics.append(dict(diag))
+                self._coordinate_diagnostics_count += 1
+            return {"ok": False, "diagnostic": diag}
+        return {"ok": True, "diagnostic": None}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": len(self._diagnostics) == 0,
+            "steps_used": self._steps_used,
+            "step_limit": self._step_limit,
+            "output_used": self._output_used,
+            "output_limit": self._output_limit,
+            "coordinate_limit": self._coordinate_limit,
+            "diagnostics": [dict(d) for d in self._diagnostics],
+        }
+
+
+def create_deterministic_step_meter(
+    options: Mapping[str, Any] | None = None,
+    *,
+    step_limit: Any = _UNSET,
+    output_limit: Any = _UNSET,
+    coordinate_limit: Any = _UNSET,
+) -> DeterministicStepMeter:
+    """Factory creating a `DeterministicStepMeter` with validated budgets."""
+    opts = _normalize_archlang_options(options, "create_deterministic_step_meter")
+
+    resolved_step = (
+        step_limit
+        if step_limit is not _UNSET
+        else opts.get("step_limit", opts.get("stepLimit", 1_000_000))
+    )
+    resolved_output = (
+        output_limit
+        if output_limit is not _UNSET
+        else opts.get("output_limit", opts.get("outputLimit", 100_000))
+    )
+    resolved_coord = (
+        coordinate_limit
+        if coordinate_limit is not _UNSET
+        else opts.get("coordinate_limit", opts.get("coordinateLimit", 33_554_432))
+    )
+
+    return DeterministicStepMeter(
+        step_limit=resolved_step,
+        output_limit=resolved_output,
+        coordinate_limit=resolved_coord,
+    )
+
+
+# ============================================================================
+# Roomsmith Architectural Pattern Harvest (MIT: Rumeasiyan/roomsmith)
+# Pattern 1: Spatial Room Grounding, Polygon Containment & Camera Prompt Compiler
+# Pattern 2: Structural k-of-N Axes Diversity Matrix Gate
+# Pattern 3: Pilot-First & Spend-Ceiling Batch Render Gate + Dry-Run Preflight
+# ============================================================================
+
+SPATIAL_GROUNDING_DEFAULTS = MappingProxyType(
+    {
+        "min_wall_run": 0.05,
+        "wall_proximity_tol": 0.12,
+        "tight_room_threshold": 4.0,
+        "boundary_tol": 0.01,
+        "collision_tol": 0.02,
+    }
+)
+
+DEFAULT_STRUCTURAL_DESIGN_AXES: tuple[str, ...] = (
+    "plan",
+    "ceiling",
+    "floor",
+    "seating",
+    "storage",
+    "lighting",
+    "programme",
+)
+
+VALID_BATCH_RENDER_GATES: tuple[str, ...] = (
+    "brief",
+    "room-model",
+    "direction-set",
+    "pilot",
+    "spend",
+    "report",
+)
+
+BATCH_RENDER_GATE_CODES = MappingProxyType(
+    {
+        "ROOM_MODEL_UNAPPROVED": "ROOM_MODEL_UNAPPROVED",
+        "PILOT_UNAPPROVED": "PILOT_UNAPPROVED",
+        "SPEND_GATE_UNAPPROVED": "SPEND_GATE_UNAPPROVED",
+        "SPEND_CEILING_EXCEEDED": "SPEND_CEILING_EXCEEDED",
+        "CONSECUTIVE_FAILURES_ABORT": "CONSECUTIVE_FAILURES_ABORT",
+        "MISSING_VIEW_CAMERA": "MISSING_VIEW_CAMERA",
+        "MISSING_ORIENTATION_VECTORS": "MISSING_ORIENTATION_VECTORS",
+        "MISSING_REFERENCE_DRAWING": "MISSING_REFERENCE_DRAWING",
+        "SHELL_DRAWING_FALLBACK": "SHELL_DRAWING_FALLBACK",
+        "MISSING_REFERENCE_PHOTO": "MISSING_REFERENCE_PHOTO",
+        "UNCONFIRMED_DIMENSIONS": "UNCONFIRMED_DIMENSIONS",
+    }
+)
+
+
+def _clean_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else float(val)
+
+
+def _require_strict_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite number (got {val!r}).")
+    return float(val)
+
+
+def _require_strict_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite integer (got {val!r}).")
+    if isinstance(val, float) and not val.is_integer():
+        raise ValueError(f"{label} must be an integer without fractional part (got {val!r}).")
+    return int(val)
+
+
+def _require_strict_bool(val: Any, label: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{label} must be a boolean (got {val!r}).")
+    return val
+
+
+def _require_non_empty_str(val: Any, label: str) -> str:
+    if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{label} must be a non-empty string (got {val!r}).")
+    return val.strip()
+
+
+def _parse_point2d(val: Any, label: str) -> tuple[float, float]:
+    if isinstance(val, Mapping):
+        if "x" not in val or "y" not in val:
+            raise ValueError(f"{label} mapping must contain 'x' and 'y'.")
+        return (
+            _clean_zero(_require_strict_float(val["x"], f"{label}.x")),
+            _clean_zero(_require_strict_float(val["y"], f"{label}.y")),
+        )
+    if (
+        isinstance(val, Sequence)
+        and not isinstance(val, (str, bytes, bytearray))
+        and len(val) == 2
+    ):
+        return (
+            _clean_zero(_require_strict_float(val[0], f"{label}[0]")),
+            _clean_zero(_require_strict_float(val[1], f"{label}[1]")),
+        )
+    raise ValueError(f"{label} must be a 2D [x, y] coordinate pair (got {val!r}).")
+
+
+def _dual_get(mapping: Mapping[str, Any], snake: str, camel: str, default: Any = None) -> Any:
+    if snake in mapping:
+        return mapping[snake]
+    if camel in mapping:
+        return mapping[camel]
+    return default
+
+
+def _point_to_segment_closest(
+    px: float,
+    py: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> tuple[float, float, float]:
+    """Return `(closest_x, closest_y, distance)` from point `(px, py)` to segment `[(x0,y0), (x1,y1)]`."""
+    dx = x1 - x0
+    dy = y1 - y0
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-18:
+        return (x0, y0, math.hypot(px - x0, py - y0))
+    t = ((px - x0) * dx + (py - y0) * dy) / len_sq
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    cx = x0 + t * dx
+    cy = y0 + t * dy
+    return (cx, cy, math.hypot(px - cx, py - cy))
+
+
+def _segments_intersect_any(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+    eps: float = 1e-9,
+) -> bool:
+    """Return True if closed segments `[a0, a1]` and `[b0, b1]` intersect or colinearly overlap."""
+    ax0, ay0 = a0
+    ax1, ay1 = a1
+    bx0, by0 = b0
+    bx1, by1 = b1
+
+    if (
+        max(ax0, ax1) < min(bx0, bx1) - eps
+        or max(bx0, bx1) < min(ax0, ax1) - eps
+        or max(ay0, ay1) < min(by0, by1) - eps
+        or max(by0, by1) < min(ay0, ay1) - eps
+    ):
+        return False
+
+    def cross(ox: float, oy: float, px: float, py: float, qx: float, qy: float) -> float:
+        return (px - ox) * (qy - oy) - (py - oy) * (qx - ox)
+
+    def on_seg(ox: float, oy: float, px: float, py: float, qx: float, qy: float) -> bool:
+        return (
+            min(ox, px) - eps <= qx <= max(ox, px) + eps
+            and min(oy, py) - eps <= qy <= max(oy, py) + eps
+        )
+
+    d1 = cross(ax0, ay0, ax1, ay1, bx0, by0)
+    d2 = cross(ax0, ay0, ax1, ay1, bx1, by1)
+    d3 = cross(bx0, by0, bx1, by1, ax0, ay0)
+    d4 = cross(bx0, by0, bx1, by1, ax1, ay1)
+
+    if ((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps)) and (
+        (d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps)
+    ):
+        return True
+    if abs(d1) <= eps and on_seg(ax0, ay0, ax1, ay1, bx0, by0):
+        return True
+    if abs(d2) <= eps and on_seg(ax0, ay0, ax1, ay1, bx1, by1):
+        return True
+    if abs(d3) <= eps and on_seg(bx0, by0, bx1, by1, ax0, ay0):
+        return True
+    if abs(d4) <= eps and on_seg(bx0, by0, bx1, by1, ax1, ay1):
+        return True
+    return False
+
+
+def _segment_transverse_intersection_t(
+    a0: tuple[float, float],
+    a1: tuple[float, float],
+    b0: tuple[float, float],
+    b1: tuple[float, float],
+    eps: float = 1e-9,
+) -> float | None:
+    """
+    If segment `a0 -> a1` transversely intersects segment `b0 -> b1` at parameter
+    `t in [0, 1]` and `u in [0, 1]`, return `t`; return `None` if parallel/disjoint.
+    """
+    rx = a1[0] - a0[0]
+    ry = a1[1] - a0[1]
+    sx = b1[0] - b0[0]
+    sy = b1[1] - b0[1]
+    denom = rx * sy - ry * sx
+    if abs(denom) <= eps:
+        return None
+    qpx = b0[0] - a0[0]
+    qpy = b0[1] - a0[1]
+    t = (qpx * sy - qpy * sx) / denom
+    u = (qpx * ry - qpy * rx) / denom
+    if -eps <= t <= 1.0 + eps and -eps <= u <= 1.0 + eps:
+        return max(0.0, min(1.0, t))
+    return None
+
+
+def _build_points_from_shape(config: Mapping[str, Any], raw_shape: Any) -> list[tuple[float, float]]:
+    shape_obj: Mapping[str, Any] = raw_shape if isinstance(raw_shape, Mapping) else {}
+    shape_kind_raw = (
+        raw_shape
+        if isinstance(raw_shape, str)
+        else shape_obj.get("type", shape_obj.get("kind", ""))
+    )
+    shape_kind = _require_non_empty_str(shape_kind_raw, "shape").lower()
+
+    def lookup(keys: Sequence[str], default: Any = None) -> Any:
+        for k in keys:
+            if k in shape_obj and shape_obj[k] is not None:
+                return shape_obj[k]
+            if k in config and config[k] is not None:
+                return config[k]
+        return default
+
+    if shape_kind == "polygon":
+        pts_raw = lookup(("points", "vertices"))
+        if not isinstance(pts_raw, Sequence) or isinstance(pts_raw, (str, bytes, bytearray)):
+            raise ValueError("shape='polygon' requires 'points' or 'vertices' array.")
+        return [_parse_point2d(pt, f"points[{idx}]") for idx, pt in enumerate(pts_raw)]
+
+    if shape_kind == "rectangle":
+        raw_w = lookup(("width", "w", "across"))
+        raw_d = lookup(("depth", "length", "d", "l", "along"))
+        w = _require_strict_float(raw_w, "width")
+        d = _require_strict_float(raw_d, "depth")
+        if w <= 1e-6 or d <= 1e-6:
+            raise ValueError("Rectangle width and depth must be > 0.")
+        return [(0.0, 0.0), (w, 0.0), (w, d), (0.0, d)]
+
+    if shape_kind == "rectangle_with_alcove":
+        pts_override = lookup(("points", "vertices"))
+        if pts_override is not None:
+            if not isinstance(pts_override, Sequence) or isinstance(pts_override, (str, bytes, bytearray)):
+                raise ValueError("'points'/'vertices' must be an array of 2D points.")
+            return [_parse_point2d(pt, f"points[{idx}]") for idx, pt in enumerate(pts_override)]
+        raw_w = lookup(("width", "w", "across"))
+        raw_d = lookup(("depth", "length", "d", "l", "along"))
+        w = _require_strict_float(raw_w, "width")
+        d = _require_strict_float(raw_d, "depth")
+        if w <= 1e-6 or d <= 1e-6:
+            raise ValueError("Room width and depth must be > 0.")
+
+        raw_cw = lookup(("chimney_width", "chimneyWidth"))
+        raw_cd = lookup(("chimney_depth", "chimneyDepth"))
+        if raw_cw is not None or raw_cd is not None:
+            cw = _require_strict_float(raw_cw, "chimney_width")
+            cd = _require_strict_float(raw_cd, "chimney_depth")
+            if cw <= 1e-6 or cw >= w - 1e-6 or cd <= 1e-6 or cd >= d - 1e-6:
+                raise ValueError("Chimney projection dimensions must fit strictly inside room width and depth.")
+            raw_co = lookup(("chimney_offset", "chimneyOffset"), (w - cw) / 2.0)
+            co = _require_strict_float(raw_co, "chimney_offset")
+            if co < -1e-6 or co + cw > w + 1e-6:
+                raise ValueError("chimney_offset places chimney outside room width.")
+            pts: list[tuple[float, float]] = [(0.0, 0.0), (w, 0.0), (w, d)]
+            if co + cw < w - 1e-6:
+                pts.append((co + cw, d))
+            pts.append((min(w, co + cw), d - cd))
+            pts.append((max(0.0, co), d - cd))
+            if co > 1e-6:
+                pts.append((co, d))
+                pts.append((0.0, d))
+            return pts
+
+        raw_aw = lookup(("alcove_width", "alcoveWidth"))
+        raw_ad = lookup(("alcove_depth", "alcoveDepth"))
+        aw = _require_strict_float(raw_aw, "alcove_width")
+        ad = _require_strict_float(raw_ad, "alcove_depth")
+        if aw <= 1e-6 or aw > w + 1e-6 or ad <= 1e-6:
+            raise ValueError("Alcove width and depth must be positive and fit within room width.")
+        raw_ao = lookup(("alcove_offset", "alcoveOffset"), (w - aw) / 2.0)
+        ao = _require_strict_float(raw_ao, "alcove_offset")
+        if ao < -1e-6 or ao + aw > w + 1e-6:
+            raise ValueError("alcove_offset places alcove outside room width.")
+        pts = [(0.0, 0.0), (w, 0.0)]
+        if ao + aw < w - 1e-6:
+            pts.append((w, d))
+            pts.append((ao + aw, d))
+        pts.append((min(w, ao + aw), d + ad))
+        pts.append((max(0.0, ao), d + ad))
+        if ao > 1e-6:
+            pts.append((ao, d))
+            pts.append((0.0, d))
+        return pts
+
+    raise ValueError(f"Unsupported room shape {shape_kind!r}.")
+
+
+def compile_spatial_room_model(config: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Compile and validate a right-handed 2D floor-plan polygon room model with
+    interior wall normals, openings, surface features, solid-wall tracking, and
+    scale classifications.
+    """
+    if not isinstance(config, Mapping):
+        raise ValueError("compile_spatial_room_model config must be a mapping.")
+
+    raw_name = config.get("name", "Room")
+    if raw_name is None:
+        name = "Room"
+    else:
+        name = _require_non_empty_str(raw_name, "name")
+
+    raw_units = config.get("units", "m")
+    units = "m" if raw_units is None else _require_non_empty_str(raw_units, "units")
+
+    raw_ch = _dual_get(config, "ceiling_height", "ceilingHeight", 2.7)
+    ceiling_height = _require_strict_float(2.7 if raw_ch is None else raw_ch, "ceiling_height")
+    if ceiling_height <= 0.0:
+        raise ValueError(f"ceiling_height must be > 0 (got {ceiling_height}).")
+
+    raw_confirmed = config.get("confirmed", False)
+    confirmed = False if raw_confirmed is None else _require_strict_bool(raw_confirmed, "confirmed")
+
+    raw_wall_names = _dual_get(config, "wall_names", "wallNames", {})
+    if raw_wall_names is not None and not isinstance(raw_wall_names, Mapping):
+        raise ValueError("wall_names must be a mapping.")
+    wall_names_map: Mapping[str, Any] = raw_wall_names or {}
+
+    raw_walls = config.get("walls")
+    raw_points = config.get("points", config.get("vertices"))
+    raw_shape = config.get("shape")
+
+    wall_specs: list[dict[str, Any]] = []
+    if raw_walls is not None:
+        if not isinstance(raw_walls, Sequence) or isinstance(raw_walls, (str, bytes, bytearray)):
+            raise ValueError("'walls' must be a sequence of wall definitions.")
+        if len(raw_walls) < 3:
+            raise ValueError("Room polygon requires at least 3 walls.")
+        seen_wall_ids: set[str] = set()
+        for idx, w_raw in enumerate(raw_walls):
+            if not isinstance(w_raw, Mapping):
+                raise ValueError(f"walls[{idx}] must be a mapping.")
+            w_id = _require_non_empty_str(w_raw.get("id", f"w{idx + 1}"), f"walls[{idx}].id")
+            if w_id in seen_wall_ids:
+                raise ValueError(f"Duplicate wall id {w_id!r}.")
+            seen_wall_ids.add(w_id)
+            p0 = _parse_point2d(w_raw.get("from", w_raw.get("p0")), f"walls[{idx}].from")
+            p1 = _parse_point2d(w_raw.get("to", w_raw.get("p1")), f"walls[{idx}].to")
+            w_name = w_raw.get("name")
+            w_role = w_raw.get("role")
+            wall_specs.append(
+                {
+                    "id": w_id,
+                    "name": _require_non_empty_str(w_name, f"walls[{idx}].name") if w_name is not None else None,
+                    "role": str(w_role).strip() if isinstance(w_role, str) else None,
+                    "p0": p0,
+                    "p1": p1,
+                }
+            )
+    else:
+        if raw_points is not None:
+            if not isinstance(raw_points, Sequence) or isinstance(raw_points, (str, bytes, bytearray)):
+                raise ValueError("'points'/'vertices' must be a sequence of [x, y] pairs.")
+            pts = [_parse_point2d(pt, f"points[{idx}]") for idx, pt in enumerate(raw_points)]
+        elif raw_shape is not None:
+            pts = _build_points_from_shape(config, raw_shape)
+        else:
+            raise ValueError("Room config must provide 'points', 'vertices', 'walls', or 'shape'.")
+
+        if len(pts) >= 2 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1e-9:
+            pts = pts[:-1]
+        if len(pts) < 3:
+            raise ValueError("Room polygon requires at least 3 distinct vertices.")
+        for idx, p0 in enumerate(pts):
+            p1 = pts[(idx + 1) % len(pts)]
+            wall_specs.append(
+                {
+                    "id": f"w{idx + 1}",
+                    "name": None,
+                    "role": None,
+                    "p0": p0,
+                    "p1": p1,
+                }
+            )
+
+    n_walls = len(wall_specs)
+    if n_walls < 3:
+        raise ValueError("Room polygon requires at least 3 walls.")
+
+    # Verify closed loop (<= 1e-4 continuity tolerance), snap micro-gaps so
+    # ray-casting has zero vertex-seam leaks, and enforce non-degenerate wall lengths
+    for idx, ws in enumerate(wall_specs):
+        p0 = ws["p0"]
+        p1 = ws["p1"]
+        raw_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if raw_len <= 1e-6:
+            raise ValueError(f"Wall {ws['id']!r} is degenerate (length={raw_len:.6g} <= 1e-6).")
+        next_ws = wall_specs[(idx + 1) % n_walls]
+        gap = math.hypot(p1[0] - next_ws["p0"][0], p1[1] - next_ws["p0"][1])
+        if gap > 1e-4:
+            raise ValueError(
+                f"Walls do not form a closed polygon: {ws['id']!r}.to={p1} != {next_ws['id']!r}.from={next_ws['p0']}."
+            )
+
+    for idx, ws in enumerate(wall_specs):
+        ws["p1"] = wall_specs[(idx + 1) % n_walls]["p0"]
+        seg_len = math.hypot(ws["p1"][0] - ws["p0"][0], ws["p1"][1] - ws["p0"][1])
+        if seg_len <= 1e-6:
+            raise ValueError(f"Wall {ws['id']!r} is degenerate (length={seg_len:.6g} <= 1e-6).")
+        ws["length"] = seg_len
+
+    # Signed shoelace area & winding
+    signed_area = 0.5 * sum(
+        ws["p0"][0] * ws["p1"][1] - ws["p1"][0] * ws["p0"][1] for ws in wall_specs
+    )
+    area = abs(signed_area)
+    if area <= 1e-6:
+        raise ValueError(f"Room polygon area must be > 1e-6 (got {area:.6g}).")
+    winding = "ccw" if signed_area > 0.0 else "cw"
+
+    # Reject self-intersecting non-adjacent edges and 180-degree collinear fold-backs
+    for i in range(n_walls):
+        wi = wall_specs[i]
+        ti_x = (wi["p1"][0] - wi["p0"][0]) / wi["length"]
+        ti_y = (wi["p1"][1] - wi["p0"][1]) / wi["length"]
+        nxt_idx = (i + 1) % n_walls
+        wn = wall_specs[nxt_idx]
+        tn_x = (wn["p1"][0] - wn["p0"][0]) / wn["length"]
+        tn_y = (wn["p1"][1] - wn["p0"][1]) / wn["length"]
+        if ti_x * tn_x + ti_y * tn_y <= -1.0 + 1e-8:
+            raise ValueError(f"Adjacent walls {wi['id']!r} and {wn['id']!r} fold back colinearly.")
+        for j in range(i + 1, n_walls):
+            if j == i + 1 or (i == 0 and j == n_walls - 1):
+                continue
+            wj = wall_specs[j]
+            if _segments_intersect_any(wi["p0"], wi["p1"], wj["p0"], wj["p1"]):
+                raise ValueError(
+                    f"Self-intersecting room polygon between non-adjacent walls {wi['id']!r} and {wj['id']!r}."
+                )
+
+    walls: list[dict[str, Any]] = []
+    wall_by_id: dict[str, dict[str, Any]] = {}
+    xs: list[float] = []
+    ys: list[float] = []
+
+    for ws in wall_specs:
+        w_id = ws["id"]
+        p0 = ws["p0"]
+        p1 = ws["p1"]
+        xs.extend((p0[0], p1[0]))
+        ys.extend((p0[1], p1[1]))
+        length = ws["length"]
+        tx = _clean_zero((p1[0] - p0[0]) / length)
+        ty = _clean_zero((p1[1] - p0[1]) / length)
+        if winding == "ccw":
+            nx, ny = _clean_zero(-ty), _clean_zero(tx)
+        else:
+            nx, ny = _clean_zero(ty), _clean_zero(-tx)
+
+        override = wall_names_map.get(w_id)
+        resolved_name = ws["name"] or w_id
+        resolved_role = ws["role"] or ""
+        if override is not None:
+            if isinstance(override, str):
+                resolved_name = _require_non_empty_str(override, f"wall_names[{w_id!r}]")
+            elif isinstance(override, Mapping):
+                if override.get("name") is not None:
+                    resolved_name = _require_non_empty_str(override["name"], f"wall_names[{w_id!r}].name")
+                if override.get("role") is not None:
+                    resolved_role = _require_non_empty_str(override["role"], f"wall_names[{w_id!r}].role")
+            else:
+                raise ValueError(f"wall_names[{w_id!r}] must be a string or mapping.")
+
+        wall_obj = {
+            "id": w_id,
+            "name": resolved_name,
+            "role": resolved_role,
+            "p0": [p0[0], p0[1]],
+            "p1": [p1[0], p1[1]],
+            "length": round(length, 9),
+            "tangent": [tx, ty],
+            "inward": [nx, ny],
+        }
+        walls.append(wall_obj)
+        wall_by_id[w_id] = wall_obj
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max_x - min_x
+    span_y = max_y - min_y
+
+    raw_kd = _dual_get(config, "key_dimensions", "keyDimensions")
+    if raw_kd is not None:
+        if not isinstance(raw_kd, Mapping):
+            raise ValueError("key_dimensions must be a mapping.")
+        across_val = raw_kd.get("across")
+        along_val = raw_kd.get("along")
+        dim_a = span_x if across_val is None else _require_strict_float(across_val, "key_dimensions.across")
+        dim_b = span_y if along_val is None else _require_strict_float(along_val, "key_dimensions.along")
+        if dim_a <= 0.0 or dim_b <= 0.0:
+            raise ValueError("key_dimensions values must be > 0.")
+    else:
+        dim_a, dim_b = span_x, span_y
+
+    narrow_dim = min(dim_a, dim_b)
+    long_dim = max(dim_a, dim_b)
+
+    # Validate & normalize openings
+    raw_openings = config.get("openings", ())
+    if raw_openings is None:
+        raw_openings = ()
+    if not isinstance(raw_openings, Sequence) or isinstance(raw_openings, (str, bytes, bytearray)):
+        raise ValueError("'openings' must be a sequence.")
+
+    openings: list[dict[str, Any]] = []
+    openings_by_wall: dict[str, list[dict[str, Any]]] = {}
+    for idx, op_raw in enumerate(raw_openings):
+        if not isinstance(op_raw, Mapping):
+            raise ValueError(f"openings[{idx}] must be a mapping.")
+        tag = _require_non_empty_str(op_raw.get("tag", op_raw.get("id")), f"openings[{idx}].tag")
+        op_type = _require_non_empty_str(op_raw.get("type"), f"openings[{idx}].type")
+        wall_id = _require_non_empty_str(op_raw.get("wall"), f"openings[{idx}].wall")
+        if wall_id not in wall_by_id:
+            raise ValueError(f"Opening {tag!r} references unknown wall ID {wall_id!r}.")
+        wall_len = wall_by_id[wall_id]["length"]
+
+        pos = _require_strict_float(op_raw.get("pos"), f"openings[{idx}].pos")
+        width = _require_strict_float(op_raw.get("width"), f"openings[{idx}].width")
+        if width <= 0.0:
+            raise ValueError(f"Opening {tag!r} width must be > 0 (got {width}).")
+
+        u_start = pos - width / 2.0
+        u_end = pos + width / 2.0
+        if u_start < -0.01 or u_end > wall_len + 0.01:
+            raise ValueError(
+                f"Opening {tag!r} span [{u_start:.3f}, {u_end:.3f}] exceeds wall {wall_id!r} length {wall_len:.3f}."
+            )
+
+        is_door_like = "door" in op_type.lower() or op_type.lower().startswith("arch")
+        default_sill = 0.0 if is_door_like else min(0.9, ceiling_height * 0.35)
+        default_head = min(2.1, ceiling_height)
+        if default_head <= default_sill:
+            default_sill = 0.0
+            default_head = ceiling_height
+
+        raw_sill = op_raw.get("sill")
+        raw_head = op_raw.get("head")
+        sill = default_sill if raw_sill is None else _require_strict_float(raw_sill, f"openings[{idx}].sill")
+        head = default_head if raw_head is None else _require_strict_float(raw_head, f"openings[{idx}].head")
+        if sill < 0.0 or head <= sill or head > ceiling_height + 0.01:
+            raise ValueError(
+                f"Opening {tag!r} vertical bounds invalid (sill={sill}, head={head}, ceiling={ceiling_height})."
+            )
+
+        for prev in openings_by_wall.get(wall_id, ()):
+            if abs(pos - prev["pos"]) < (width + prev["width"]) / 2.0 - 0.01:
+                raise ValueError(
+                    f"Openings {prev['tag']!r} and {tag!r} overlap on wall {wall_id!r}."
+                )
+
+        desc_raw = op_raw.get("desc", "")
+        if desc_raw is not None and not isinstance(desc_raw, str):
+            raise ValueError(f"openings[{idx}].desc must be a string.")
+        norm_op = {
+            "tag": tag,
+            "type": op_type,
+            "wall": wall_id,
+            "pos": pos,
+            "width": width,
+            "sill": sill,
+            "head": head,
+            "desc": (desc_raw or "").strip(),
+        }
+        openings.append(norm_op)
+        openings_by_wall.setdefault(wall_id, []).append(norm_op)
+
+    # Validate & normalize surface features
+    raw_features = config.get("features", ())
+    if raw_features is None:
+        raw_features = ()
+    if not isinstance(raw_features, Sequence) or isinstance(raw_features, (str, bytes, bytearray)):
+        raise ValueError("'features' must be a sequence.")
+
+    features: list[dict[str, Any]] = []
+    for idx, ft_raw in enumerate(raw_features):
+        if not isinstance(ft_raw, Mapping):
+            raise ValueError(f"features[{idx}] must be a mapping.")
+        tag = _require_non_empty_str(ft_raw.get("tag", ft_raw.get("id")), f"features[{idx}].tag")
+        kind = _require_non_empty_str(ft_raw.get("kind", ft_raw.get("type")), f"features[{idx}].kind")
+        wall_id = _require_non_empty_str(ft_raw.get("wall"), f"features[{idx}].wall")
+        if wall_id not in wall_by_id:
+            raise ValueError(f"Feature {tag!r} references unknown wall ID {wall_id!r}.")
+        wall_len = wall_by_id[wall_id]["length"]
+        pos = _require_strict_float(ft_raw.get("pos"), f"features[{idx}].pos")
+
+        raw_fw = ft_raw.get("width")
+        if raw_fw is None:
+            f_width = min(0.2, wall_len)
+        else:
+            f_width = _require_strict_float(raw_fw, f"features[{idx}].width")
+            if f_width <= 0.0:
+                raise ValueError(f"Feature {tag!r} width must be > 0.")
+        if pos - f_width / 2.0 < -0.01 or pos + f_width / 2.0 > wall_len + 0.01:
+            raise ValueError(f"Feature {tag!r} exceeds wall {wall_id!r} bounds.")
+
+        raw_z = ft_raw.get("z", ft_raw.get("sill"))
+        fz = 0.0 if raw_z is None else _require_strict_float(raw_z, f"features[{idx}].z")
+        if fz < 0.0:
+            raise ValueError(f"Feature {tag!r} z={fz} must be >= 0.")
+
+        raw_fh = ft_raw.get("height")
+        if raw_fh is None:
+            raw_head = ft_raw.get("head")
+            if raw_head is not None:
+                f_head = _require_strict_float(raw_head, f"features[{idx}].head")
+                f_height = f_head - fz
+            else:
+                f_height = min(0.5, max(0.05, ceiling_height - fz))
+        else:
+            f_height = _require_strict_float(raw_fh, f"features[{idx}].height")
+        if f_height <= 0.0 or fz + f_height > ceiling_height + 0.01:
+            raise ValueError(
+                f"Feature {tag!r} vertical bounds invalid (z={fz}, height={f_height}, ceiling={ceiling_height})."
+            )
+
+        desc_raw = ft_raw.get("desc", "")
+        if desc_raw is not None and not isinstance(desc_raw, str):
+            raise ValueError(f"features[{idx}].desc must be a string.")
+        features.append(
+            {
+                "tag": tag,
+                "kind": kind,
+                "wall": wall_id,
+                "pos": pos,
+                "width": f_width,
+                "height": f_height,
+                "z": fz,
+                "desc": (desc_raw or "").strip(),
+            }
+        )
+
+    def _clean_str_list(raw_seq: Any, field_label: str) -> list[str]:
+        if raw_seq is None:
+            return []
+        if not isinstance(raw_seq, Sequence) or isinstance(raw_seq, (str, bytes, bytearray)):
+            raise ValueError(f"{field_label} must be a sequence of strings.")
+        out_list: list[str] = []
+        for idx, entry in enumerate(raw_seq):
+            out_list.append(_require_non_empty_str(entry, f"{field_label}[{idx}]"))
+        return out_list
+
+    must_appear = _clean_str_list(_dual_get(config, "must_appear", "mustAppear"), "must_appear")
+    shell_notes = _clean_str_list(_dual_get(config, "shell_notes", "shellNotes"), "shell_notes")
+    solid_wall_ids = [w["id"] for w in walls if w["id"] not in openings_by_wall]
+
+    return {
+        "name": name,
+        "units": units,
+        "ceiling_height": ceiling_height,
+        "winding": winding,
+        "area": round(area, 9),
+        "bbox": {
+            "min_x": min_x,
+            "min_y": min_y,
+            "max_x": max_x,
+            "max_y": max_y,
+        },
+        "narrow_dim": narrow_dim,
+        "long_dim": long_dim,
+        "confirmed": confirmed,
+        "must_appear": must_appear,
+        "shell_notes": shell_notes,
+        "walls": walls,
+        "openings": openings,
+        "features": features,
+        "solid_wall_ids": solid_wall_ids,
+    }
+
+
+def project_plan_point_to_svg(
+    room_model: Mapping[str, Any],
+    point: Any,
+    options: Mapping[str, Any] | None = None,
+    *,
+    scale: Any = _UNSET,
+    margin_left: Any = _UNSET,
+    margin_top: Any = _UNSET,
+) -> dict[str, float]:
+    """
+    Project a right-handed 2D floor-plan point `[px, py]` (`+X` East, `+Y` North)
+    into SVG coordinates, inverting `Y` (`margin_top + (max_y - py) * scale`) so
+    `+X` stays right and `+Y` points up on screen without mirroring alcoves.
+    """
+    if not isinstance(room_model, Mapping) or not isinstance(room_model.get("bbox"), Mapping):
+        raise ValueError("room_model must be a compiled spatial room model mapping with 'bbox'.")
+    if options is not None and not isinstance(options, Mapping):
+        raise ValueError("options must be a mapping or None.")
+    opts = options or {}
+
+    bbox = room_model["bbox"]
+    min_x = _require_strict_float(_dual_get(bbox, "min_x", "minX"), "room_model.bbox.min_x")
+    max_y = _require_strict_float(_dual_get(bbox, "max_y", "maxY"), "room_model.bbox.max_y")
+    px, py = _parse_point2d(point, "point")
+
+    raw_scale = scale if scale is not _UNSET else opts.get("scale", 100.0)
+    raw_ml = (
+        margin_left
+        if margin_left is not _UNSET
+        else _dual_get(opts, "margin_left", "marginLeft", 80.0)
+    )
+    raw_mt = (
+        margin_top
+        if margin_top is not _UNSET
+        else _dual_get(opts, "margin_top", "marginTop", 80.0)
+    )
+
+    scale_val = _require_strict_float(100.0 if raw_scale is None else raw_scale, "scale")
+    if scale_val <= 0.0:
+        raise ValueError("scale must be > 0.")
+    ml_val = _require_strict_float(80.0 if raw_ml is None else raw_ml, "margin_left")
+    mt_val = _require_strict_float(80.0 if raw_mt is None else raw_mt, "margin_top")
+
+    return {
+        "x": _clean_zero(ml_val + (px - min_x) * scale_val),
+        "y": _clean_zero(mt_val + (max_y - py) * scale_val),
+    }
+
+
+def _point_in_room_polygon(
+    px: float,
+    py: float,
+    walls: Sequence[Mapping[str, Any]],
+    boundary_tol: float,
+) -> bool:
+    for w in walls:
+        p0 = w["p0"]
+        p1 = w["p1"]
+        _, _, dist = _point_to_segment_closest(px, py, p0[0], p0[1], p1[0], p1[1])
+        if dist <= boundary_tol:
+            return True
+
+    inside = False
+    for w in walls:
+        x0, y0 = w["p0"]
+        x1, y1 = w["p1"]
+        if (y0 > py) != (y1 > py):
+            x_int = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _obb_overlap_depth(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    axes = (a["ux"], a["uy"], b["ux"], b["uy"])
+    min_overlap = math.inf
+    for ax_x, ax_y in axes:
+        a_proj = [c[0] * ax_x + c[1] * ax_y for c in a["corners"]]
+        b_proj = [c[0] * ax_x + c[1] * ax_y for c in b["corners"]]
+        overlap = min(max(a_proj), max(b_proj)) - max(min(a_proj), min(b_proj))
+        if overlap <= 0.0:
+            return 0.0
+        if overlap < min_overlap:
+            min_overlap = overlap
+    return min_overlap
+
+
+def _obb_distance_to_segment(
+    obb: Mapping[str, Any],
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+) -> float:
+    corners: list[tuple[float, float]] = obb["corners"]
+    edges = [(corners[k], corners[(k + 1) % 4]) for k in range(4)]
+
+    # Check if either endpoint lies inside OBB
+    cx, cy = obb["center"]
+    ux_x, ux_y = obb["ux"]
+    uy_x, uy_y = obb["uy"]
+    hw, hd = obb["hw"], obb["hd"]
+    for pt in (p0, p1):
+        dx = pt[0] - cx
+        dy = pt[1] - cy
+        if abs(dx * ux_x + dy * ux_y) <= hw + 1e-9 and abs(dx * uy_x + dy * uy_y) <= hd + 1e-9:
+            return 0.0
+
+    for e0, e1 in edges:
+        if _segments_intersect_any(e0, e1, p0, p1):
+            return 0.0
+
+    best = math.inf
+    for c in corners:
+        _, _, d = _point_to_segment_closest(c[0], c[1], p0[0], p0[1], p1[0], p1[1])
+        if d < best:
+            best = d
+    for pt in (p0, p1):
+        for e0, e1 in edges:
+            _, _, d = _point_to_segment_closest(pt[0], pt[1], e0[0], e0[1], e1[0], e1[1])
+            if d < best:
+                best = d
+    return best
+
+
+def _clip_polygon_half_plane(
+    pts: Sequence[tuple[float, float]],
+    eval_fn: Callable[[tuple[float, float]], float],
+    eps: float = 1e-9,
+) -> list[tuple[float, float]]:
+    """Sutherland-Hodgman single half-plane clip keeping `{ P : eval_fn(P) >= -eps }`."""
+    n = len(pts)
+    if n == 0:
+        return []
+    out: list[tuple[float, float]] = []
+    for i in range(n):
+        cur = pts[i]
+        nxt = pts[(i + 1) % n]
+        v_cur = eval_fn(cur)
+        v_nxt = eval_fn(nxt)
+        in_cur = v_cur >= -eps
+        in_nxt = v_nxt >= -eps
+        if in_cur and in_nxt:
+            out.append(nxt)
+        elif in_cur and not in_nxt:
+            denom = v_cur - v_nxt
+            t = max(0.0, min(1.0, v_cur / denom if abs(denom) > 1e-18 else 0.0))
+            out.append((cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1])))
+        elif not in_cur and in_nxt:
+            denom = v_cur - v_nxt
+            t = max(0.0, min(1.0, v_cur / denom if abs(denom) > 1e-18 else 0.0))
+            out.append((cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1])))
+            out.append(nxt)
+    return out
+
+
+def audit_spatial_layout_containment(
+    room_model: Mapping[str, Any],
+    items: Sequence[Mapping[str, Any]],
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Audit 2D/3D furniture & fixture placements against non-convex room polygon
+    boundaries (including chimney breasts and alcoves), 3D OBB SAT collisions,
+    door/arch opening blockages, and right-handed interior wall elevations.
+    """
+    if not isinstance(room_model, Mapping) or not isinstance(room_model.get("walls"), Sequence):
+        raise ValueError("room_model must be a compiled spatial room model mapping.")
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes, bytearray)):
+        raise ValueError("items must be a sequence of item mappings.")
+    if options is not None and not isinstance(options, Mapping):
+        raise ValueError("options must be a mapping or None.")
+    opts = options or {}
+
+    def opt_float(snake: str, camel: str, default: float) -> float:
+        raw = _dual_get(opts, snake, camel, default)
+        val = _require_strict_float(default if raw is None else raw, snake)
+        if val < 0.0:
+            raise ValueError(f"{snake} must be >= 0.")
+        return val
+
+    min_wall_run = opt_float(
+        "min_wall_run", "minWallRun", SPATIAL_GROUNDING_DEFAULTS["min_wall_run"]
+    )
+    wall_proximity_tol = opt_float(
+        "wall_proximity_tol", "wallProximityTol", SPATIAL_GROUNDING_DEFAULTS["wall_proximity_tol"]
+    )
+    boundary_tol = opt_float(
+        "boundary_tol", "boundaryTol", SPATIAL_GROUNDING_DEFAULTS["boundary_tol"]
+    )
+    collision_tol = opt_float(
+        "collision_tol", "collisionTol", SPATIAL_GROUNDING_DEFAULTS["collision_tol"]
+    )
+
+    walls: Sequence[Mapping[str, Any]] = room_model["walls"]
+    openings: Sequence[Mapping[str, Any]] = room_model.get("openings", ()) or ()
+
+    parsed_items: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(items):
+        if not isinstance(raw_item, Mapping):
+            raise ValueError(f"items[{idx}] must be a mapping.")
+        label = _require_non_empty_str(
+            raw_item.get("label", raw_item.get("id", raw_item.get("name"))),
+            f"items[{idx}].label",
+        )
+        x = _require_strict_float(raw_item.get("x"), f"items[{idx}].x")
+        y = _require_strict_float(raw_item.get("y"), f"items[{idx}].y")
+        w = _require_strict_float(raw_item.get("w", raw_item.get("width")), f"items[{idx}].w")
+        d = _require_strict_float(raw_item.get("d", raw_item.get("depth")), f"items[{idx}].d")
+        if w <= 0.0 or d <= 0.0:
+            raise ValueError(f"Item {label!r} width and depth must be > 0.")
+
+        raw_z = raw_item.get("z", 0.0)
+        z = _require_strict_float(0.0 if raw_z is None else raw_z, f"items[{idx}].z")
+        if z < 0.0:
+            raise ValueError(f"Item {label!r} z must be >= 0 (got {z}).")
+        raw_h = raw_item.get("h", raw_item.get("height", 0.75))
+        h = _require_strict_float(0.75 if raw_h is None else raw_h, f"items[{idx}].h")
+        if h <= 0.0:
+            raise ValueError(f"Item {label!r} height must be > 0 (got {h}).")
+
+        raw_rot = _dual_get(raw_item, "rotation_deg", "rotationDeg", 0.0)
+        rot_deg = _require_strict_float(0.0 if raw_rot is None else raw_rot, f"items[{idx}].rotation_deg")
+
+        raw_inside = raw_item.get("inside", False)
+        inside_flag = False if raw_inside is None else _require_strict_bool(raw_inside, f"items[{idx}].inside")
+
+        raw_overlay = _dual_get(raw_item, "allow_floor_overlay", "allowFloorOverlay", False)
+        overlay_flag = (
+            False
+            if raw_overlay is None
+            else _require_strict_bool(raw_overlay, f"items[{idx}].allow_floor_overlay")
+        )
+
+        cx = x + w / 2.0
+        cy = y + d / 2.0
+        rad = math.radians(rot_deg)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        ux = (cos_a, sin_a)
+        uy = (-sin_a, cos_a)
+        hw = w / 2.0
+        hd = d / 2.0
+        corners = [
+            (cx - hw * ux[0] - hd * uy[0], cy - hw * ux[1] - hd * uy[1]),
+            (cx + hw * ux[0] - hd * uy[0], cy + hw * ux[1] - hd * uy[1]),
+            (cx + hw * ux[0] + hd * uy[0], cy + hw * ux[1] + hd * uy[1]),
+            (cx - hw * ux[0] + hd * uy[0], cy - hw * ux[1] + hd * uy[1]),
+        ]
+
+        parsed_items.append(
+            {
+                "label": label,
+                "x": x,
+                "y": y,
+                "w": w,
+                "d": d,
+                "z": z,
+                "h": h,
+                "rotation_deg": rot_deg,
+                "inside": inside_flag,
+                "allow_floor_overlay": overlay_flag,
+                "center": (cx, cy),
+                "ux": ux,
+                "uy": uy,
+                "hw": hw,
+                "hd": hd,
+                "corners": corners,
+            }
+        )
+
+    defects: list[dict[str, str]] = []
+    wall_attributions: list[dict[str, Any]] = []
+
+    # Pre-group door-like openings per wall
+    door_openings_by_wall: dict[str, list[Mapping[str, Any]]] = {}
+    for op in openings:
+        op_type_l = str(op.get("type", "")).lower()
+        if "door" in op_type_l or op_type_l.startswith("arch"):
+            door_openings_by_wall.setdefault(op["wall"], []).append(op)
+
+    # 1. Polygon containment + 3. Opening blockage + Wall attribution
+    for item in parsed_items:
+        corners = item["corners"]
+        cx, cy = item["center"]
+        edges = [(corners[k], corners[(k + 1) % 4]) for k in range(4)]
+        midpoints = [((e0[0] + e1[0]) / 2.0, (e0[1] + e1[1]) / 2.0) for e0, e1 in edges]
+
+        outside_reason: str | None = None
+        sample_points = [*corners, *midpoints, (cx, cy)]
+        for spx, spy in sample_points:
+            if not _point_in_room_polygon(spx, spy, walls, boundary_tol):
+                outside_reason = (
+                    f'Item "{item["label"]}" extends outside room polygon at ({spx:.3f}, {spy:.3f}).'
+                )
+                break
+
+        # (a) Thin partition wall slicing through item interior: check boundary_tol-shrunk OBB
+        if outside_reason is None and item["w"] > 2.0 * boundary_tol and item["d"] > 2.0 * boundary_tol:
+            ux_x, ux_y = item["ux"]
+            uy_x, uy_y = item["uy"]
+            hw_s = item["hw"] - boundary_tol - 1e-9
+            hd_s = item["hd"] - boundary_tol - 1e-9
+            if hw_s > 0.0 and hd_s > 0.0:
+                shrunk_corners = [
+                    (cx - hw_s * ux_x - hd_s * uy_x, cy - hw_s * ux_y - hd_s * uy_y),
+                    (cx + hw_s * ux_x - hd_s * uy_x, cy + hw_s * ux_y - hd_s * uy_y),
+                    (cx + hw_s * ux_x + hd_s * uy_x, cy + hw_s * ux_y + hd_s * uy_y),
+                    (cx - hw_s * ux_x + hd_s * uy_x, cy - hw_s * ux_y + hd_s * uy_y),
+                ]
+                shrunk_edges = [(shrunk_corners[k], shrunk_corners[(k + 1) % 4]) for k in range(4)]
+                for w_seg in walls:
+                    wp0 = (float(w_seg["p0"][0]), float(w_seg["p0"][1]))
+                    wp1 = (float(w_seg["p1"][0]), float(w_seg["p1"][1]))
+                    hit_wall = False
+                    for pt in (wp0, wp1):
+                        dx = pt[0] - cx
+                        dy = pt[1] - cy
+                        if abs(dx * ux_x + dy * ux_y) <= hw_s and abs(dx * uy_x + dy * uy_y) <= hd_s:
+                            hit_wall = True
+                            break
+                    if not hit_wall:
+                        for se0, se1 in shrunk_edges:
+                            if _segments_intersect_any(se0, se1, wp0, wp1):
+                                hit_wall = True
+                                break
+                    if hit_wall:
+                        outside_reason = (
+                            f'Item "{item["label"]}" interior intersects wall {w_seg["id"]!r}.'
+                        )
+                        break
+
+        # (b) Item edges bridging across concave notches or collinear wall gaps
+        if outside_reason is None:
+            for e0, e1 in edges:
+                edx = e1[0] - e0[0]
+                edy = e1[1] - e0[1]
+                edge_len_sq = edx * edx + edy * edy
+                edge_len = math.sqrt(edge_len_sq)
+                if edge_len <= 1e-9:
+                    continue
+                t_cuts = [0.0, 1.0]
+                dt_tol = (2.0 * boundary_tol) / edge_len
+                for w_seg in walls:
+                    wp0 = (float(w_seg["p0"][0]), float(w_seg["p0"][1]))
+                    wp1 = (float(w_seg["p1"][0]), float(w_seg["p1"][1]))
+                    t_hit = _segment_transverse_intersection_t(e0, e1, wp0, wp1)
+                    if t_hit is not None:
+                        t_cuts.append(t_hit)
+                    t_proj = ((wp0[0] - e0[0]) * edx + (wp0[1] - e0[1]) * edy) / edge_len_sq
+                    if 0.0 < t_proj < 1.0:
+                        t_cuts.append(t_proj)
+                    if -1e-6 <= t_proj <= 1.0 + 1e-6:
+                        for t_off in (t_proj - dt_tol, t_proj + dt_tol):
+                            if 0.0 < t_off < 1.0:
+                                t_cuts.append(t_off)
+                t_cuts.sort()
+                for m_idx in range(len(t_cuts) - 1):
+                    t_a = t_cuts[m_idx]
+                    t_b = t_cuts[m_idx + 1]
+                    seg_span = (t_b - t_a) * edge_len
+                    if seg_span <= 1e-6:
+                        continue
+                    t_mid = 0.5 * (t_a + t_b)
+                    mx = e0[0] + t_mid * edx
+                    my = e0[1] + t_mid * edy
+                    if not _point_in_room_polygon(mx, my, walls, boundary_tol):
+                        outside_reason = (
+                            f'Item "{item["label"]}" edge bridges outside concave room boundary near ({mx:.3f}, {my:.3f}).'
+                        )
+                        break
+                if outside_reason is not None:
+                    break
+
+        if outside_reason is not None:
+            defects.append(
+                {
+                    "code": "OUTSIDE_ROOM_POLYGON",
+                    "item": item["label"],
+                    "detail": outside_reason,
+                }
+            )
+
+        # Evaluate wall proximity for OPENING_BLOCKED and wall_attributions
+        best_wall_cand: tuple[tuple[float, float], dict[str, Any]] | None = None
+        for w_seg in walls:
+            w_id = w_seg["id"]
+            wp0 = (float(w_seg["p0"][0]), float(w_seg["p0"][1]))
+            wp1 = (float(w_seg["p1"][0]), float(w_seg["p1"][1]))
+            w_len = float(w_seg["length"])
+            tx, ty = float(w_seg["tangent"][0]), float(w_seg["tangent"][1])
+            nx, ny = float(w_seg["inward"][0]), float(w_seg["inward"][1])
+
+            seg_dist = _obb_distance_to_segment(item, wp0, wp1)
+            if seg_dist > wall_proximity_tol + 1e-9:
+                continue
+
+            signed_center = (cx - wp0[0]) * nx + (cy - wp0[1]) * ny
+            if signed_center < -boundary_tol:
+                continue
+
+            # Clip OBB polygon to near-wall slab { P : abs(signed_inward_dist(P, wall)) <= wall_proximity_tol }
+            clipped_pts = _clip_polygon_half_plane(
+                corners,
+                lambda pt, _wp0=wp0, _nx=nx, _ny=ny: wall_proximity_tol - ((pt[0] - _wp0[0]) * _nx + (pt[1] - _wp0[1]) * _ny),
+            )
+            clipped_pts = _clip_polygon_half_plane(
+                clipped_pts,
+                lambda pt, _wp0=wp0, _nx=nx, _ny=ny: ((pt[0] - _wp0[0]) * _nx + (pt[1] - _wp0[1]) * _ny) + wall_proximity_tol,
+            )
+            if not clipped_pts:
+                continue
+
+            u_proj = [(pt[0] - wp0[0]) * tx + (pt[1] - wp0[1]) * ty for pt in clipped_pts]
+            u_min = max(0.0, min(u_proj))
+            u_max = min(w_len, max(u_proj))
+            run = max(0.0, u_max - u_min)
+
+            # 3. OPENING_BLOCKED check against door/doorway/arch spans
+            if run > collision_tol and w_id in door_openings_by_wall:
+                for op in door_openings_by_wall[w_id]:
+                    op_start = float(op["pos"]) - float(op["width"]) / 2.0
+                    op_end = float(op["pos"]) + float(op["width"]) / 2.0
+                    span_overlap = min(u_max, op_end) - max(u_min, op_start)
+                    if (
+                        span_overlap > collision_tol
+                        and item["z"] < float(op["head"]) - 0.01
+                        and item["z"] + item["h"] > float(op["sill"]) + 0.05
+                    ):
+                        defects.append(
+                            {
+                                "code": "OPENING_BLOCKED",
+                                "item": item["label"],
+                                "detail": (
+                                    f'Item "{item["label"]}" blocks {op["type"]} "{op["tag"]}" on wall {w_id} '
+                                    f"(overlap {span_overlap:.3f}m)."
+                                ),
+                            }
+                        )
+
+            # Reject grazing corner contacts (`run < min_wall_run`)
+            if run < min_wall_run - 1e-9:
+                continue
+
+            # Right-handed interior elevation offset from an interior observer facing the wall:
+            # view_dir = (-nx, -ny), screen_right = (view_dir_y, -view_dir_x) = (-ny, nx)
+            screen_right_x = -ny
+            screen_right_y = nx
+            tangent_dot_right = tx * screen_right_x + ty * screen_right_y
+            if tangent_dot_right < 0.0:
+                interior_left = max(0.0, w_len - (u_min + run))
+            else:
+                interior_left = max(0.0, u_min)
+            interior_right = interior_left + run
+
+            center_perp = abs(signed_center)
+            rank_key = (round(center_perp, 6), -round(run, 6))
+            attr_obj = {
+                "label": item["label"],
+                "wall_id": w_id,
+                "wall_u_start": round(_clean_zero(u_min), 6),
+                "run": round(_clean_zero(run), 6),
+                "interior_left_offset": round(_clean_zero(interior_left), 6),
+                "interior_right_offset": round(_clean_zero(interior_right), 6),
+                "z": round(_clean_zero(item["z"]), 6),
+                "h": round(_clean_zero(item["h"]), 6),
+            }
+            if best_wall_cand is None or rank_key < best_wall_cand[0]:
+                best_wall_cand = (rank_key, attr_obj)
+
+        if best_wall_cand is not None:
+            wall_attributions.append(best_wall_cand[1])
+
+    # 2. Pairwise 3D OBB SAT collision checks
+    n_items = len(parsed_items)
+    for i in range(n_items):
+        a = parsed_items[i]
+        if a["inside"]:
+            continue
+        a_is_rug = a["allow_floor_overlay"] and a["h"] <= 0.05
+        for j in range(i + 1, n_items):
+            b = parsed_items[j]
+            if b["inside"]:
+                continue
+            b_is_rug = b["allow_floor_overlay"] and b["h"] <= 0.05
+            if a_is_rug or b_is_rug:
+                continue
+            z_overlap = min(a["z"] + a["h"], b["z"] + b["h"]) - max(a["z"], b["z"])
+            if z_overlap <= collision_tol:
+                continue
+            xy_overlap = _obb_overlap_depth(a, b)
+            if xy_overlap > collision_tol:
+                defects.append(
+                    {
+                        "code": "ITEM_COLLISION",
+                        "item": a["label"],
+                        "detail": (
+                            f'Items "{a["label"]}" and "{b["label"]}" collide '
+                            f"(2D overlap {xy_overlap:.3f}m, vertical overlap {z_overlap:.3f}m)."
+                        ),
+                    }
+                )
+
+    return {
+        "valid": len(defects) == 0,
+        "defects": defects,
+        "wall_attributions": wall_attributions,
+    }
+
+
+def compile_spatial_camera_prompt(
+    room_model: Mapping[str, Any],
+    view_config: Mapping[str, Any],
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Compile a camera-relative architectural grounding prompt with right-handed
+    wall classification (`LEFT`, `AHEAD`, `RIGHT`, `BEHIND`), solid-wall clauses,
+    tight-vs-generous room scale constraints, and scene contradiction auditing.
+    """
+    if not isinstance(room_model, Mapping) or not isinstance(room_model.get("walls"), Sequence):
+        raise ValueError("room_model must be a compiled spatial room model mapping.")
+    if not isinstance(view_config, Mapping):
+        raise ValueError("view_config must be a mapping.")
+    if options is not None and not isinstance(options, Mapping):
+        raise ValueError("options must be a mapping or None.")
+    opts = options or {}
+
+    raw_thresh = _dual_get(
+        opts,
+        "tight_room_threshold",
+        "tightRoomThreshold",
+        SPATIAL_GROUNDING_DEFAULTS["tight_room_threshold"],
+    )
+    tight_threshold = _require_strict_float(
+        SPATIAL_GROUNDING_DEFAULTS["tight_room_threshold"] if raw_thresh is None else raw_thresh,
+        "tight_room_threshold",
+    )
+    if tight_threshold <= 0.0:
+        raise ValueError("tight_room_threshold must be > 0.")
+
+    view_id = _require_non_empty_str(
+        view_config.get("id", _dual_get(view_config, "view_id", "viewId")),
+        "view_config.id",
+    )
+    fx, fy = _parse_point2d(view_config.get("from"), "view_config.from")
+    lx, ly = _parse_point2d(_dual_get(view_config, "look_at", "lookAt"), "view_config.look_at")
+
+    dx = lx - fx
+    dy = ly - fy
+    cam_dist = math.hypot(dx, dy)
+    if cam_dist <= 1e-6:
+        raise ValueError("view_config 'from' and 'look_at' must not be identical.")
+
+    fwd_x = dx / cam_dist
+    fwd_y = dy / cam_dist
+    # Right-handed screen-right vector for (+X East, +Y North): (fwd_y, -fwd_x)
+    right_x = fwd_y
+    right_y = -fwd_x
+
+    walls: Sequence[Mapping[str, Any]] = room_model["walls"]
+    openings: Sequence[Mapping[str, Any]] = room_model.get("openings", ()) or ()
+    features: Sequence[Mapping[str, Any]] = room_model.get("features", ()) or ()
+    units = str(room_model.get("units", "m"))
+    ceiling_height = _require_strict_float(
+        _dual_get(room_model, "ceiling_height", "ceilingHeight", 2.7),
+        "room_model.ceiling_height",
+    )
+    narrow_dim = _require_strict_float(
+        _dual_get(room_model, "narrow_dim", "narrowDim"),
+        "room_model.narrow_dim",
+    )
+    long_dim = _require_strict_float(
+        _dual_get(room_model, "long_dim", "longDim"),
+        "room_model.long_dim",
+    )
+    solid_wall_ids: list[str] = list(
+        _dual_get(room_model, "solid_wall_ids", "solidWallIds", ()) or ()
+    )
+    must_appear: list[str] = list(
+        _dual_get(room_model, "must_appear", "mustAppear", ()) or ()
+    )
+    shell_notes: list[str] = list(
+        _dual_get(room_model, "shell_notes", "shellNotes", ()) or ()
+    )
+
+    sides: dict[str, list[str]] = {"LEFT": [], "AHEAD": [], "RIGHT": [], "BEHIND": []}
+    wall_side_map: dict[str, str] = {}
+
+    for w in walls:
+        w_id = str(w["id"])
+        x0, y0 = float(w["p0"][0]), float(w["p0"][1])
+        x1, y1 = float(w["p1"][0]), float(w["p1"][1])
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+
+        f0 = (x0 - fx) * fwd_x + (y0 - fy) * fwd_y
+        f1 = (x1 - fx) * fwd_x + (y1 - fy) * fwd_y
+        fm = (mx - fx) * fwd_x + (my - fy) * fwd_y
+
+        if max(f0, f1, fm) <= 0.05:
+            bucket = "BEHIND"
+        else:
+            if f0 >= 0.0 and f1 >= 0.0:
+                vx0, vy0, vx1, vy1 = x0, y0, x1, y1
+            elif f0 >= 0.0 and f1 < 0.0:
+                t_clip = f0 / (f0 - f1)
+                vx0, vy0 = x0, y0
+                vx1, vy1 = x0 + t_clip * (x1 - x0), y0 + t_clip * (y1 - y0)
+            else:
+                t_clip = f0 / (f0 - f1)
+                vx0, vy0 = x0 + t_clip * (x1 - x0), y0 + t_clip * (y1 - y0)
+                vx1, vy1 = x1, y1
+
+            if math.hypot(vx1 - vx0, vy1 - vy0) <= 0.05:
+                bucket = "BEHIND"
+            else:
+                vr0 = (vx0 - fx) * right_x + (vy0 - fy) * right_y
+                vr1 = (vx1 - fx) * right_x + (vy1 - fy) * right_y
+                vmx = 0.5 * (vx0 + vx1)
+                vmy = 0.5 * (vy0 + vy1)
+                vrm_f = (vmx - fx) * fwd_x + (vmy - fy) * fwd_y
+                vrm_r = (vmx - fx) * right_x + (vmy - fy) * right_y
+                if (
+                    (vr0 <= 0.05 and vr1 >= -0.05)
+                    or (vr1 <= 0.05 and vr0 >= -0.05)
+                    or abs(vrm_r) <= vrm_f * 0.55
+                ):
+                    bucket = "AHEAD"
+                elif vrm_r < 0.0:
+                    bucket = "LEFT"
+                else:
+                    bucket = "RIGHT"
+
+        sides[bucket].append(w_id)
+        wall_side_map[w_id] = bucket
+
+    visible_window_tags: list[str] = []
+    behind_window_tags: list[str] = []
+    openings_by_wall: dict[str, list[str]] = {}
+    for op in openings:
+        w_id = str(op["wall"])
+        op_type = str(op["type"])
+        tag = str(op["tag"])
+        openings_by_wall.setdefault(w_id, []).append(f"{tag} ({op_type}, {op['width']:.2f}{units})")
+        if "window" in op_type.lower():
+            if wall_side_map.get(w_id) in ("LEFT", "AHEAD", "RIGHT"):
+                visible_window_tags.append(tag)
+            else:
+                behind_window_tags.append(tag)
+
+    features_by_wall: dict[str, list[str]] = {}
+    for ft in features:
+        w_id = str(ft["wall"])
+        features_by_wall.setdefault(w_id, []).append(f"{ft['tag']} ({ft['kind']})")
+
+    wall_lines: list[str] = []
+    wall_name_by_id: dict[str, str] = {}
+    for w in walls:
+        w_id = str(w["id"])
+        w_name = str(w.get("name") or w_id)
+        wall_name_by_id[w_id] = w_name
+        ops_desc = ", ".join(openings_by_wall.get(w_id, ())) or "solid (no openings)"
+        fts_desc = f"; features: {', '.join(features_by_wall[w_id])}" if w_id in features_by_wall else ""
+        wall_lines.append(f"- {w_id} ({w_name}, {float(w['length']):.2f}{units}): {ops_desc}{fts_desc}")
+
+    notes_suffix = f"\nShell notes: {'; '.join(shell_notes)}" if shell_notes else ""
+    shell_block = (
+        f"ROOM SHELL ({room_model.get('name', 'Room')}): {narrow_dim:.2f}{units} x {long_dim:.2f}{units} "
+        f"footprint, ceiling height {ceiling_height:.2f}{units}, area {float(room_model.get('area', 0.0)):.2f} sq {units}.\n"
+        + "\n".join(wall_lines)
+        + notes_suffix
+    )
+
+    if solid_wall_ids:
+        solid_labels = ", ".join(f"{wid} ({wall_name_by_id.get(wid, wid)})" for wid in solid_wall_ids)
+        no_vis_win_note = (
+            " NO windows are visible in this camera view; do NOT invent windows or natural window light in frame."
+            if not visible_window_tags
+            else ""
+        )
+        solid_clause = (
+            f"SOLID WALL INVARIANT: {solid_labels} are solid masonry/partition walls with NO windows, "
+            f"NO doors, and NO openings.{no_vis_win_note}"
+        )
+    else:
+        solid_clause = (
+            "OPENING INVARIANT: Render only declared openings at their exact wall positions; do NOT add extra windows or doors."
+        )
+
+    is_tight_room = 0.0 < narrow_dim <= tight_threshold
+    if is_tight_room:
+        scale_block = (
+            f"TIGHT ROOM SCALE GUARD: Compact room ({narrow_dim:.2f}{units} narrow span <= {tight_threshold:.2f}{units} threshold, "
+            f"{ceiling_height:.2f}{units} ceiling). Preserve intimate, true-to-scale clearances; do NOT use ultra-wide lens "
+            "distortion or exaggerate floor expanse."
+        )
+    else:
+        scale_block = (
+            f"GENEROUS ROOM SCALE: Proportionate room ({narrow_dim:.2f}{units} x {long_dim:.2f}{units}, "
+            f"{ceiling_height:.2f}{units} ceiling). Maintain natural architectural perspective and accurate furniture proportions."
+        )
+
+    camera_spec_raw = view_config.get("camera")
+    if camera_spec_raw is not None and not isinstance(camera_spec_raw, str):
+        raise ValueError("view_config.camera must be a string if provided.")
+    camera_label = f" ({camera_spec_raw.strip()})" if isinstance(camera_spec_raw, str) and camera_spec_raw.strip() else ""
+
+    vis_win_desc = ", ".join(visible_window_tags) if visible_window_tags else "NONE"
+    orientation_block = (
+        f"CAMERA ORIENTATION [{view_id}]{camera_label}: Observer at ({fx:.2f}, {fy:.2f}) looking toward ({lx:.2f}, {ly:.2f}).\n"
+        f"- AHEAD: {', '.join(sides['AHEAD']) or 'none'}\n"
+        f"- LEFT: {', '.join(sides['LEFT']) or 'none'}\n"
+        f"- RIGHT: {', '.join(sides['RIGHT']) or 'none'}\n"
+        f"- BEHIND (out of frame): {', '.join(sides['BEHIND']) or 'none'}\n"
+        f"- Visible windows in frame: {vis_win_desc}"
+    )
+
+    must_appear_block = (
+        f"MUST APPEAR IN ROOM: {', '.join(must_appear)}." if must_appear else ""
+    )
+
+    raw_scene = view_config.get("scene", "")
+    if raw_scene is not None and not isinstance(raw_scene, str):
+        raise ValueError("view_config.scene must be a string if provided.")
+    scene_text = (raw_scene or "").strip()
+
+    scene_conflicts: list[dict[str, str]] = []
+    if scene_text:
+        denies_windows = re.search(
+            r"\b(?:no\s+windows?|windowless|without\s+(?:any\s+)?windows?|zero\s+windows?)\b",
+            scene_text,
+            re.IGNORECASE,
+        ) is not None
+
+        if not visible_window_tags:
+            if not denies_windows:
+                mentions_window = False
+                for m in re.finditer(r"\bwindows?\b", scene_text, re.IGNORECASE):
+                    prefix = scene_text[max(0, m.start() - 28) : m.start()].lower()
+                    if not re.search(r"\b(?:no|without|zero|lack|lacks|lacking|absent|behind)\s+(?:\w+\s+){0,2}$", prefix):
+                        mentions_window = True
+                        break
+                daylight_stream = re.search(
+                    r"\b(?:sunlight|daylight|morning\s+light|afternoon\s+sun)\s+(?:streaming|pouring|filtering|flooding|coming|through)\b",
+                    scene_text,
+                    re.IGNORECASE,
+                ) is not None
+                if mentions_window or daylight_stream:
+                    scene_conflicts.append(
+                        {
+                            "code": "PHANTOM_VISIBLE_WINDOW",
+                            "message": (
+                                f"View {view_id!r} has zero visible windows (visible_window_tags=[]), "
+                                "but scene text describes a visible window or direct window daylight."
+                            ),
+                        }
+                    )
+            for btag in behind_window_tags:
+                if re.search(rf"\b{re.escape(btag)}\b", scene_text):
+                    scene_conflicts.append(
+                        {
+                            "code": "BEHIND_WINDOW_REFERENCED",
+                            "message": (
+                                f"Window {btag!r} lies BEHIND the camera in view {view_id!r} and cannot appear in frame."
+                            ),
+                        }
+                    )
+        else:
+            if denies_windows:
+                scene_conflicts.append(
+                    {
+                        "code": "VISIBLE_WINDOW_DENIED",
+                        "message": (
+                            f"View {view_id!r} has visible window(s) {visible_window_tags}, "
+                            "but scene text claims no windows are present."
+                        ),
+                    }
+                )
+
+    prompt_parts = [shell_block, solid_clause, scale_block, orientation_block]
+    if must_appear_block:
+        prompt_parts.append(must_appear_block)
+    if scene_text:
+        prompt_parts.append(f"SCENE DIRECTION: {scene_text}")
+
+    return {
+        "view_id": view_id,
+        "prompt": "\n\n".join(prompt_parts),
+        "shell_block": shell_block,
+        "solid_clause": solid_clause,
+        "scale_block": scale_block,
+        "orientation_block": orientation_block,
+        "must_appear_block": must_appear_block,
+        "sides": sides,
+        "visible_window_tags": visible_window_tags,
+        "is_tight_room": is_tight_room,
+        "scene_conflicts": scene_conflicts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pattern 2: Structural k-of-N Axes Diversity Matrix Gate
+# ---------------------------------------------------------------------------
+
+def _normalize_axis_text(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+
+
+def _tokenize_axis_text(raw: str) -> set[str]:
+    return {tok for tok in re.findall(r"[a-z0-9]+", raw.lower()) if len(tok) >= 2}
+
+
+def _axis_entries_are_same(val_a: str, val_b: str, similarity_threshold: float) -> bool:
+    norm_a = _normalize_axis_text(val_a)
+    norm_b = _normalize_axis_text(val_b)
+    if norm_a == norm_b:
+        return True
+    toks_a = _tokenize_axis_text(val_a)
+    toks_b = _tokenize_axis_text(val_b)
+    if toks_a and toks_b:
+        union_len = len(toks_a | toks_b)
+        if union_len > 0:
+            jaccard = len(toks_a & toks_b) / union_len
+            if jaccard >= similarity_threshold - 1e-12:
+                return True
+    return False
+
+
+def evaluate_structural_axes_diversity(
+    candidates: Sequence[Mapping[str, Any]],
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate pairwise structural diversity across design candidates over N structural
+    axes (default 7, requiring >= ceil(N/2) = 4 differing axes), using lexical Jaccard
+    similarity to catch reworded colourway near-duplicates.
+    """
+    if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes, bytearray)):
+        raise ValueError("candidates must be a sequence of candidate mappings.")
+    if options is not None and not isinstance(options, Mapping):
+        raise ValueError("options must be a mapping or None.")
+    opts = options or {}
+
+    raw_axes = opts.get("axes", DEFAULT_STRUCTURAL_DESIGN_AXES)
+    if not isinstance(raw_axes, Sequence) or isinstance(raw_axes, (str, bytes, bytearray)):
+        raise ValueError("options.axes must be a non-empty sequence of axis names.")
+    axes: list[str] = []
+    seen_axes: set[str] = set()
+    for idx, ax in enumerate(raw_axes):
+        clean_ax = _require_non_empty_str(ax, f"axes[{idx}]")
+        if clean_ax not in seen_axes:
+            seen_axes.add(clean_ax)
+            axes.append(clean_ax)
+    if not axes:
+        raise ValueError("options.axes must contain at least 1 axis.")
+
+    default_min_diff = math.ceil(len(axes) / 2.0)
+    raw_min_diff = _dual_get(opts, "min_differing_axes", "minDifferingAxes", default_min_diff)
+    min_differing_axes = _require_strict_int(
+        default_min_diff if raw_min_diff is None else raw_min_diff,
+        "min_differing_axes",
+    )
+    if min_differing_axes < 1 or min_differing_axes > len(axes):
+        raise ValueError(
+            f"min_differing_axes must be between 1 and {len(axes)} (got {min_differing_axes})."
+        )
+
+    raw_sim = _dual_get(opts, "similarity_threshold", "similarityThreshold", 0.72)
+    similarity_threshold = _require_strict_float(0.72 if raw_sim is None else raw_sim, "similarity_threshold")
+    if similarity_threshold <= 0.0 or similarity_threshold > 1.0:
+        raise ValueError("similarity_threshold must be in (0, 1].")
+
+    raw_req_tiers = _dual_get(opts, "required_budget_tiers", "requiredBudgetTiers", ())
+    if raw_req_tiers is None:
+        raw_req_tiers = ()
+    if not isinstance(raw_req_tiers, Sequence) or isinstance(raw_req_tiers, (str, bytes, bytearray)):
+        raise ValueError("required_budget_tiers must be a sequence of strings.")
+    required_tiers = [
+        _require_non_empty_str(t, f"required_budget_tiers[{idx}]")
+        for idx, t in enumerate(raw_req_tiers)
+    ]
+
+    parsed_candidates: list[dict[str, Any]] = []
+    missing_axes: list[dict[str, str]] = []
+    present_tiers_lower: set[str] = set()
+    seen_ids: set[str] = set()
+
+    for idx, cand in enumerate(candidates):
+        if not isinstance(cand, Mapping):
+            raise ValueError(f"candidates[{idx}] must be a mapping.")
+        cand_id = _require_non_empty_str(cand.get("id"), f"candidates[{idx}].id")
+        if cand_id in seen_ids:
+            raise ValueError(f"Duplicate candidate id {cand_id!r}.")
+        seen_ids.add(cand_id)
+
+        raw_bt = _dual_get(cand, "budget_tier", "budgetTier")
+        if raw_bt is not None:
+            bt_str = _require_non_empty_str(raw_bt, f"candidates[{idx}].budget_tier")
+            present_tiers_lower.add(bt_str.lower())
+
+        raw_cand_axes = cand.get("axes")
+        if raw_cand_axes is not None and not isinstance(raw_cand_axes, Mapping):
+            raise ValueError(f"candidates[{idx}].axes must be a mapping.")
+        cand_axes_map: Mapping[str, Any] = raw_cand_axes or {}
+
+        norm_axes: dict[str, str | None] = {}
+        for ax in axes:
+            val = cand_axes_map.get(ax)
+            if val is None:
+                missing_axes.append({"id": cand_id, "axis": ax})
+                norm_axes[ax] = None
+            elif isinstance(val, bool) or not isinstance(val, str):
+                raise ValueError(f"Candidate {cand_id!r} axis {ax!r} must be a string (got {val!r}).")
+            elif not val.strip():
+                missing_axes.append({"id": cand_id, "axis": ax})
+                norm_axes[ax] = None
+            else:
+                norm_axes[ax] = val.strip()
+
+        parsed_candidates.append({"id": cand_id, "axes": norm_axes})
+
+    pair_results: list[dict[str, Any]] = []
+    near_duplicates: list[dict[str, Any]] = []
+    n_cands = len(parsed_candidates)
+
+    for i in range(n_cands):
+        ca = parsed_candidates[i]
+        for j in range(i + 1, n_cands):
+            cb = parsed_candidates[j]
+            differing: list[str] = []
+            shared: list[str] = []
+            for ax in axes:
+                va = ca["axes"][ax]
+                vb = cb["axes"][ax]
+                # Missing/blank axes NEVER count as valid differentiation!
+                if va is None or vb is None:
+                    continue
+                if _axis_entries_are_same(va, vb, similarity_threshold):
+                    shared.append(ax)
+                else:
+                    differing.append(ax)
+
+            diff_count = len(differing)
+            distinct = diff_count >= min_differing_axes
+            pair_results.append(
+                {
+                    "a": ca["id"],
+                    "b": cb["id"],
+                    "differing_axes": differing,
+                    "shared_axes": shared,
+                    "diff_count": diff_count,
+                    "distinct": distinct,
+                }
+            )
+            if not distinct:
+                near_duplicates.append(
+                    {
+                        "a": ca["id"],
+                        "b": cb["id"],
+                        "diff_count": diff_count,
+                        "shared_axes": shared,
+                    }
+                )
+
+    missing_budget_tiers = [t for t in required_tiers if t.lower() not in present_tiers_lower]
+    valid = (
+        n_cands > 0
+        and len(near_duplicates) == 0
+        and len(missing_axes) == 0
+        and len(missing_budget_tiers) == 0
+    )
+
+    if valid:
+        summary = (
+            f"PASS: {n_cands} candidate(s) satisfy >= {min_differing_axes}/{len(axes)} structural axis diversity."
+        )
+    else:
+        issues: list[str] = []
+        if n_cands == 0:
+            issues.append("0 candidates provided")
+        if near_duplicates:
+            pairs_str = ", ".join(f"{d['a']}~{d['b']} ({d['diff_count']}/{min_differing_axes})" for d in near_duplicates)
+            issues.append(f"near-duplicate pair(s): {pairs_str}")
+        if missing_axes:
+            issues.append(f"{len(missing_axes)} missing axis value(s)")
+        if missing_budget_tiers:
+            issues.append(f"missing budget tier(s): {', '.join(missing_budget_tiers)}")
+        summary = f"FAIL: {'; '.join(issues)}."
+
+    return {
+        "valid": valid,
+        "axes": axes,
+        "min_differing_axes": min_differing_axes,
+        "candidate_count": n_cands,
+        "pair_results": pair_results,
+        "near_duplicates": near_duplicates,
+        "missing_axes": missing_axes,
+        "missing_budget_tiers": missing_budget_tiers,
+        "summary": summary,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pattern 3: Pilot-First & Spend-Ceiling Batch Render Gate + Dry-Run Preflight
+# ---------------------------------------------------------------------------
+
+_DIR_TEMPLATE_TOKENS: tuple[str, ...] = ("{dir}", "{direction}", "{direction_id}", "{id}")
+
+
+def _with_png(ref: str) -> str:
+    base = os.path.basename(ref)
+    _, ext = os.path.splitext(base)
+    return ref if ext else f"{ref}.png"
+
+
+def _resolve_direction_template(raw_ref: str, target_id: str) -> str:
+    return (
+        raw_ref.replace("{dir}", target_id)
+        .replace("{direction}", target_id)
+        .replace("{direction_id}", target_id)
+        .replace("{id}", target_id)
+    )
+
+
+def _resolve_primary_drawing_candidates(raw_ref: str, direction_id: str) -> list[str]:
+    candidates: list[str] = []
+    has_template = any(tok in raw_ref for tok in _DIR_TEMPLATE_TOKENS)
+    if has_template:
+        templated = _resolve_direction_template(raw_ref, direction_id)
+        for cand in (templated, _with_png(templated)):
+            if cand not in candidates:
+                candidates.append(cand)
+    else:
+        stem = raw_ref[:-4] if raw_ref.lower().endswith(".png") else raw_ref
+        for cand in (f"{direction_id}-{stem}.png", _with_png(raw_ref), raw_ref):
+            if cand not in candidates:
+                candidates.append(cand)
+    return candidates
+
+
+def _find_shell_fallback_drawing(
+    raw_ref: str,
+    primary_candidates: Sequence[str],
+    direction_id: str,
+    available_drawings: set[str],
+) -> str | None:
+    primary_set = set(primary_candidates)
+    candidates: list[str] = []
+
+    def add_cand(c: str) -> None:
+        if c not in primary_set and c not in candidates:
+            candidates.append(c)
+
+    has_template = any(tok in raw_ref for tok in _DIR_TEMPLATE_TOKENS)
+    if has_template:
+        for shell_tok in ("_shell", "shell"):
+            t_ref = _resolve_direction_template(raw_ref, shell_tok)
+            add_cand(t_ref)
+            add_cand(_with_png(t_ref))
+
+    stem = raw_ref[:-4] if raw_ref.lower().endswith(".png") else raw_ref
+    for sep in ("-", "_", "/"):
+        pref = f"{direction_id}{sep}"
+        if raw_ref.startswith(pref):
+            tail = raw_ref[len(pref) :]
+            add_cand(_with_png(f"_shell{sep}{tail}"))
+            add_cand(f"_shell{sep}{tail}")
+            add_cand(_with_png(f"shell{sep}{tail}"))
+            add_cand(f"shell{sep}{tail}")
+
+    add_cand(f"_shell-{stem}.png")
+    add_cand(f"shell-{stem}.png")
+    add_cand(_with_png(f"_shell-{raw_ref}"))
+    add_cand(_with_png(f"shell-{raw_ref}"))
+
+    for cand in candidates:
+        if cand in available_drawings:
+            return cand
+    return None
+
+
+def _parse_optional_dry_run_point2d(val: Any, label: str) -> tuple[float, float] | None:
+    if val is None:
+        return None
+    if isinstance(val, Mapping):
+        return _parse_point2d(val, label)
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+        coords = [_clean_zero(_require_strict_float(elem, f"{label}[{i}]")) for i, elem in enumerate(val)]
+        if len(coords) == 0:
+            return None
+        if len(coords) != 2:
+            raise ValueError(f"{label} must be a 2D [x, y] coordinate pair (got {val!r}).")
+        return (coords[0], coords[1])
+    raise ValueError(f"{label} must be a 2D [x, y] coordinate pair (got {val!r}).")
+
+
+def validate_render_batch_dry_run(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Zero-I/O preflight validator for batch architectural renders: verifies cameras,
+    orientation vectors, reference drawings (with shell fallback warnings), reference
+    photos, confirmed dimensions, free-window quota pauses, and paid spend ceilings.
+    """
+    if not isinstance(spec, Mapping):
+        raise ValueError("validate_render_batch_dry_run spec must be a mapping.")
+
+    raw_directions = spec.get("directions")
+    raw_views = spec.get("views")
+    if not isinstance(raw_directions, Sequence) or isinstance(raw_directions, (str, bytes, bytearray)):
+        raise ValueError("spec.directions must be a sequence.")
+    if not isinstance(raw_views, Sequence) or isinstance(raw_views, (str, bytes, bytearray)):
+        raise ValueError("spec.views must be a sequence.")
+
+    raw_avail_drawings = _dual_get(spec, "available_drawings", "availableDrawings", ())
+    if raw_avail_drawings is None:
+        raw_avail_drawings = ()
+    if not isinstance(raw_avail_drawings, Sequence) or isinstance(raw_avail_drawings, (str, bytes, bytearray)):
+        raise ValueError("available_drawings must be a sequence of strings.")
+    available_drawings = {
+        _require_non_empty_str(d, f"available_drawings[{idx}]")
+        for idx, d in enumerate(raw_avail_drawings)
+    }
+
+    raw_avail_photos = _dual_get(spec, "available_photos", "availablePhotos", ())
+    if raw_avail_photos is None:
+        raw_avail_photos = ()
+    if not isinstance(raw_avail_photos, Sequence) or isinstance(raw_avail_photos, (str, bytes, bytearray)):
+        raise ValueError("available_photos must be a sequence of strings.")
+    available_photos = {
+        _require_non_empty_str(p, f"available_photos[{idx}]")
+        for idx, p in enumerate(raw_avail_photos)
+    }
+
+    raw_confirmed = _dual_get(spec, "room_confirmed", "roomConfirmed", False)
+    room_confirmed = False if raw_confirmed is None else _require_strict_bool(raw_confirmed, "room_confirmed")
+
+    raw_backend = spec.get("backend", "local")
+    backend = "local" if raw_backend is None else _require_non_empty_str(raw_backend, "backend")
+
+    raw_free_ids = _dual_get(spec, "free_backend_ids", "freeBackendIds", ("local", "codex"))
+    if raw_free_ids is None:
+        raw_free_ids = ("local", "codex")
+    if not isinstance(raw_free_ids, Sequence) or isinstance(raw_free_ids, (str, bytes, bytearray)):
+        raise ValueError("free_backend_ids must be a sequence of strings.")
+    free_backend_ids = {
+        _require_non_empty_str(fid, f"free_backend_ids[{idx}]")
+        for idx, fid in enumerate(raw_free_ids)
+    }
+
+    raw_quota = _dual_get(spec, "free_quota_per_window", "freeQuotaPerWindow", 45)
+    free_quota_per_window = _require_strict_int(
+        45 if raw_quota is None else raw_quota,
+        "free_quota_per_window",
+    )
+    if free_quota_per_window <= 0:
+        raise ValueError("free_quota_per_window must be > 0.")
+
+    raw_paid_rate = _dual_get(spec, "paid_usd_per_image", "paidUsdPerImage", 0.183)
+    paid_usd_per_image = _require_strict_float(
+        0.183 if raw_paid_rate is None else raw_paid_rate,
+        "paid_usd_per_image",
+    )
+    if paid_usd_per_image < 0.0:
+        raise ValueError("paid_usd_per_image must be >= 0.")
+
+    raw_max_spend = _dual_get(spec, "max_spend_usd", "maxSpendUsd", None)
+    max_spend_usd = (
+        None
+        if raw_max_spend is None
+        else _require_strict_float(raw_max_spend, "max_spend_usd")
+    )
+    if max_spend_usd is not None and max_spend_usd < 0.0:
+        raise ValueError("max_spend_usd must be >= 0 or None.")
+
+    raw_spent = _dual_get(spec, "spent_usd", "spentUsd", 0.0)
+    spent_usd = _require_strict_float(0.0 if raw_spent is None else raw_spent, "spent_usd")
+    if spent_usd < 0.0:
+        raise ValueError("spent_usd must be >= 0.")
+
+    parsed_directions: list[dict[str, Any]] = []
+    for idx, d_raw in enumerate(raw_directions):
+        if not isinstance(d_raw, Mapping):
+            raise ValueError(f"directions[{idx}] must be a mapping.")
+        d_id = _require_non_empty_str(d_raw.get("id"), f"directions[{idx}].id")
+        parsed_directions.append({"id": d_id, "raw": d_raw})
+
+    parsed_views: list[dict[str, Any]] = []
+    for idx, v_raw in enumerate(raw_views):
+        if not isinstance(v_raw, Mapping):
+            raise ValueError(f"views[{idx}] must be a mapping.")
+        v_id = _require_non_empty_str(v_raw.get("id"), f"views[{idx}].id")
+        cam_raw = v_raw.get("camera")
+        if cam_raw is not None and (isinstance(cam_raw, bool) or not isinstance(cam_raw, str)):
+            raise ValueError(f"views[{idx}].camera must be a string or None.")
+
+        from_raw = v_raw.get("from")
+        look_raw = _dual_get(v_raw, "look_at", "lookAt")
+        pt_from = _parse_optional_dry_run_point2d(from_raw, f"views[{idx}].from")
+        pt_look = _parse_optional_dry_run_point2d(look_raw, f"views[{idx}].look_at")
+        has_valid_vectors = (
+            pt_from is not None
+            and pt_look is not None
+            and math.hypot(pt_look[0] - pt_from[0], pt_look[1] - pt_from[1]) > 1e-6
+        )
+
+        drawings_raw = v_raw.get("drawings", ()) or ()
+        if not isinstance(drawings_raw, Sequence) or isinstance(drawings_raw, (str, bytes, bytearray)):
+            raise ValueError(f"views[{idx}].drawings must be a sequence of strings.")
+        drawings_list = [
+            _require_non_empty_str(dr, f"views[{idx}].drawings[{k}]")
+            for k, dr in enumerate(drawings_raw)
+        ]
+
+        photos_raw = v_raw.get("photos", ()) or ()
+        if not isinstance(photos_raw, Sequence) or isinstance(photos_raw, (str, bytes, bytearray)):
+            raise ValueError(f"views[{idx}].photos must be a sequence of strings.")
+        photos_list = [
+            _require_non_empty_str(ph, f"views[{idx}].photos[{k}]")
+            for k, ph in enumerate(photos_raw)
+        ]
+
+        parsed_views.append(
+            {
+                "id": v_id,
+                "camera": cam_raw.strip() if isinstance(cam_raw, str) else "",
+                "has_valid_vectors": has_valid_vectors,
+                "drawings": drawings_list,
+                "photos": photos_list,
+            }
+        )
+
+    view_reports: list[dict[str, Any]] = []
+    ready_views = 0
+    error_count = 0
+    warning_count = 0
+
+    for d_item in parsed_directions:
+        d_id = d_item["id"]
+        for v_item in parsed_views:
+            v_id = v_item["id"]
+            errors: list[dict[str, str]] = []
+            warnings: list[dict[str, str]] = []
+            resolved_refs: list[str] = []
+
+            if not v_item["camera"]:
+                errors.append(
+                    {
+                        "code": BATCH_RENDER_GATE_CODES["MISSING_VIEW_CAMERA"],
+                        "message": f"View {v_id!r} is missing a non-empty camera specification.",
+                    }
+                )
+
+            if not v_item["has_valid_vectors"]:
+                errors.append(
+                    {
+                        "code": BATCH_RENDER_GATE_CODES["MISSING_ORIENTATION_VECTORS"],
+                        "message": f"View {v_id!r} requires distinct finite 'from' and 'look_at' 2D vectors.",
+                    }
+                )
+
+            for raw_dr in v_item["drawings"]:
+                primary_cands = _resolve_primary_drawing_candidates(raw_dr, d_id)
+                matched_dr = next((c for c in primary_cands if c in available_drawings), None)
+                if matched_dr is not None:
+                    resolved_refs.append(matched_dr)
+                else:
+                    expected_dr = primary_cands[0]
+                    fallback_dr = _find_shell_fallback_drawing(
+                        raw_dr, primary_cands, d_id, available_drawings
+                    )
+                    if fallback_dr is not None:
+                        resolved_refs.append(fallback_dr)
+                        warnings.append(
+                            {
+                                "code": BATCH_RENDER_GATE_CODES["SHELL_DRAWING_FALLBACK"],
+                                "message": (
+                                    f"Direction {d_id!r} view {v_id!r} missing {expected_dr!r}; "
+                                    f"falling back to shell drawing {fallback_dr!r}."
+                                ),
+                            }
+                        )
+                    else:
+                        errors.append(
+                            {
+                                "code": BATCH_RENDER_GATE_CODES["MISSING_REFERENCE_DRAWING"],
+                                "message": (
+                                    f"Direction {d_id!r} view {v_id!r} missing required drawing {expected_dr!r}."
+                                ),
+                            }
+                        )
+
+            for raw_ph in v_item["photos"]:
+                resolved_ph = _resolve_direction_template(raw_ph, d_id)
+                if resolved_ph in available_photos:
+                    resolved_refs.append(resolved_ph)
+                else:
+                    errors.append(
+                        {
+                            "code": BATCH_RENDER_GATE_CODES["MISSING_REFERENCE_PHOTO"],
+                            "message": (
+                                f"Direction {d_id!r} view {v_id!r} missing required reference photo {resolved_ph!r}."
+                            ),
+                        }
+                    )
+
+            if not room_confirmed:
+                warnings.append(
+                    {
+                        "code": BATCH_RENDER_GATE_CODES["UNCONFIRMED_DIMENSIONS"],
+                        "message": "Room dimensions are unconfirmed (confirmed=False).",
+                    }
+                )
+
+            is_ready = len(errors) == 0
+            if is_ready:
+                ready_views += 1
+            error_count += len(errors)
+            warning_count += len(warnings)
+
+            view_reports.append(
+                {
+                    "direction_id": d_id,
+                    "view_id": v_id,
+                    "ready": is_ready,
+                    "errors": errors,
+                    "warnings": warnings,
+                    "resolved_refs": resolved_refs,
+                }
+            )
+
+    total_views = len(view_reports)
+    is_free = backend in free_backend_ids
+    total_images = total_views
+    if is_free:
+        windows_needed = math.ceil(total_images / free_quota_per_window) if total_images > 0 else 0
+        quota_pauses = max(0, windows_needed - 1)
+        estimated_cost_usd = round(0.0, 6)
+    else:
+        windows_needed = 1 if total_images > 0 else 0
+        quota_pauses = 0
+        estimated_cost_usd = round(_clean_zero(total_images * paid_usd_per_image), 6)
+
+    exceeds_ceiling = (
+        max_spend_usd is not None
+        and (spent_usd + estimated_cost_usd) > max_spend_usd + 1e-9
+    )
+
+    valid = total_views > 0 and error_count == 0 and not exceeds_ceiling
+    return {
+        "valid": valid,
+        "total_views": total_views,
+        "ready_views": ready_views,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "view_reports": view_reports,
+        "forecast": {
+            "backend": backend,
+            "is_free": is_free,
+            "total_images": total_images,
+            "windows_needed": windows_needed,
+            "quota_pauses": quota_pauses,
+            "estimated_cost_usd": estimated_cost_usd,
+            "exceeds_ceiling": exceeds_ceiling,
+        },
+    }
+
+
+class PilotSpendBatchGate:
+    """
+    Stateful batch render gate enforcing room-model sign-off, pilot-first direction
+    gating, explicit paid-spend authorization, hard USD spend ceilings, and a
+    consecutive-failure circuit breaker.
+    """
+
+    def __init__(self, options: Mapping[str, Any] | None = None) -> None:
+        if options is not None and not isinstance(options, Mapping):
+            raise ValueError("PilotSpendBatchGate options must be a mapping or None.")
+        opts = options or {}
+
+        raw_default = _dual_get(opts, "default_backend", "defaultBackend", "local")
+        self._default_backend = (
+            "local"
+            if raw_default is None
+            else _require_non_empty_str(raw_default, "default_backend")
+        )
+
+        raw_fb = _dual_get(opts, "fallback_backend", "fallbackBackend", None)
+        if raw_fb is None or (isinstance(raw_fb, str) and not raw_fb.strip()):
+            self._fallback_backend: str | None = None
+        else:
+            self._fallback_backend = _require_non_empty_str(raw_fb, "fallback_backend")
+
+        raw_free = _dual_get(opts, "free_backends", "freeBackends", ("local", "codex"))
+        if raw_free is None:
+            raw_free = ("local", "codex")
+        if not isinstance(raw_free, Sequence) or isinstance(raw_free, (str, bytes, bytearray)):
+            raise ValueError("free_backends must be a sequence of strings.")
+        self._free_backends: tuple[str, ...] = tuple(
+            _require_non_empty_str(b, f"free_backends[{idx}]")
+            for idx, b in enumerate(raw_free)
+        )
+        self._free_backend_set: frozenset[str] = frozenset(self._free_backends)
+
+        raw_max_spend = _dual_get(opts, "max_spend_usd", "maxSpendUsd", None)
+        self._max_spend_usd: float | None = (
+            None
+            if raw_max_spend is None
+            else _require_strict_float(raw_max_spend, "max_spend_usd")
+        )
+        if self._max_spend_usd is not None and self._max_spend_usd < 0.0:
+            raise ValueError("max_spend_usd must be >= 0 or None.")
+
+        raw_init_spent = _dual_get(opts, "initial_spent_usd", "initialSpentUsd", 0.0)
+        self._spent_usd: float = round(
+            _require_strict_float(0.0 if raw_init_spent is None else raw_init_spent, "initial_spent_usd"),
+            6,
+        )
+        if self._spent_usd < 0.0:
+            raise ValueError("initial_spent_usd must be >= 0.")
+
+        raw_max_fail = _dual_get(opts, "max_consecutive_failures", "maxConsecutiveFailures", 3)
+        self._max_consecutive_failures: int = _require_strict_int(
+            3 if raw_max_fail is None else raw_max_fail,
+            "max_consecutive_failures",
+        )
+        if self._max_consecutive_failures <= 0:
+            raise ValueError("max_consecutive_failures must be >= 1.")
+
+        raw_pilot_id = _dual_get(opts, "pilot_direction_id", "pilotDirectionId", None)
+        if raw_pilot_id is None or (isinstance(raw_pilot_id, str) and not raw_pilot_id.strip()):
+            self._pilot_direction_id: str | None = None
+        else:
+            self._pilot_direction_id = _require_non_empty_str(raw_pilot_id, "pilot_direction_id")
+
+        self._consecutive_failures: int = 0
+        self._approvals: dict[str, dict[str, Any]] = {}
+        self._ledger: list[dict[str, Any]] = []
+        self._audit_log: list[dict[str, Any]] = []
+
+        raw_approvals = _dual_get(opts, "initial_approvals", "initialApprovals", None)
+        if raw_approvals is not None:
+            if not isinstance(raw_approvals, Mapping):
+                raise ValueError("initial_approvals must be a mapping.")
+            for gate_name, meta in raw_approvals.items():
+                self._validate_gate_name(gate_name)
+                if meta is False or meta is None:
+                    continue
+                if meta is True:
+                    self.approve_gate(gate_name, by="client", note="")
+                elif isinstance(meta, Mapping):
+                    if "approved" in meta:
+                        approved_val = meta["approved"]
+                        if not isinstance(approved_val, bool):
+                            raise ValueError(
+                                f"initial_approvals[{gate_name!r}].approved must be a boolean (got {approved_val!r})."
+                            )
+                    if "by" in meta:
+                        raw_meta_by = meta["by"]
+                        if isinstance(raw_meta_by, bool) or not isinstance(raw_meta_by, str):
+                            raise ValueError(
+                                f"initial_approvals[{gate_name!r}].by must be a string (got {raw_meta_by!r})."
+                            )
+                    if "note" in meta:
+                        raw_meta_note = meta["note"]
+                        if isinstance(raw_meta_note, bool) or not isinstance(raw_meta_note, str):
+                            raise ValueError(
+                                f"initial_approvals[{gate_name!r}].note must be a string (got {raw_meta_note!r})."
+                            )
+                    if meta.get("approved", True) is False:
+                        continue
+                    by_val = meta.get("by", "client")
+                    if not by_val.strip():
+                        raise ValueError(f"initial_approvals[{gate_name!r}].by must be a non-empty string.")
+                    note_val = meta.get("note", "")
+                    self.approve_gate(gate_name, by=by_val.strip(), note=note_val.strip())
+                else:
+                    raise ValueError(f"Invalid initial approval metadata for gate {gate_name!r}.")
+
+    @staticmethod
+    def _validate_gate_name(gate: Any) -> str:
+        if isinstance(gate, bool) or not isinstance(gate, str) or gate not in VALID_BATCH_RENDER_GATES:
+            raise ValueError(
+                f"Invalid gate {gate!r}; must be one of {VALID_BATCH_RENDER_GATES}."
+            )
+        return gate
+
+    def _is_spend_ceiling_tripped(self, backend_to_check: str | None = None) -> bool:
+        if self._max_spend_usd is None:
+            return False
+        if self._spent_usd > self._max_spend_usd + 1e-9:
+            return True
+        if self._max_spend_usd > 0.0 and self._spent_usd >= self._max_spend_usd - 1e-9:
+            return True
+        effective_backend = self._default_backend if backend_to_check is None else backend_to_check
+        if (
+            self._max_spend_usd == 0.0
+            and effective_backend not in self._free_backend_set
+        ):
+            return True
+        return False
+
+    def approve_gate(
+        self,
+        gate: str,
+        by_or_meta: Any = _UNSET,
+        note: Any = _UNSET,
+        *,
+        by: Any = _UNSET,
+    ) -> dict[str, Any]:
+        g = self._validate_gate_name(gate)
+
+        if isinstance(by_or_meta, Mapping):
+            if "approved" in by_or_meta:
+                app_flag = by_or_meta["approved"]
+                if not isinstance(app_flag, bool):
+                    raise ValueError(f"Approval 'approved' field must be a boolean (got {app_flag!r}).")
+                if app_flag is False:
+                    raise ValueError("approve_gate cannot be called with approved=False; use revoke_gate.")
+            raw_b = by_or_meta["by"] if "by" in by_or_meta else ("client" if by is _UNSET else by)
+            raw_n = by_or_meta["note"] if "note" in by_or_meta else ("" if note is _UNSET else note)
+        else:
+            raw_b = by if by is not _UNSET else ("client" if by_or_meta is _UNSET else by_or_meta)
+            raw_n = "" if note is _UNSET else note
+
+        if isinstance(raw_b, bool) or not isinstance(raw_b, str) or not raw_b.strip():
+            raise ValueError(f"Approval 'by' must be a non-empty string (got {raw_b!r}).")
+        if isinstance(raw_n, bool) or not isinstance(raw_n, str):
+            raise ValueError(f"Approval 'note' must be a string (got {raw_n!r}).")
+
+        resolved_by = raw_b.strip()
+        resolved_note = raw_n.strip()
+
+        record = {"approved": True, "by": resolved_by, "note": resolved_note}
+        self._approvals[g] = record
+        self._audit_log.append({"action": "approve", "gate": g, "by": resolved_by, "note": resolved_note})
+        return {"ok": True, "gate": g, **record}
+
+    def revoke_gate(self, gate: str, reason: str | Mapping[str, Any] = _UNSET) -> dict[str, Any]:  # type: ignore[assignment]
+        g = self._validate_gate_name(gate)
+        if reason is _UNSET:
+            clean_reason = ""
+        elif isinstance(reason, Mapping):
+            if "reason" in reason:
+                raw_r = reason["reason"]
+                if isinstance(raw_r, bool) or not isinstance(raw_r, str):
+                    raise ValueError("Revocation reason must be a string.")
+                clean_reason = raw_r.strip()
+            else:
+                clean_reason = ""
+        else:
+            if isinstance(reason, bool) or not isinstance(reason, str):
+                raise ValueError("Revocation reason must be a string.")
+            clean_reason = reason.strip()
+
+        self._approvals.pop(g, None)
+        self._audit_log.append({"action": "revoke", "gate": g, "reason": clean_reason})
+        return {"ok": True, "gate": g, "approved": False, "reason": clean_reason}
+
+    def is_approved(self, gate: Any) -> bool:
+        if isinstance(gate, bool) or not isinstance(gate, str) or gate not in VALID_BATCH_RENDER_GATES:
+            return False
+        entry = self._approvals.get(gate)
+        return bool(entry and entry.get("approved") is True)
+
+    def resolve_backend(self, requested: str | None = None) -> dict[str, Any]:
+        if requested is None:
+            target = self._default_backend
+            source = "default"
+        else:
+            target = _require_non_empty_str(requested, "requested")
+            source = "requested"
+
+        if target in self._free_backend_set:
+            return {
+                "ok": True,
+                "backend": target,
+                "source": source,
+                "code": None,
+                "reason": None,
+            }
+
+        if not self.is_approved("spend"):
+            return {
+                "ok": False,
+                "backend": None,
+                "source": source,
+                "code": BATCH_RENDER_GATE_CODES["SPEND_GATE_UNAPPROVED"],
+                "reason": f'Paid backend "{target}" requires explicit "spend" gate approval.',
+            }
+
+        if self._max_spend_usd is not None and self._spent_usd >= self._max_spend_usd - 1e-9:
+            return {
+                "ok": False,
+                "backend": None,
+                "source": source,
+                "code": BATCH_RENDER_GATE_CODES["SPEND_CEILING_EXCEEDED"],
+                "reason": (
+                    f'Paid backend "{target}" blocked: spend ${self._spent_usd:.3f} >= '
+                    f"ceiling ${self._max_spend_usd:.3f}."
+                ),
+            }
+
+        return {
+            "ok": True,
+            "backend": target,
+            "source": source,
+            "code": None,
+            "reason": None,
+        }
+
+    def resolve_fallback(self, current_backend: str | None = None) -> dict[str, Any]:
+        if current_backend is None or (isinstance(current_backend, str) and not current_backend.strip()):
+            curr = self._default_backend
+        else:
+            curr = _require_non_empty_str(current_backend, "current_backend")
+        fb = self._fallback_backend
+        if fb is None or fb == curr:
+            return {
+                "ok": False,
+                "backend": None,
+                "code": None,
+                "reason": "No distinct fallback backend configured.",
+            }
+
+        if fb in self._free_backend_set:
+            return {
+                "ok": True,
+                "backend": fb,
+                "code": None,
+                "reason": None,
+            }
+
+        if not self.is_approved("spend"):
+            return {
+                "ok": False,
+                "backend": None,
+                "code": BATCH_RENDER_GATE_CODES["SPEND_GATE_UNAPPROVED"],
+                "reason": f'Paid fallback backend "{fb}" blocked because "spend" gate is unapproved.',
+            }
+
+        if self._max_spend_usd is not None and self._spent_usd >= self._max_spend_usd - 1e-9:
+            return {
+                "ok": False,
+                "backend": None,
+                "code": BATCH_RENDER_GATE_CODES["SPEND_CEILING_EXCEEDED"],
+                "reason": f'Paid fallback backend "{fb}" blocked because spend ceiling is reached.',
+            }
+
+        return {
+            "ok": True,
+            "backend": fb,
+            "code": None,
+            "reason": None,
+        }
+
+    def plan_batch_todo(self, tasks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes, bytearray)):
+            raise ValueError("tasks must be a sequence of task mappings.")
+
+        norm_tasks: list[dict[str, Any]] = []
+        for idx, t in enumerate(tasks):
+            if not isinstance(t, Mapping):
+                raise ValueError(f"tasks[{idx}] must be a mapping.")
+            d_id = _require_non_empty_str(
+                _dual_get(t, "direction_id", "directionId"),
+                f"tasks[{idx}].direction_id",
+            )
+            v_id = _require_non_empty_str(
+                _dual_get(t, "view_id", "viewId"),
+                f"tasks[{idx}].view_id",
+            )
+            raw_done = t.get("completed", False)
+            done = False if raw_done is None else _require_strict_bool(raw_done, f"tasks[{idx}].completed")
+            norm_tasks.append({"direction_id": d_id, "view_id": v_id, "completed": done})
+
+        if norm_tasks and self._pilot_direction_id is None:
+            self._pilot_direction_id = norm_tasks[0]["direction_id"]
+
+        if not self.is_approved("room-model"):
+            return {
+                "ok": False,
+                "code": BATCH_RENDER_GATE_CODES["ROOM_MODEL_UNAPPROVED"],
+                "allowed_tasks": [],
+                "blocked_reason": 'Gate "room-model" must be approved before running batch renders.',
+                "pilot_restricted": False,
+            }
+
+        if self._consecutive_failures >= self._max_consecutive_failures:
+            return {
+                "ok": False,
+                "code": BATCH_RENDER_GATE_CODES["CONSECUTIVE_FAILURES_ABORT"],
+                "allowed_tasks": [],
+                "blocked_reason": (
+                    f"Circuit breaker tripped after {self._consecutive_failures} consecutive failures."
+                ),
+                "pilot_restricted": False,
+            }
+
+        if self._is_spend_ceiling_tripped():
+            return {
+                "ok": False,
+                "code": BATCH_RENDER_GATE_CODES["SPEND_CEILING_EXCEEDED"],
+                "allowed_tasks": [],
+                "blocked_reason": (
+                    f"Spend ceiling (${self._max_spend_usd:.3f}) reached (spent ${self._spent_usd:.3f})."
+                ),
+                "pilot_restricted": False,
+            }
+
+        pending = [t for t in norm_tasks if not t["completed"]]
+        if not pending:
+            return {
+                "ok": True,
+                "code": None,
+                "allowed_tasks": [],
+                "blocked_reason": None,
+                "pilot_restricted": False,
+            }
+
+        pilot_dir = self._pilot_direction_id or norm_tasks[0]["direction_id"]
+
+        if not self.is_approved("pilot"):
+            pilot_pending = [t for t in pending if t["direction_id"] == pilot_dir]
+            later_pending = [t for t in pending if t["direction_id"] != pilot_dir]
+            if pilot_pending:
+                return {
+                    "ok": True,
+                    "code": None,
+                    "allowed_tasks": pilot_pending,
+                    "blocked_reason": None,
+                    "pilot_restricted": True,
+                }
+            if later_pending:
+                return {
+                    "ok": False,
+                    "code": BATCH_RENDER_GATE_CODES["PILOT_UNAPPROVED"],
+                    "allowed_tasks": [],
+                    "blocked_reason": (
+                        f'Pilot direction "{pilot_dir}" is complete; approve gate "pilot" before rendering remaining directions.'
+                    ),
+                    "pilot_restricted": True,
+                }
+
+        return {
+            "ok": True,
+            "code": None,
+            "allowed_tasks": pending,
+            "blocked_reason": None,
+            "pilot_restricted": False,
+        }
+
+    def record_outcome(self, outcome: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(outcome, Mapping):
+            raise ValueError("outcome must be a mapping.")
+        d_id = _require_non_empty_str(
+            _dual_get(outcome, "direction_id", "directionId"),
+            "outcome.direction_id",
+        )
+        v_id = _require_non_empty_str(
+            _dual_get(outcome, "view_id", "viewId"),
+            "outcome.view_id",
+        )
+        outcome_ok = _require_strict_bool(outcome.get("ok"), "outcome.ok")
+
+        raw_cost = _dual_get(outcome, "cost_usd", "costUsd", 0.0)
+        cost_usd = _require_strict_float(0.0 if raw_cost is None else raw_cost, "outcome.cost_usd")
+        if cost_usd < 0.0:
+            raise ValueError("outcome.cost_usd must be >= 0.")
+
+        raw_backend = outcome.get("backend", self._default_backend)
+        backend = (
+            self._default_backend
+            if raw_backend is None
+            else _require_non_empty_str(raw_backend, "outcome.backend")
+        )
+
+        if self._pilot_direction_id is None:
+            self._pilot_direction_id = d_id
+
+        self._spent_usd = round(self._spent_usd + cost_usd, 6)
+        if outcome_ok:
+            self._consecutive_failures = 0
+        else:
+            self._consecutive_failures += 1
+
+        self._ledger.append(
+            {
+                "direction_id": d_id,
+                "view_id": v_id,
+                "ok": outcome_ok,
+                "cost_usd": round(cost_usd, 6),
+                "backend": backend,
+            }
+        )
+
+        remaining_budget = (
+            None
+            if self._max_spend_usd is None
+            else round(max(0.0, self._max_spend_usd - self._spent_usd), 6)
+        )
+
+        halted_code: str | None = None
+        if self._consecutive_failures >= self._max_consecutive_failures:
+            halted_code = BATCH_RENDER_GATE_CODES["CONSECUTIVE_FAILURES_ABORT"]
+        elif self._is_spend_ceiling_tripped(backend) or self._is_spend_ceiling_tripped():
+            halted_code = BATCH_RENDER_GATE_CODES["SPEND_CEILING_EXCEEDED"]
+
+        return {
+            "ok": halted_code is None,
+            "spent_usd": self._spent_usd,
+            "remaining_budget_usd": remaining_budget,
+            "consecutive_failures": self._consecutive_failures,
+            "halted_code": halted_code,
+        }
+
+    def get_state(self) -> dict[str, Any]:
+        remaining_budget = (
+            None
+            if self._max_spend_usd is None
+            else round(max(0.0, self._max_spend_usd - self._spent_usd), 6)
+        )
+        return {
+            "approvals": {k: dict(v) for k, v in self._approvals.items()},
+            "spent_usd": self._spent_usd,
+            "max_spend_usd": self._max_spend_usd,
+            "remaining_budget_usd": remaining_budget,
+            "consecutive_failures": self._consecutive_failures,
+            "max_consecutive_failures": self._max_consecutive_failures,
+            "default_backend": self._default_backend,
+            "fallback_backend": self._fallback_backend,
+            "free_backends": list(self._free_backends),
+            "pilot_direction_id": self._pilot_direction_id,
+            "ledger": [dict(entry) for entry in self._ledger],
+            "audit_log": [dict(entry) for entry in self._audit_log],
+        }
+
+
+def create_pilot_spend_batch_gate(
+    options: Mapping[str, Any] | None = None,
+) -> PilotSpendBatchGate:
+    """Factory creating a validated `PilotSpendBatchGate` instance."""
+    return PilotSpendBatchGate(options)

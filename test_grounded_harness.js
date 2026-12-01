@@ -974,4 +974,55 @@ describe('@krusch/toolkit/grounded-harness — Scale-Aware & Low-Tool-Call Harne
     assert.equal(finalStats.staleGroundingBlocks, 1);
     assert.equal(finalStats.infallibleAuditBlocks, 1);
   });
+
+  test('EchoMERIT validateToolOutputContract enforces schema, numeric/unit/quantity bounds, ReDoS-safe citations, sum conservation & out-of-scope refusal', async () => {
+    const { TOOL_OUTPUT_DEFECT_CODES, validateToolOutputContract } = await import('./index.js');
+
+    const clean = validateToolOutputContract(
+      {
+        dose: { value: 50, unit: 'MG' },
+        principal: 100,
+        interest: 25.5,
+        total: 125.5,
+        zeroFlag: 0,
+        boolFlag: false,
+        citations: ['[DOC-1]', '[DOC-2]']
+      },
+      {
+        requiredFields: ['zeroFlag', 'boolFlag'],
+        numericRanges: { dose: { min: 10, max: 100 }, total: { min: 0 } },
+        expectedUnits: { dose: 'mg' },
+        caseInsensitiveUnits: true,
+        requireCitations: { minCount: 2 },
+        sumConsistency: [{ parts: ['principal', 'interest'], total: 'total', tolerance: 1e-6 }]
+      }
+    );
+    assert.equal(clean.valid, true);
+    assert.equal(clean.status, 'VALID');
+
+    // Missing part in sumConsistency must NOT silently pass
+    const missingPart = validateToolOutputContract(
+      { principal: 100, interest: null, total: 999 },
+      { sumConsistency: [{ parts: ['principal', 'interest'], total: 'total' }] }
+    );
+    assert.equal(missingPart.valid, false);
+    assert.ok(missingPart.defects.some((d) => d.code === TOOL_OUTPUT_DEFECT_CODES.FORMULA_CONSISTENCY_MISMATCH));
+
+    // ReDoS nested quantifier regex is deterministically rejected
+    const redos = validateToolOutputContract('hello [SRC-1]', {
+      parseJson: false,
+      requireCitations: { pattern: '(a+)+$' }
+    });
+    assert.equal(redos.valid, false);
+    assert.ok(redos.defects.some((d) => d.code === TOOL_OUTPUT_DEFECT_CODES.INVALID_CONTRACT_REGEX));
+
+    // Out-of-scope field triggers deterministic OUT_OF_SCOPE_REFUSED
+    const oos = validateToolOutputContract(
+      { meta: { unsupported_query: true } },
+      { outOfScopeField: 'meta.unsupported_query', refusalMessage: 'Out of deterministic tool scope.' }
+    );
+    assert.equal(oos.valid, false);
+    assert.equal(oos.status, 'OUT_OF_SCOPE_REFUSED');
+    assert.equal(oos.defects[0].code, TOOL_OUTPUT_DEFECT_CODES.OUT_OF_SCOPE_QUERY);
+  });
 });

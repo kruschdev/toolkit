@@ -541,3 +541,78 @@ def test_carbon_audit_regressions_all_four_patterns(tmp_path: Path):
 
     pep701 = "x = f'{\n1 + 1\n}'; import cycle_target\n"
     assert [i["specifier"] for i in extract_runtime_imports(pep701, language="python")] == ["cycle_target"]
+
+
+def test_echomerit_validate_tool_output_contract_parity() -> None:
+    from krusch_toolkit import TOOL_OUTPUT_DEFECT_CODES, validate_tool_output_contract
+
+    clean = validate_tool_output_contract(
+        {
+            "dose": {"value": 50, "unit": "MG"},
+            "principal": 100,
+            "interest": 25.5,
+            "total": 125.5,
+            "zero_flag": 0,
+            "bool_flag": False,
+            "citations": ["[DOC-1]", "[DOC-2]"],
+        },
+        {
+            "required_fields": ["zero_flag", "bool_flag"],
+            "numeric_ranges": {"dose": {"min": 10, "max": 100}, "total": {"min": 0}},
+            "expected_units": {"dose": "mg"},
+            "case_insensitive_units": True,
+            "require_citations": {"min_count": 2},
+            "sum_consistency": [{"parts": ["principal", "interest"], "total": "total", "tolerance": 1e-6}],
+        },
+    )
+    assert clean["valid"] is True
+    assert clean["status"] == "VALID"
+
+    # Python bool must never pass as a numeric field
+    bool_num = validate_tool_output_contract(
+        {"count": True},
+        {"numeric_ranges": {"count": {"min": 0, "max": 10, "integer": True}}},
+    )
+    assert bool_num["valid"] is False
+    assert any(d["code"] == TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"] for d in bool_num["defects"])
+
+    # Missing part in sum_consistency must NOT silently pass
+    missing_part = validate_tool_output_contract(
+        {"principal": 100, "interest": None, "total": 999},
+        {"sum_consistency": [{"parts": ["principal", "interest"], "total": "total"}]},
+    )
+    assert missing_part["valid"] is False
+    assert any(
+        d["code"] == TOOL_OUTPUT_DEFECT_CODES["FORMULA_CONSISTENCY_MISMATCH"]
+        for d in missing_part["defects"]
+    )
+
+    # ReDoS nested quantifier and pattern min_count
+    redos = validate_tool_output_contract(
+        "hello [SRC-1]",
+        {"parse_json": False, "require_citations": {"pattern": "(a+)+$"}},
+    )
+    assert redos["valid"] is False
+    assert any(d["code"] == TOOL_OUTPUT_DEFECT_CODES["INVALID_CONTRACT_REGEX"] for d in redos["defects"])
+
+    one_cite = validate_tool_output_contract(
+        "Verified [SRC-1] only.",
+        {"parse_json": False, "require_citations": {"pattern": r"\[SRC-\d+\]", "min_count": 2}},
+    )
+    assert one_cite["valid"] is False
+    assert one_cite["defects"][0]["code"] == TOOL_OUTPUT_DEFECT_CODES["MISSING_EVIDENCE_CITATION"]
+
+    two_cites = validate_tool_output_contract(
+        "Verified [SRC-1] and [SRC-2].",
+        {"parse_json": False, "require_citations": {"pattern": r"\[SRC-\d+\]", "min_count": 2}},
+    )
+    assert two_cites["valid"] is True
+
+    # Out-of-scope field gate
+    oos = validate_tool_output_contract(
+        {"meta": {"unsupported": True}},
+        {"out_of_scope_field": "meta.unsupported", "refusal_message": "Outside scope."},
+    )
+    assert oos["valid"] is False
+    assert oos["status"] == "OUT_OF_SCOPE_REFUSED"
+    assert oos["defects"][0]["code"] == TOOL_OUTPUT_DEFECT_CODES["OUT_OF_SCOPE_QUERY"]

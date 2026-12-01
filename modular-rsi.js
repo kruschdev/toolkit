@@ -113,6 +113,17 @@ export const SPLICE_TRIGGER_REASONS = Object.freeze({
 });
 
 /**
+ * DetourBench trajectory efficiency classifications relative to exact minimum-action bounds
+ * and post-run residual work (arXiv:2611.20844).
+ */
+export const DETOUR_EFFICIENCY_CLASSES = Object.freeze({
+    OPTIMAL: 'optimal',
+    BOUNDED_DETOUR: 'bounded_detour',
+    STOPPED_SHORT: 'stopped_short',
+    WANDERING_EXHAUSTED: 'wandering_exhausted'
+});
+
+/**
  * Canonical Proposer & Selector SIM guidance rules from arXiv:2611.18856 (Appendix D.2).
  */
 export const SIM_GUIDANCE_RULES = Object.freeze([
@@ -2556,5 +2567,282 @@ export function scoreSpliceOptionContinuations(optionsInput = [], config = {}) {
         bestOption,
         graduatedFromAllFail: Boolean(bestOption && bestOption.oraclePassCount > 0),
         correlation: computeContinuationTaskCorrelation(correlationPairs)
+    };
+}
+
+/**
+ * Evaluates an agent trajectory against an exact minimum-action bound ($L^*$) and residual
+ * state-criteria distance ($d_{\text{res}} = C_{\text{total}} - C_{\text{passed}}$), separating
+ * optimal execution, bounded detours, premature stopping-short, and budget-exhausted wandering
+ * (DetourBench, arXiv:2611.20844).
+ *
+ * @param {Object} [input={}]
+ * @returns {Object}
+ */
+export function evaluateTrajectoryDetourMetrics(input = {}) {
+    if (!input || typeof input !== 'object') {
+        throw new Error('[DetourBench] evaluateTrajectoryDetourMetrics requires an input object.');
+    }
+
+    const rawMinBound = Number(input.minActionBound);
+    const minActionBound = Number.isFinite(rawMinBound) && rawMinBound >= 1 ? Math.trunc(rawMinBound) : 1;
+
+    const rawActual = Number(input.actualSteps ?? input.totalToolSteps);
+    const actualSteps = Number.isFinite(rawActual) && rawActual >= 0 ? Math.trunc(rawActual) : 0;
+
+    const rawFailedSteps = Number(input.failedSteps ?? input.failedToolSteps ?? 0);
+    const failedSteps = Number.isFinite(rawFailedSteps) && rawFailedSteps >= 0
+        ? Math.min(actualSteps, Math.trunc(rawFailedSteps))
+        : 0;
+
+    const rawCriteriaTotal = Number(input.criteriaTotal ?? 1);
+    const criteriaTotal = Number.isFinite(rawCriteriaTotal) && rawCriteriaTotal >= 1
+        ? Math.trunc(rawCriteriaTotal)
+        : 1;
+
+    const rawCriteriaPassed = Number(
+        input.criteriaPassed !== undefined ? input.criteriaPassed : (input.strictPassed ? criteriaTotal : 0)
+    );
+    const criteriaPassed = Number.isFinite(rawCriteriaPassed)
+        ? Math.max(0, Math.min(criteriaTotal, Math.trunc(rawCriteriaPassed)))
+        : 0;
+
+    const residualWork = criteriaTotal - criteriaPassed;
+    const residualRatio = Number((residualWork / criteriaTotal).toFixed(4));
+    const detourSteps = Math.max(0, actualSteps - minActionBound);
+    const detourRatio = Number((actualSteps / minActionBound).toFixed(4));
+    const actionOptimality = actualSteps > 0 && residualWork === 0
+        ? Number(Math.min(1, minActionBound / actualSteps).toFixed(4))
+        : 0;
+
+    const rawTurns = Number(input.turnsExecuted ?? 0);
+    const rawMaxTurns = Number(input.maxTurns ?? 0);
+    const budgetExhausted =
+        Boolean(input.aborted) ||
+        (Number.isFinite(rawTurns) && Number.isFinite(rawMaxTurns) && rawMaxTurns > 0 && rawTurns >= rawMaxTurns);
+
+    const rawOptimalSlack = Number(input.optimalDetourRatioCeiling ?? 1.25);
+    const optimalSlack = Number.isFinite(rawOptimalSlack) && rawOptimalSlack >= 1 ? rawOptimalSlack : 1.25;
+
+    let efficiencyClass;
+    if (residualWork === 0) {
+        efficiencyClass = detourRatio <= optimalSlack
+            ? DETOUR_EFFICIENCY_CLASSES.OPTIMAL
+            : DETOUR_EFFICIENCY_CLASSES.BOUNDED_DETOUR;
+    } else if (!budgetExhausted) {
+        efficiencyClass = DETOUR_EFFICIENCY_CLASSES.STOPPED_SHORT;
+    } else {
+        efficiencyClass = DETOUR_EFFICIENCY_CLASSES.WANDERING_EXHAUSTED;
+    }
+
+    return {
+        taskId: input.taskId ? String(input.taskId) : null,
+        minActionBound,
+        actualSteps,
+        detourSteps,
+        detourRatio,
+        failedSteps,
+        actionOptimality,
+        criteriaPassed,
+        criteriaTotal,
+        residualWork,
+        residualRatio,
+        efficiencyClass
+    };
+}
+
+/**
+ * Aggregates DetourBench minimum-action-bound & residual-work metrics across a task cohort.
+ *
+ * @param {Array<Object>} [items=[]]
+ * @returns {Object}
+ */
+export function summarizeDetourCohort(items = []) {
+    const evaluated = (Array.isArray(items) ? items : [])
+        .filter((x) => x && typeof x === 'object')
+        .map((x) => (x.efficiencyClass ? x : evaluateTrajectoryDetourMetrics(x)));
+
+    const classCounts = Object.create(null);
+    for (const cls of Object.values(DETOUR_EFFICIENCY_CLASSES)) {
+        classCounts[cls] = 0;
+    }
+
+    let sumDetourRatio = 0;
+    let sumOptimality = 0;
+    let sumResidualWork = 0;
+    let solvedCount = 0;
+    let sumSolvedDetourRatio = 0;
+
+    for (const row of evaluated) {
+        if (Object.hasOwn(classCounts, row.efficiencyClass)) {
+            classCounts[row.efficiencyClass] += 1;
+        }
+        sumDetourRatio += row.detourRatio;
+        sumOptimality += row.actionOptimality;
+        sumResidualWork += row.residualWork;
+        if (row.residualWork === 0) {
+            solvedCount += 1;
+            sumSolvedDetourRatio += row.detourRatio;
+        }
+    }
+
+    const n = evaluated.length;
+    return {
+        totalTasks: n,
+        solvedCount,
+        meanDetourRatio: n > 0 ? Number((sumDetourRatio / n).toFixed(4)) : 0,
+        meanSolvedDetourRatio: solvedCount > 0 ? Number((sumSolvedDetourRatio / solvedCount).toFixed(4)) : null,
+        meanActionOptimality: n > 0 ? Number((sumOptimality / n).toFixed(4)) : 0,
+        totalResidualWork: sumResidualWork,
+        classBreakdown: { ...classCounts },
+        rows: evaluated
+    };
+}
+
+/**
+ * Evaluates structured knowledge coverage across orthogonal research/audit directions (breadth)
+ * and ordered multi-hop causal/evidence chains (contiguous depth), flagging ungrounded downstream
+ * leapfrog assertions (DRBench Pro, arXiv:2611.34852).
+ *
+ * @param {Object} [params={}]
+ * @returns {Object}
+ */
+export function evaluateKnowledgeChainCoverage(params = {}) {
+    if (!params || typeof params !== 'object') {
+        throw new Error('[DRBench] evaluateKnowledgeChainCoverage requires a params object.');
+    }
+
+    const directions = Array.isArray(params.directions) ? params.directions : [];
+    const rawFindings = Array.isArray(params.findings) ? params.findings : [];
+    const normalizedFindings = rawFindings
+        .filter((f) => f && (typeof f === 'string' || typeof f === 'object'))
+        .map((f) => {
+            if (typeof f === 'string') {
+                return { text: f.toLowerCase(), citations: [], verified: true };
+            }
+            const text = String(f.text || f.claim || f.content || '').toLowerCase();
+            const citations = Array.isArray(f.citations)
+                ? f.citations.map((c) => String(c || '').trim()).filter(Boolean)
+                : typeof f.citation === 'string' && f.citation.trim()
+                    ? [f.citation.trim()]
+                    : [];
+            return {
+                text,
+                citations,
+                verified: f.verified !== false
+            };
+        });
+
+    const perDirection = [];
+    let activeDirections = 0;
+    let coveredDirections = 0;
+    let totalWeight = 0;
+    let weightedContiguousDepth = 0;
+    let weightedRawDepth = 0;
+    let leapfrogHallucinationCount = 0;
+
+    for (let dIdx = 0; dIdx < directions.length; dIdx++) {
+        const dir = directions[dIdx];
+        if (!dir || typeof dir !== 'object') continue;
+        const directionId = String(dir.directionId || dir.id || `dir_${dIdx + 1}`).trim();
+        const chain = Array.isArray(dir.chain) ? dir.chain.filter((s) => s && typeof s === 'object') : [];
+        if (chain.length === 0) continue;
+
+        const rawW = Number(dir.weight ?? 1);
+        const weight = Number.isFinite(rawW) && rawW > 0 ? rawW : 1;
+        activeDirections += 1;
+        totalWeight += weight;
+
+        let chainBroken = false;
+        let contiguousSteps = 0;
+        let rawGroundedSteps = 0;
+        let directionLeapfrogs = 0;
+        const stepVerdicts = [];
+
+        for (let sIdx = 0; sIdx < chain.length; sIdx++) {
+            const step = chain[sIdx];
+            const stepId = String(step.stepId || step.id || `${directionId}#${sIdx + 1}`).trim();
+            const requiresEvidence = step.requiresEvidence !== false;
+            const requiredTerms = Array.isArray(step.requiredTerms)
+                ? step.requiredTerms.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean)
+                : [];
+
+            const matchedFinding = normalizedFindings.find((f) => {
+                if (!f.verified) return false;
+                const termMatch = typeof step.verifyFn === 'function'
+                    ? Boolean(step.verifyFn(f))
+                    : (requiredTerms.length > 0 && requiredTerms.every((term) => f.text.includes(term)));
+                if (!termMatch) return false;
+                if (requiresEvidence && f.citations.length === 0) return false;
+                return true;
+            });
+
+            const textOnlyUnverified = !matchedFinding && requiredTerms.length > 0 && normalizedFindings.some((f) =>
+                requiredTerms.every((term) => f.text.includes(term))
+            );
+
+            const grounded = Boolean(matchedFinding);
+            if (grounded) {
+                rawGroundedSteps += 1;
+                if (!chainBroken) {
+                    contiguousSteps += 1;
+                } else {
+                    directionLeapfrogs += 1;
+                    leapfrogHallucinationCount += 1;
+                }
+            } else {
+                chainBroken = true;
+                if (textOnlyUnverified && sIdx > 0) {
+                    directionLeapfrogs += 1;
+                    leapfrogHallucinationCount += 1;
+                }
+            }
+
+            stepVerdicts.push({
+                stepId,
+                grounded,
+                ungroundedClaimOnly: Boolean(textOnlyUnverified),
+                matchedCitations: matchedFinding ? matchedFinding.citations : []
+            });
+        }
+
+        const rootCovered = stepVerdicts.length > 0 && stepVerdicts[0].grounded;
+        if (rootCovered) coveredDirections += 1;
+
+        const contiguousRatio = Number((contiguousSteps / chain.length).toFixed(4));
+        const rawRatio = Number((rawGroundedSteps / chain.length).toFixed(4));
+        weightedContiguousDepth += weight * contiguousRatio;
+        weightedRawDepth += weight * rawRatio;
+
+        perDirection.push({
+            directionId,
+            weight,
+            chainLength: chain.length,
+            rootCovered,
+            contiguousSteps,
+            rawGroundedSteps,
+            contiguousDepthRatio: contiguousRatio,
+            rawDepthRatio: rawRatio,
+            leapfrogCount: directionLeapfrogs,
+            steps: stepVerdicts
+        });
+    }
+
+    const breadthScore = activeDirections > 0 ? Number((coveredDirections / activeDirections).toFixed(4)) : 0;
+    const contiguousDepthScore = totalWeight > 0 ? Number((weightedContiguousDepth / totalWeight).toFixed(4)) : 0;
+    const rawDepthScore = totalWeight > 0 ? Number((weightedRawDepth / totalWeight).toFixed(4)) : 0;
+    const overallCoverageScore = (breadthScore + contiguousDepthScore) > 0
+        ? Number(((2 * breadthScore * contiguousDepthScore) / (breadthScore + contiguousDepthScore)).toFixed(4))
+        : 0;
+
+    return {
+        directionCount: activeDirections,
+        coveredDirections,
+        breadthScore,
+        contiguousDepthScore,
+        rawDepthScore,
+        overallCoverageScore,
+        leapfrogHallucinationCount,
+        perDirection
     };
 }

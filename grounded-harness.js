@@ -7051,3 +7051,6344 @@ export function evaluatePerfBudgetGate({
         failures,
     };
 }
+
+// ============================================================================
+// EchoMERIT Deterministic Post-Tool Output Contract Validator (arXiv:2611.37877)
+// ============================================================================
+
+export const TOOL_OUTPUT_DEFECT_CODES = Object.freeze({
+    OUT_OF_SCOPE_QUERY: 'OUT_OF_SCOPE_QUERY',
+    MALFORMED_JSON_OUTPUT: 'MALFORMED_JSON_OUTPUT',
+    MISSING_REQUIRED_OBJECT: 'MISSING_REQUIRED_OBJECT',
+    MISSING_REQUIRED_FIELD: 'MISSING_REQUIRED_FIELD',
+    MISSING_NUMERIC_FIELD: 'MISSING_NUMERIC_FIELD',
+    NON_FINITE_NUMBER: 'NON_FINITE_NUMBER',
+    NON_INTEGER_NUMBER: 'NON_INTEGER_NUMBER',
+    NUMERIC_OUT_OF_RANGE: 'NUMERIC_OUT_OF_RANGE',
+    UNIT_MISMATCH: 'UNIT_MISMATCH',
+    INVALID_CONTRACT_REGEX: 'INVALID_CONTRACT_REGEX',
+    MISSING_EVIDENCE_CITATION: 'MISSING_EVIDENCE_CITATION',
+    FORMULA_CONSISTENCY_MISMATCH: 'FORMULA_CONSISTENCY_MISMATCH',
+});
+
+const CONTRACT_FORBIDDEN_DOT_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
+const CONTRACT_TRIVIAL_REGEX_PATTERNS = new Set(['.*', '.+', '^.*$', '^.+$', '[\\s\\S]*', '[\\s\\S]+']);
+const CONTRACT_NESTED_QUANTIFIER_RE = /\([^()\\]*(?:\+|\*|\{\d+,?\d*\})[^()\\]*\)\s*(?:\+|\*|\{\d+,?\d*\})/;
+const CONTRACT_BACKREFERENCE_RE = /(?:^|[^\\])(?:\\\\)*\\[1-9]/;
+
+function hasForbiddenContractSegment(rawPath) {
+    const clean = String(rawPath ?? '').trim();
+    if (!clean) return true;
+    return clean.split('.').some((seg) => !seg || CONTRACT_FORBIDDEN_DOT_SEGMENTS.has(seg));
+}
+
+function resolveContractDotPath(rootObj, rawPath) {
+    if (!rootObj || typeof rootObj !== 'object') {
+        return { found: false, value: undefined };
+    }
+    const cleanPath = String(rawPath ?? '').trim();
+    if (!cleanPath || hasForbiddenContractSegment(cleanPath)) {
+        return { found: false, value: undefined };
+    }
+    const segments = cleanPath.split('.');
+    let curr = rootObj;
+    for (const seg of segments) {
+        if (curr === null || curr === undefined || typeof curr !== 'object') {
+            return { found: false, value: undefined };
+        }
+        if (Array.isArray(curr)) {
+            if (!/^\d+$/.test(seg)) {
+                return { found: false, value: undefined };
+            }
+            const idx = Number.parseInt(seg, 10);
+            if (idx < 0 || idx >= curr.length) {
+                return { found: false, value: undefined };
+            }
+            curr = curr[idx];
+        } else if (Object.prototype.hasOwnProperty.call(curr, seg)) {
+            curr = curr[seg];
+        } else {
+            return { found: false, value: undefined };
+        }
+    }
+    return { found: true, value: curr };
+}
+
+function extractStrictContractNumber(val, coerceNumericStrings = false) {
+    const candidate =
+        val !== null
+        && typeof val === 'object'
+        && !Array.isArray(val)
+        && Object.prototype.hasOwnProperty.call(val, 'value')
+            ? val.value
+            : val;
+    if (typeof candidate === 'number') {
+        return Number.isFinite(candidate) ? { ok: true, num: candidate } : { ok: false, num: NaN };
+    }
+    if (coerceNumericStrings && typeof candidate === 'string') {
+        const trimmed = candidate.trim();
+        if (trimmed.length > 0 && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(trimmed)) {
+            const parsed = Number(trimmed);
+            if (Number.isFinite(parsed)) {
+                return { ok: true, num: parsed };
+            }
+        }
+    }
+    return { ok: false, num: NaN };
+}
+
+function valueMatchesContractUnits(rawVal, allowedUnits, caseInsensitive = false) {
+    const normUnit = (u) => (caseInsensitive ? u.toLowerCase() : u);
+    let candidateStr = '';
+    if (typeof rawVal === 'string') {
+        candidateStr = rawVal.trim();
+    } else if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal) && typeof rawVal.unit === 'string') {
+        candidateStr = rawVal.unit.trim();
+    } else {
+        return false;
+    }
+    if (!candidateStr) return false;
+    const cmpStr = normUnit(candidateStr);
+
+    for (const rawAllowed of allowedUnits) {
+        const cleanAllowed = String(rawAllowed ?? '').trim();
+        if (!cleanAllowed) continue;
+        const cmpAllowed = normUnit(cleanAllowed);
+        if (cmpStr === cmpAllowed) {
+            return true;
+        }
+        if (cmpStr.endsWith(cmpAllowed)) {
+            const prefix = cmpStr.slice(0, cmpStr.length - cmpAllowed.length).trim();
+            if (prefix.length > 0 && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(prefix)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function compileSafeContractRegex(pattern) {
+    const raw = String(pattern ?? '').trim();
+    if (raw.length < 4) {
+        return { ok: false, regex: null, error: 'Regex pattern too short (< 4 chars).' };
+    }
+    if (raw.length > 256) {
+        return { ok: false, regex: null, error: 'Regex pattern exceeds 256-char safety bound.' };
+    }
+    if (CONTRACT_TRIVIAL_REGEX_PATTERNS.has(raw)) {
+        return { ok: false, regex: null, error: `Trivial catch-all pattern "${raw}" is forbidden.` };
+    }
+    if (CONTRACT_NESTED_QUANTIFIER_RE.test(raw) || CONTRACT_BACKREFERENCE_RE.test(raw)) {
+        return { ok: false, regex: null, error: 'Nested quantifier or backreference rejected (ReDoS guard).' };
+    }
+    try {
+        return { ok: true, regex: new RegExp(raw, 'gi'), error: null };
+    } catch (err) {
+        return { ok: false, regex: null, error: `Invalid RegExp syntax: ${err.message}` };
+    }
+}
+
+/**
+ * Asymmetric deterministic post-tool output validator (`arXiv:2611.37877` EchoMERIT pattern).
+ * Audits structured or JSON-serialized tool outputs against required fields, finite numeric ranges,
+ * unit consistency, citation/provenance presence, conservation/sum formulas, and out-of-scope flags
+ * in `< 0.1ms` with `0` LLM calls.
+ *
+ * @param {unknown} payload
+ * @param {object} [contract={}]
+ */
+export function validateToolOutputContract(payload, contract = {}) {
+    const safeContract =
+        contract && typeof contract === 'object' && !Array.isArray(contract) ? contract : {};
+    const parseJson = safeContract.parseJson !== false;
+    const allowEmptyStrings = safeContract.allowEmptyStrings === true;
+    const coerceNumericStrings = safeContract.coerceNumericStrings === true;
+    const caseInsensitiveUnits = safeContract.caseInsensitiveUnits === true;
+
+    const defects = [];
+
+    let parsed = payload;
+    let jsonParseFailed = false;
+    if (typeof payload === 'string' && parseJson) {
+        const trimmed = payload.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+                parsed = JSON.parse(trimmed);
+            } catch {
+                jsonParseFailed = true;
+            }
+        } else if (safeContract.requireJsonObject === true) {
+            jsonParseFailed = true;
+        }
+    }
+
+    const targetObj =
+        parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+
+    // 0. Explicit or field-signaled Out-of-Scope refusal gate
+    const outOfScopeField =
+        typeof safeContract.outOfScopeField === 'string' ? safeContract.outOfScopeField.trim() : '';
+    const fieldFlaggedOutOfScope = Boolean(
+        outOfScopeField
+        && !hasForbiddenContractSegment(outOfScopeField)
+        && targetObj
+        && resolveContractDotPath(targetObj, outOfScopeField).value === true
+    );
+    if (safeContract.outOfScope === true || fieldFlaggedOutOfScope) {
+        const refusalMessage =
+            typeof safeContract.refusalMessage === 'string' && safeContract.refusalMessage.trim()
+                ? safeContract.refusalMessage.trim()
+                : 'Refused: requested calculation or query is outside deterministic tool scope or lacks supported evidence.';
+        return {
+            valid: false,
+            status: 'OUT_OF_SCOPE_REFUSED',
+            defects: [
+                {
+                    code: TOOL_OUTPUT_DEFECT_CODES.OUT_OF_SCOPE_QUERY,
+                    field: outOfScopeField || null,
+                    message: refusalMessage,
+                },
+            ],
+            correctivePrompt: null,
+            refusalMessage,
+        };
+    }
+
+    if (jsonParseFailed) {
+        defects.push({
+            code: TOOL_OUTPUT_DEFECT_CODES.MALFORMED_JSON_OUTPUT,
+            field: null,
+            message: 'Tool output failed JSON parsing while a structured contract was expected.',
+        });
+    } else if (safeContract.requireJsonObject === true && !targetObj) {
+        defects.push({
+            code: TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_OBJECT,
+            field: null,
+            message: 'Tool output must be a plain JSON object.',
+        });
+    }
+
+    // 1. Required fields (`0` and `false` are valid; `null`, `undefined`, `NaN`, and `""` fail)
+    const requiredFields = Array.isArray(safeContract.requiredFields)
+        ? safeContract.requiredFields
+        : [];
+    if (requiredFields.length > 0 && !targetObj) {
+        if (!jsonParseFailed && safeContract.requireJsonObject !== true) {
+            defects.push({
+                code: TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_OBJECT,
+                field: null,
+                message: `Tool output must be a structured object containing required fields: ${requiredFields.join(', ')}.`,
+            });
+        }
+    } else if (targetObj) {
+        for (const rawField of requiredFields) {
+            const field = String(rawField ?? '').trim();
+            if (!field || hasForbiddenContractSegment(field)) continue;
+            const { found, value } = resolveContractDotPath(targetObj, field);
+            if (
+                !found
+                || value === undefined
+                || value === null
+                || (typeof value === 'string' && !allowEmptyStrings && value.trim() === '')
+            ) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_FIELD,
+                    field,
+                    message: `Required output field "${field}" is missing, null, or empty.`,
+                });
+            } else if (typeof value === 'number' && !Number.isFinite(value)) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.NON_FINITE_NUMBER,
+                    field,
+                    message: `Output field "${field}" contains non-finite numeric value (${String(value)}).`,
+                });
+            }
+        }
+    }
+
+    // 2. Finite numeric & domain range checks
+    const numericRanges =
+        safeContract.numericRanges
+        && typeof safeContract.numericRanges === 'object'
+        && !Array.isArray(safeContract.numericRanges)
+            ? safeContract.numericRanges
+            : null;
+    if (numericRanges) {
+        for (const [rawField, spec] of Object.entries(numericRanges)) {
+            if (hasForbiddenContractSegment(rawField) || !spec || typeof spec !== 'object') continue;
+            const resolved = targetObj ? resolveContractDotPath(targetObj, rawField) : { found: false, value: undefined };
+            if (!resolved.found || resolved.value === undefined || resolved.value === null) {
+                if (spec.optional === true) continue;
+                if (!defects.some((d) => d.field === rawField && d.code === TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_FIELD)) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.MISSING_NUMERIC_FIELD,
+                        field: rawField,
+                        message: `Numeric output field "${rawField}" is missing or null.`,
+                    });
+                }
+                continue;
+            }
+            const numCheck = extractStrictContractNumber(resolved.value, coerceNumericStrings);
+            if (!numCheck.ok) {
+                if (!defects.some((d) => d.field === rawField && d.code === TOOL_OUTPUT_DEFECT_CODES.NON_FINITE_NUMBER)) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.NON_FINITE_NUMBER,
+                        field: rawField,
+                        message: `Output field "${rawField}" must be a finite number (received ${JSON.stringify(resolved.value)}).`,
+                    });
+                }
+                continue;
+            }
+            const { num } = numCheck;
+            if (spec.integer === true && !Number.isInteger(num)) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.NON_INTEGER_NUMBER,
+                    field: rawField,
+                    message: `Output field "${rawField}" must be an integer (received ${num}).`,
+                });
+            }
+            if (typeof spec.min === 'number' && Number.isFinite(spec.min) && num < spec.min) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.NUMERIC_OUT_OF_RANGE,
+                    field: rawField,
+                    message: `Output field "${rawField}" (${num}) is below minimum bound ${spec.min}.`,
+                });
+            }
+            if (typeof spec.max === 'number' && Number.isFinite(spec.max) && num > spec.max) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.NUMERIC_OUT_OF_RANGE,
+                    field: rawField,
+                    message: `Output field "${rawField}" (${num}) exceeds maximum bound ${spec.max}.`,
+                });
+            }
+        }
+    }
+
+    // 3. Unit consistency checks
+    const expectedUnits =
+        safeContract.expectedUnits
+        && typeof safeContract.expectedUnits === 'object'
+        && !Array.isArray(safeContract.expectedUnits)
+            ? safeContract.expectedUnits
+            : null;
+    if (expectedUnits) {
+        for (const [rawField, rawAllowed] of Object.entries(expectedUnits)) {
+            if (hasForbiddenContractSegment(rawField)) continue;
+            const allowedList = Array.isArray(rawAllowed) ? rawAllowed : [rawAllowed];
+            const cleanAllowed = allowedList
+                .map((u) => String(u ?? '').trim())
+                .filter(Boolean);
+            if (cleanAllowed.length === 0) continue;
+
+            const resolved = targetObj ? resolveContractDotPath(targetObj, rawField) : { found: false, value: undefined };
+            if (!resolved.found || !valueMatchesContractUnits(resolved.value, cleanAllowed, caseInsensitiveUnits)) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.UNIT_MISMATCH,
+                    field: rawField,
+                    message: `Output field "${rawField}" failed unit verification (expected ${cleanAllowed.join(' | ')}; received ${JSON.stringify(resolved.value ?? null)}).`,
+                });
+            }
+        }
+    }
+
+    // 4. Evidence citation / provenance presence checks
+    const citeSpec = safeContract.requireCitations;
+    if (citeSpec) {
+        const specObj = typeof citeSpec === 'object' && !Array.isArray(citeSpec) ? citeSpec : {};
+        const minCount = Math.max(1, Math.trunc(Number(specObj.minCount ?? 1) || 1));
+        if (typeof specObj.pattern === 'string' && specObj.pattern.trim()) {
+            const compiled = compileSafeContractRegex(specObj.pattern);
+            if (!compiled.ok || !compiled.regex) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.INVALID_CONTRACT_REGEX,
+                    field: 'requireCitations.pattern',
+                    message: `Invalid citation regex pattern: ${compiled.error || 'rejected'}.`,
+                });
+            } else {
+                const textSurface =
+                    typeof payload === 'string' ? payload : JSON.stringify(payload ?? '') || '';
+                let matchCount = 0;
+                for (const m of textSurface.matchAll(compiled.regex)) {
+                    if (m[0] && m[0].length > 0) {
+                        matchCount += 1;
+                        if (matchCount >= minCount) break;
+                    }
+                }
+                if (matchCount < minCount) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.MISSING_EVIDENCE_CITATION,
+                        field: null,
+                        message: `Tool output lacks required evidence citation matching /${specObj.pattern}/ (found ${matchCount}, minCount=${minCount}).`,
+                    });
+                }
+            }
+        } else {
+            const candidateFields =
+                typeof specObj.field === 'string' && specObj.field.trim()
+                    ? [specObj.field.trim()]
+                    : ['citations', 'provenance', 'sources', 'evidence_ids'];
+            let citationSatisfied = false;
+            if (targetObj) {
+                for (const cf of candidateFields) {
+                    const { found, value } = resolveContractDotPath(targetObj, cf);
+                    if (!found || value === null || value === undefined) continue;
+                    if (Array.isArray(value)) {
+                        const validItems = value.filter(
+                            (entry) =>
+                                (typeof entry === 'string' && entry.trim().length > 0)
+                                || (entry !== null
+                                    && typeof entry === 'object'
+                                    && !Array.isArray(entry)
+                                    && Object.keys(entry).length > 0)
+                        );
+                        if (validItems.length >= minCount) {
+                            citationSatisfied = true;
+                            break;
+                        }
+                    } else if (minCount === 1) {
+                        if (typeof value === 'string' && value.trim().length > 0) {
+                            citationSatisfied = true;
+                            break;
+                        }
+                        if (typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0) {
+                            citationSatisfied = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!citationSatisfied) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.MISSING_EVIDENCE_CITATION,
+                    field: candidateFields[0],
+                    message: `Tool output is missing required non-empty evidence citations (${candidateFields.join(' | ')}, minCount=${minCount}).`,
+                });
+            }
+        }
+    }
+
+    // 5. Formula / sum conservation consistency checks
+    const sumRules = Array.isArray(safeContract.sumConsistency) ? safeContract.sumConsistency : [];
+    if (sumRules.length > 0) {
+        const alreadyFlaggedField = (f) =>
+            defects.some(
+                (d) =>
+                    d.field === f
+                    && (d.code === TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_FIELD
+                        || d.code === TOOL_OUTPUT_DEFECT_CODES.MISSING_NUMERIC_FIELD
+                        || d.code === TOOL_OUTPUT_DEFECT_CODES.NON_FINITE_NUMBER)
+            );
+        for (const rule of sumRules) {
+            if (
+                !rule
+                || typeof rule !== 'object'
+                || !Array.isArray(rule.parts)
+                || rule.parts.length === 0
+                || typeof rule.total !== 'string'
+                || hasForbiddenContractSegment(rule.total)
+                || rule.parts.some((p) => hasForbiddenContractSegment(p))
+            ) {
+                continue;
+            }
+            if (!targetObj) {
+                if (
+                    rule.optional !== true
+                    && !jsonParseFailed
+                    && !defects.some((d) => d.code === TOOL_OUTPUT_DEFECT_CODES.MISSING_REQUIRED_OBJECT)
+                ) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.FORMULA_CONSISTENCY_MISMATCH,
+                        field: rule.total,
+                        message: `Sum consistency check for "${rule.total}" requires a structured JSON object.`,
+                    });
+                }
+                continue;
+            }
+            const tol =
+                typeof rule.tolerance === 'number' && Number.isFinite(rule.tolerance) && rule.tolerance >= 0
+                    ? rule.tolerance
+                    : 1e-4;
+            const totalRes = resolveContractDotPath(targetObj, rule.total);
+            const partResolvedList = rule.parts.map((p) => {
+                const name = String(p ?? '').trim();
+                return { name, res: resolveContractDotPath(targetObj, name) };
+            });
+            const totalAbsent = !totalRes.found || totalRes.value === undefined || totalRes.value === null;
+            const allPartsAbsent = partResolvedList.every(
+                ({ res }) => !res.found || res.value === undefined || res.value === null
+            );
+            if (rule.optional === true && totalAbsent && allPartsAbsent) {
+                continue;
+            }
+            const totalNum = extractStrictContractNumber(totalRes.value, coerceNumericStrings);
+            if (!totalRes.found || !totalNum.ok) {
+                if (!alreadyFlaggedField(rule.total)) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.FORMULA_CONSISTENCY_MISMATCH,
+                        field: rule.total,
+                        message: `Sum consistency failed for "${rule.total}": total field is missing or non-finite (${JSON.stringify(totalRes.value ?? null)}).`,
+                    });
+                }
+                continue;
+            }
+
+            let sumParts = 0;
+            let missingOrInvalidPart = null;
+            for (const { name, res } of partResolvedList) {
+                const partNum = extractStrictContractNumber(res.value, coerceNumericStrings);
+                if (!res.found || !partNum.ok) {
+                    missingOrInvalidPart = { name, value: res.value };
+                    break;
+                }
+                sumParts += partNum.num;
+            }
+            if (missingOrInvalidPart) {
+                if (!alreadyFlaggedField(missingOrInvalidPart.name)) {
+                    defects.push({
+                        code: TOOL_OUTPUT_DEFECT_CODES.FORMULA_CONSISTENCY_MISMATCH,
+                        field: missingOrInvalidPart.name,
+                        message: `Sum consistency failed for "${rule.total}": part field "${missingOrInvalidPart.name}" is missing or non-finite (${JSON.stringify(missingOrInvalidPart.value ?? null)}).`,
+                    });
+                }
+                continue;
+            }
+            if (Math.abs(sumParts - totalNum.num) > tol) {
+                defects.push({
+                    code: TOOL_OUTPUT_DEFECT_CODES.FORMULA_CONSISTENCY_MISMATCH,
+                    field: rule.total,
+                    message: `Sum consistency failed for "${rule.total}": sum(${rule.parts.join(' + ')}) = ${Number(sumParts.toFixed(6))} != ${totalNum.num} (tol ±${tol}).`,
+                });
+            }
+        }
+    }
+
+    if (defects.length === 0) {
+        return {
+            valid: true,
+            status: 'VALID',
+            defects: [],
+            correctivePrompt: null,
+            refusalMessage: null,
+        };
+    }
+
+    const summaryMsg = defects
+        .slice(0, 3)
+        .map((d) => `[${d.code}] ${d.message}`)
+        .join(' ');
+    return {
+        valid: false,
+        status: 'OUTPUT_CONTRACT_DEFECT',
+        defects,
+        correctivePrompt: `Deterministic post-tool output audit rejected the returned payload (${defects.length} defect(s): ${summaryMsg}). Do not rely on or repeat the unverified payload; repair your tool parameters/calculation or explicitly abstain if grounded inputs are unavailable.`,
+        refusalMessage:
+            typeof safeContract.refusalMessage === 'string' && safeContract.refusalMessage.trim()
+                ? safeContract.refusalMessage.trim()
+                : 'Cannot provide a verified answer because tool outputs failed deterministic schema/unit/citation checks.',
+    };
+}
+
+// ============================================================================
+// Roomsmith Harvested Architectural Grounding, Diversity & Batch Gate Bricks
+// ============================================================================
+
+/**
+ * Default geometric tolerances and thresholds for spatial room grounding and layout containment.
+ */
+export const SPATIAL_GROUNDING_DEFAULTS = Object.freeze({
+    minWallRun: 0.05,
+    wallProximityTol: 0.12,
+    tightRoomThreshold: 4.0,
+    boundaryTol: 0.01,
+    collisionTol: 0.02,
+});
+
+/**
+ * Default 7-axis structural design differentiation matrix dimensions.
+ */
+export const DEFAULT_STRUCTURAL_DESIGN_AXES = Object.freeze([
+    'plan',
+    'ceiling',
+    'floor',
+    'seating',
+    'storage',
+    'lighting',
+    'programme',
+]);
+
+/**
+ * Canonical defect, warning, and approval-gate reason codes for batch render workflows.
+ */
+export const BATCH_RENDER_GATE_CODES = Object.freeze({
+    ROOM_MODEL_UNAPPROVED: 'ROOM_MODEL_UNAPPROVED',
+    PILOT_UNAPPROVED: 'PILOT_UNAPPROVED',
+    SPEND_GATE_UNAPPROVED: 'SPEND_GATE_UNAPPROVED',
+    SPEND_CEILING_EXCEEDED: 'SPEND_CEILING_EXCEEDED',
+    CONSECUTIVE_FAILURES_ABORT: 'CONSECUTIVE_FAILURES_ABORT',
+    MISSING_VIEW_CAMERA: 'MISSING_VIEW_CAMERA',
+    MISSING_ORIENTATION_VECTORS: 'MISSING_ORIENTATION_VECTORS',
+    MISSING_REFERENCE_DRAWING: 'MISSING_REFERENCE_DRAWING',
+    SHELL_DRAWING_FALLBACK: 'SHELL_DRAWING_FALLBACK',
+    MISSING_REFERENCE_PHOTO: 'MISSING_REFERENCE_PHOTO',
+    UNCONFIRMED_DIMENSIONS: 'UNCONFIRMED_DIMENSIONS',
+});
+
+/**
+ * Canonical client approval gates for pilot-first, spend-capped render batches.
+ */
+export const VALID_BATCH_RENDER_GATES = Object.freeze([
+    'brief',
+    'room-model',
+    'direction-set',
+    'pilot',
+    'spend',
+    'report',
+]);
+
+function isPlainRecord(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isStrictFiniteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+
+function assertStrictFiniteNumber(value, label) {
+    if (!isStrictFiniteNumber(value)) {
+        throw new Error(`${label} must be a finite number.`);
+    }
+    return value;
+}
+
+function cleanNegativeZero(value) {
+    return value === 0 ? 0 : value;
+}
+
+function roundSpatial(value, decimals = 6) {
+    const rounded = Number(value.toFixed(decimals));
+    return rounded === 0 ? 0 : rounded;
+}
+
+function parseStrictPoint2D(point, label) {
+    if (!Array.isArray(point) || point.length !== 2) {
+        throw new Error(`${label} must be a [x, y] coordinate pair.`);
+    }
+    const x = assertStrictFiniteNumber(point[0], `${label}[0]`);
+    const y = assertStrictFiniteNumber(point[1], `${label}[1]`);
+    return [cleanNegativeZero(x), cleanNegativeZero(y)];
+}
+
+function distPointToSegment2D(px, py, x0, y0, x1, y1) {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq <= 1e-18) {
+        return Math.hypot(px - x0, py - y0);
+    }
+    const t = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / lenSq));
+    const projX = x0 + t * dx;
+    const projY = y0 + t * dy;
+    return Math.hypot(px - projX, py - projY);
+}
+
+function segmentsIntersectNonAdjacent(a0, a1, b0, b1) {
+    const eps = 1e-7;
+    if (
+        distPointToSegment2D(a0[0], a0[1], b0[0], b0[1], b1[0], b1[1]) <= eps ||
+        distPointToSegment2D(a1[0], a1[1], b0[0], b0[1], b1[0], b1[1]) <= eps ||
+        distPointToSegment2D(b0[0], b0[1], a0[0], a0[1], a1[0], a1[1]) <= eps ||
+        distPointToSegment2D(b1[0], b1[1], a0[0], a0[1], a1[0], a1[1]) <= eps
+    ) {
+        return true;
+    }
+    const cross = (o, u, v) => (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
+    const d1 = cross(a0, a1, b0);
+    const d2 = cross(a0, a1, b1);
+    const d3 = cross(b0, b1, a0);
+    const d4 = cross(b0, b1, a1);
+    return (
+        ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+        ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    );
+}
+
+function buildWallsFromShapeSpec(shape) {
+    if (!isPlainRecord(shape) || typeof shape.type !== 'string') {
+        throw new Error('config.shape must be an object with a string "type".');
+    }
+    const shapeType = shape.type.trim().toLowerCase();
+    if (shapeType === 'polygon') {
+        const rawPts = shape.points !== undefined ? shape.points : shape.vertices;
+        return buildWallsFromVertexList(rawPts, shape.wallIds ?? shape.wall_ids);
+    }
+
+    const rawOrigin = shape.origin !== undefined ? parseStrictPoint2D(shape.origin, 'shape.origin') : [0, 0];
+    const ox = rawOrigin[0];
+    const oy = rawOrigin[1];
+    const rawW = shape.width !== undefined ? shape.width : shape.w;
+    const rawD = shape.depth !== undefined ? shape.depth : (shape.length !== undefined ? shape.length : shape.d);
+    const width = assertStrictFiniteNumber(rawW, 'shape.width');
+    const depth = assertStrictFiniteNumber(rawD, 'shape.depth');
+    if (width <= 0 || depth <= 0) {
+        throw new Error('shape.width and shape.depth must be positive finite numbers.');
+    }
+
+    if (shapeType === 'rectangle') {
+        const customIds = shape.wallIds ?? shape.wall_ids;
+        const ids = Array.isArray(customIds) && customIds.length === 4
+            ? customIds.map((v, idx) => {
+                if (typeof v !== 'string' || !v.trim()) {
+                    throw new Error(`shape.wallIds[${idx}] must be a non-empty string.`);
+                }
+                return v.trim();
+            })
+            : ['w1', 'w2', 'w3', 'w4'];
+        const defaults = ['Wall 1', 'Wall 2', 'Wall 3', 'Wall 4'];
+        const pts = [
+            [ox, oy],
+            [ox + width, oy],
+            [ox + width, oy + depth],
+            [ox, oy + depth],
+        ];
+        return pts.map((p0, idx) => ({
+            id: ids[idx],
+            name: defaults[idx],
+            role: '',
+            from: p0,
+            to: pts[(idx + 1) % 4],
+        }));
+    }
+
+    if (shapeType === 'rectangle_with_alcove') {
+        const nestedAlcove = isPlainRecord(shape.alcove) ? shape.alcove : null;
+        const alcoveWallRaw =
+            shape.alcoveWall ?? shape.alcove_wall ?? shape.wall ?? (nestedAlcove ? nestedAlcove.wall : undefined) ?? 'north';
+        if (typeof alcoveWallRaw !== 'string') {
+            throw new Error('shape.alcoveWall must be a string.');
+        }
+        const alcoveWallAliases = {
+            right: 'east',
+            left: 'west',
+            front: 'south',
+            entrance: 'south',
+            back: 'north',
+            far: 'north',
+        };
+        const rawNorm = alcoveWallRaw.trim().toLowerCase();
+        const alcoveWall = Object.hasOwn(alcoveWallAliases, rawNorm) ? alcoveWallAliases[rawNorm] : rawNorm;
+        if (alcoveWall !== 'north' && alcoveWall !== 'south' && alcoveWall !== 'east' && alcoveWall !== 'west') {
+            throw new Error('shape.alcoveWall must be one of "north", "south", "east", "west", "right", or "left".');
+        }
+        const hostSpan = alcoveWall === 'north' || alcoveWall === 'south' ? width : depth;
+        let alcoveWidth;
+        let offset;
+        if (nestedAlcove && nestedAlcove.start !== undefined && nestedAlcove.end !== undefined) {
+            const startVal = assertStrictFiniteNumber(nestedAlcove.start, 'shape.alcove.start');
+            const endVal = assertStrictFiniteNumber(nestedAlcove.end, 'shape.alcove.end');
+            if (endVal <= startVal) {
+                throw new Error('shape.alcove.end must be greater than shape.alcove.start.');
+            }
+            offset = startVal;
+            alcoveWidth = endVal - startVal;
+        } else {
+            alcoveWidth = assertStrictFiniteNumber(
+                shape.alcoveWidth !== undefined
+                    ? shape.alcoveWidth
+                    : (shape.alcove_width !== undefined ? shape.alcove_width : nestedAlcove?.width),
+                'shape.alcoveWidth'
+            );
+            const rawOffset = shape.alcoveOffset !== undefined
+                ? shape.alcoveOffset
+                : (shape.alcove_offset !== undefined ? shape.alcove_offset : (shape.offset !== undefined ? shape.offset : nestedAlcove?.offset));
+            offset = rawOffset !== undefined
+                ? assertStrictFiniteNumber(rawOffset, 'shape.alcoveOffset')
+                : (hostSpan - alcoveWidth) / 2;
+        }
+        const alcoveDepth = assertStrictFiniteNumber(
+            shape.alcoveDepth !== undefined
+                ? shape.alcoveDepth
+                : (shape.alcove_depth !== undefined ? shape.alcove_depth : nestedAlcove?.depth),
+            'shape.alcoveDepth'
+        );
+        if (alcoveWidth <= 0 || alcoveWidth > hostSpan + 1e-6) {
+            throw new Error('shape.alcoveWidth must be > 0 and fit within the host wall span.');
+        }
+        if (alcoveDepth <= 0) {
+            throw new Error('shape.alcoveDepth must be > 0.');
+        }
+        if (offset < -1e-6 || offset + alcoveWidth > hostSpan + 1e-6) {
+            throw new Error('shape.alcoveOffset places alcove outside the host wall span.');
+        }
+        const clampedOffset = Math.max(0, Math.min(hostSpan - alcoveWidth, offset));
+        const clampedEnd = Math.min(hostSpan, clampedOffset + alcoveWidth);
+
+        const segs = [];
+        const addSeg = (_id, _name, from, to) => {
+            if (Math.hypot(to[0] - from[0], to[1] - from[1]) > 1e-6) {
+                const n = segs.length + 1;
+                segs.push({ id: `w${n}`, name: `Wall ${n}`, role: '', from, to });
+            }
+        };
+
+        // South edge: (ox, oy) -> (ox + width, oy)
+        if (alcoveWall === 'south') {
+            addSeg('south_1', 'South wall (left)', [ox, oy], [ox + clampedOffset, oy]);
+            addSeg('alcove_side_1', 'Alcove side wall 1', [ox + clampedOffset, oy], [ox + clampedOffset, oy - alcoveDepth]);
+            addSeg('alcove_back', 'Alcove back wall', [ox + clampedOffset, oy - alcoveDepth], [ox + clampedEnd, oy - alcoveDepth]);
+            addSeg('alcove_side_2', 'Alcove side wall 2', [ox + clampedEnd, oy - alcoveDepth], [ox + clampedEnd, oy]);
+            addSeg('south_2', 'South wall (right)', [ox + clampedEnd, oy], [ox + width, oy]);
+        } else {
+            addSeg('south', 'South wall', [ox, oy], [ox + width, oy]);
+        }
+
+        // East edge: (ox + width, oy) -> (ox + width, oy + depth)
+        if (alcoveWall === 'east') {
+            addSeg('east_1', 'East wall (south)', [ox + width, oy], [ox + width, oy + clampedOffset]);
+            addSeg('alcove_side_1', 'Alcove side wall 1', [ox + width, oy + clampedOffset], [ox + width + alcoveDepth, oy + clampedOffset]);
+            addSeg('alcove_back', 'Alcove back wall', [ox + width + alcoveDepth, oy + clampedOffset], [ox + width + alcoveDepth, oy + clampedEnd]);
+            addSeg('alcove_side_2', 'Alcove side wall 2', [ox + width + alcoveDepth, oy + clampedEnd], [ox + width, oy + clampedEnd]);
+            addSeg('east_2', 'East wall (north)', [ox + width, oy + clampedEnd], [ox + width, oy + depth]);
+        } else {
+            addSeg('east', 'East wall', [ox + width, oy], [ox + width, oy + depth]);
+        }
+
+        // North edge: (ox + width, oy + depth) -> (ox, oy + depth)
+        if (alcoveWall === 'north') {
+            addSeg('north_1', 'North wall (east)', [ox + width, oy + depth], [ox + clampedEnd, oy + depth]);
+            addSeg('alcove_side_1', 'Alcove side wall 1', [ox + clampedEnd, oy + depth], [ox + clampedEnd, oy + depth + alcoveDepth]);
+            addSeg('alcove_back', 'Alcove back wall', [ox + clampedEnd, oy + depth + alcoveDepth], [ox + clampedOffset, oy + depth + alcoveDepth]);
+            addSeg('alcove_side_2', 'Alcove side wall 2', [ox + clampedOffset, oy + depth + alcoveDepth], [ox + clampedOffset, oy + depth]);
+            addSeg('north_2', 'North wall (west)', [ox + clampedOffset, oy + depth], [ox, oy + depth]);
+        } else {
+            addSeg('north', 'North wall', [ox + width, oy + depth], [ox, oy + depth]);
+        }
+
+        // West edge: (ox, oy + depth) -> (ox, oy)
+        if (alcoveWall === 'west') {
+            addSeg('west_1', 'West wall (north)', [ox, oy + depth], [ox, oy + clampedEnd]);
+            addSeg('alcove_side_1', 'Alcove side wall 1', [ox, oy + clampedEnd], [ox - alcoveDepth, oy + clampedEnd]);
+            addSeg('alcove_back', 'Alcove back wall', [ox - alcoveDepth, oy + clampedEnd], [ox - alcoveDepth, oy + clampedOffset]);
+            addSeg('alcove_side_2', 'Alcove side wall 2', [ox - alcoveDepth, oy + clampedOffset], [ox, oy + clampedOffset]);
+            addSeg('west_2', 'West wall (south)', [ox, oy + clampedOffset], [ox, oy]);
+        } else {
+            addSeg('west', 'West wall', [ox, oy + depth], [ox, oy]);
+        }
+
+        return segs;
+    }
+
+    throw new Error(`Unsupported shape.type "${shape.type}". Expected "rectangle", "rectangle_with_alcove", or "polygon".`);
+}
+
+function buildWallsFromVertexList(rawPoints, customIds) {
+    if (!Array.isArray(rawPoints) || rawPoints.length < 3) {
+        throw new Error('Room polygon requires at least 3 [x, y] vertices.');
+    }
+    const pts = rawPoints.map((pt, idx) => parseStrictPoint2D(pt, `points[${idx}]`));
+    if (
+        pts.length >= 4 &&
+        Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1]) <= 1e-9
+    ) {
+        pts.pop();
+    }
+    if (pts.length < 3) {
+        throw new Error('Room polygon requires at least 3 distinct vertices.');
+    }
+    if (customIds !== undefined) {
+        if (!Array.isArray(customIds) || customIds.length !== pts.length) {
+            throw new Error('wallIds must match the number of polygon walls.');
+        }
+    }
+    return pts.map((p0, idx) => {
+        const id = customIds
+            ? (() => {
+                if (typeof customIds[idx] !== 'string' || !customIds[idx].trim()) {
+                    throw new Error(`wallIds[${idx}] must be a non-empty string.`);
+                }
+                return customIds[idx].trim();
+            })()
+            : `w${idx + 1}`;
+        return {
+            id,
+            name: `Wall ${idx + 1}`,
+            role: '',
+            from: p0,
+            to: pts[(idx + 1) % pts.length],
+        };
+    });
+}
+
+/**
+ * Compile and strictly validate a 2.5D spatial room shell model from polygon vertices, parametric shape,
+ * or explicit wall segments, computing signed winding, true interior unit normals, openings, and solid walls.
+ *
+ * @param {object} config - Room configuration.
+ * @returns {object} Normalized spatial room model.
+ */
+export function compileSpatialRoomModel(config) {
+    if (!isPlainRecord(config)) {
+        throw new Error('compileSpatialRoomModel requires a plain configuration object.');
+    }
+
+    if (config.name !== undefined && typeof config.name !== 'string') {
+        throw new Error('config.name must be a string.');
+    }
+    if (config.units !== undefined && typeof config.units !== 'string') {
+        throw new Error('config.units must be a string.');
+    }
+    const name = typeof config.name === 'string' && config.name.trim() ? config.name.trim() : 'Room';
+    const units = typeof config.units === 'string' && config.units.trim() ? config.units.trim() : 'm';
+
+    const rawCeiling = config.ceilingHeight !== undefined ? config.ceilingHeight : config.ceiling_height;
+    const ceilingHeight = rawCeiling !== undefined
+        ? assertStrictFiniteNumber(rawCeiling, 'ceilingHeight')
+        : 2.7;
+    if (ceilingHeight <= 0) {
+        throw new Error('ceilingHeight must be > 0.');
+    }
+
+    if (config.confirmed !== undefined && typeof config.confirmed !== 'boolean') {
+        throw new Error('config.confirmed must be a boolean.');
+    }
+    const confirmed = config.confirmed === true;
+
+    let rawWalls;
+    if (config.walls !== undefined) {
+        if (!Array.isArray(config.walls) || config.walls.length < 3) {
+            throw new Error('config.walls must be an array of at least 3 wall segments.');
+        }
+        rawWalls = config.walls.map((w, idx) => {
+            if (!isPlainRecord(w)) {
+                throw new Error(`walls[${idx}] must be an object.`);
+            }
+            if (typeof w.id !== 'string' || !w.id.trim()) {
+                throw new Error(`walls[${idx}].id must be a non-empty string.`);
+            }
+            const fromPt = parseStrictPoint2D(w.from !== undefined ? w.from : w.p0, `walls[${idx}].from`);
+            const toPt = parseStrictPoint2D(w.to !== undefined ? w.to : w.p1, `walls[${idx}].to`);
+            return {
+                id: w.id.trim(),
+                name: typeof w.name === 'string' && w.name.trim() ? w.name.trim() : `Wall ${w.id.trim()}`,
+                role: typeof w.role === 'string' ? w.role.trim() : '',
+                from: fromPt,
+                to: toPt,
+            };
+        });
+    } else if (config.shape !== undefined) {
+        rawWalls = buildWallsFromShapeSpec(config.shape);
+    } else if (config.points !== undefined || config.vertices !== undefined) {
+        rawWalls = buildWallsFromVertexList(
+            config.points !== undefined ? config.points : config.vertices,
+            config.wallIds ?? config.wall_ids
+        );
+    } else {
+        throw new Error('compileSpatialRoomModel requires points/vertices, shape, or walls.');
+    }
+
+    if (rawWalls.length < 3) {
+        throw new Error('Room model requires at least 3 non-degenerate walls.');
+    }
+
+    const rawWallNames = config.wallNames !== undefined ? config.wallNames : config.wall_names;
+    if (rawWallNames !== undefined && !isPlainRecord(rawWallNames)) {
+        throw new Error('wallNames must be a plain object.');
+    }
+
+    const seenWallIds = Object.create(null);
+    for (let i = 0; i < rawWalls.length; i += 1) {
+        const w = rawWalls[i];
+        if (Object.hasOwn(seenWallIds, w.id)) {
+            throw new Error(`Duplicate wall ID "${w.id}".`);
+        }
+        seenWallIds[w.id] = true;
+
+        const segLen = Math.hypot(w.to[0] - w.from[0], w.to[1] - w.from[1]);
+        if (segLen <= 1e-6) {
+            throw new Error(`Wall "${w.id}" is degenerate (length <= 1e-6).`);
+        }
+        const nextW = rawWalls[(i + 1) % rawWalls.length];
+        const gap = Math.hypot(w.to[0] - nextW.from[0], w.to[1] - nextW.from[1]);
+        if (gap > 1e-4) {
+            throw new Error(`Walls do not form a closed polygon between "${w.id}" and "${nextW.id}" (gap=${gap}).`);
+        }
+    }
+
+    // Snap explicit wall endpoints to next wall start so ray-casting has zero micro-gap leaks
+    for (let i = 0; i < rawWalls.length; i += 1) {
+        const nextFrom = rawWalls[(i + 1) % rawWalls.length].from;
+        rawWalls[i].to = [nextFrom[0], nextFrom[1]];
+        const snappedLen = Math.hypot(rawWalls[i].to[0] - rawWalls[i].from[0], rawWalls[i].to[1] - rawWalls[i].from[1]);
+        if (snappedLen <= 1e-6) {
+            throw new Error(`Wall "${rawWalls[i].id}" is degenerate after endpoint snapping (length <= 1e-6).`);
+        }
+    }
+
+    // Check self-intersection between non-adjacent edges
+    for (let i = 0; i < rawWalls.length; i += 1) {
+        for (let j = i + 1; j < rawWalls.length; j += 1) {
+            if (j === i + 1 || (i === 0 && j === rawWalls.length - 1)) {
+                continue;
+            }
+            if (segmentsIntersectNonAdjacent(rawWalls[i].from, rawWalls[i].to, rawWalls[j].from, rawWalls[j].to)) {
+                throw new Error(`Self-intersecting polygon edges detected between "${rawWalls[i].id}" and "${rawWalls[j].id}".`);
+            }
+        }
+    }
+
+    // Signed shoelace area & bounding box
+    let shoelace2 = 0;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < rawWalls.length; i += 1) {
+        const p0 = rawWalls[i].from;
+        const p1 = rawWalls[i].to;
+        shoelace2 += p0[0] * p1[1] - p1[0] * p0[1];
+        if (p0[0] < minX) minX = p0[0];
+        if (p0[0] > maxX) maxX = p0[0];
+        if (p0[1] < minY) minY = p0[1];
+        if (p0[1] > maxY) maxY = p0[1];
+    }
+
+    const signedArea = shoelace2 / 2;
+    const area = roundSpatial(Math.abs(signedArea), 6);
+    if (area <= 1e-6) {
+        throw new Error('Polygon area must be > 1e-6.');
+    }
+    const winding = signedArea >= 0 ? 'ccw' : 'cw';
+    const orientSign = signedArea >= 0 ? 1 : -1;
+
+    const wallById = Object.create(null);
+    const walls = rawWalls.map((w) => {
+        const dx = w.to[0] - w.from[0];
+        const dy = w.to[1] - w.from[1];
+        const len = Math.hypot(dx, dy);
+        let wallName = w.name;
+        let wallRole = w.role;
+        if (rawWallNames && Object.hasOwn(rawWallNames, w.id)) {
+            const override = rawWallNames[w.id];
+            if (typeof override === 'string' && override.trim()) {
+                wallName = override.trim();
+            } else if (isPlainRecord(override)) {
+                if (typeof override.name === 'string' && override.name.trim()) {
+                    wallName = override.name.trim();
+                }
+                if (typeof override.role === 'string') {
+                    wallRole = override.role.trim();
+                }
+            }
+        }
+        const compiledWall = {
+            id: w.id,
+            name: wallName,
+            role: wallRole,
+            p0: [cleanNegativeZero(w.from[0]), cleanNegativeZero(w.from[1])],
+            p1: [cleanNegativeZero(w.to[0]), cleanNegativeZero(w.to[1])],
+            length: roundSpatial(len, 6),
+            tangent: [cleanNegativeZero(dx / len), cleanNegativeZero(dy / len)],
+            inward: [cleanNegativeZero((-orientSign * dy) / len), cleanNegativeZero((orientSign * dx) / len)],
+        };
+        wallById[w.id] = compiledWall;
+        return compiledWall;
+    });
+
+    // Validate openings
+    if (config.openings !== undefined && !Array.isArray(config.openings)) {
+        throw new Error('config.openings must be an array.');
+    }
+    const rawOpenings = config.openings ?? [];
+    const openingsByWall = Object.create(null);
+    const openings = rawOpenings.map((op, idx) => {
+        if (!isPlainRecord(op)) {
+            throw new Error(`openings[${idx}] must be an object.`);
+        }
+        if (typeof op.tag !== 'string' || !op.tag.trim()) {
+            throw new Error(`openings[${idx}].tag must be a non-empty string.`);
+        }
+        const tag = op.tag.trim();
+        if (typeof op.type !== 'string' || !op.type.trim()) {
+            throw new Error(`openings[${idx}].type must be a non-empty string.`);
+        }
+        const type = op.type.trim().toLowerCase();
+        if (typeof op.wall !== 'string' || !Object.hasOwn(wallById, op.wall)) {
+            throw new Error(`Opening "${tag}" references unknown wall "${String(op.wall)}".`);
+        }
+        const hostWall = wallById[op.wall];
+        const pos = assertStrictFiniteNumber(op.pos, `openings[${idx}].pos`);
+        const width = assertStrictFiniteNumber(op.width, `openings[${idx}].width`);
+        if (width <= 0) {
+            throw new Error(`Opening "${tag}" must have width > 0.`);
+        }
+        const defaultSill = type === 'window' ? Math.min(0.9, ceilingHeight * 0.4) : 0;
+        const defaultHead = Math.min(2.1, ceilingHeight);
+        const sill = op.sill !== undefined ? assertStrictFiniteNumber(op.sill, `openings[${idx}].sill`) : defaultSill;
+        const head = op.head !== undefined ? assertStrictFiniteNumber(op.head, `openings[${idx}].head`) : defaultHead;
+        if (sill < 0) {
+            throw new Error(`Opening "${tag}" sill must be >= 0.`);
+        }
+        if (head <= sill) {
+            throw new Error(`Opening "${tag}" head must be > sill.`);
+        }
+        if (head > ceilingHeight + 0.01) {
+            throw new Error(`Opening "${tag}" head (${head}) exceeds ceilingHeight (${ceilingHeight}).`);
+        }
+        const uStart = pos - width / 2;
+        const uEnd = pos + width / 2;
+        if (uStart < -0.01 || uEnd > hostWall.length + 0.01) {
+            throw new Error(`Opening "${tag}" span [${uStart.toFixed(3)}, ${uEnd.toFixed(3)}] runs past wall "${hostWall.id}" length ${hostWall.length}.`);
+        }
+
+        if (!Object.hasOwn(openingsByWall, hostWall.id)) {
+            openingsByWall[hostWall.id] = [];
+        }
+        for (const prev of openingsByWall[hostWall.id]) {
+            if (Math.abs(pos - prev.pos) < (width + prev.width) / 2 - 0.01) {
+                throw new Error(`Opening "${tag}" overlaps opening "${prev.tag}" on wall "${hostWall.id}".`);
+            }
+        }
+        const normalizedOp = {
+            tag,
+            type,
+            wall: hostWall.id,
+            pos: cleanNegativeZero(pos),
+            width: cleanNegativeZero(width),
+            sill: cleanNegativeZero(sill),
+            head: cleanNegativeZero(head),
+            desc: typeof op.desc === 'string' ? op.desc : '',
+        };
+        openingsByWall[hostWall.id].push(normalizedOp);
+        return normalizedOp;
+    });
+
+    // Validate architectural features
+    if (config.features !== undefined && !Array.isArray(config.features)) {
+        throw new Error('config.features must be an array.');
+    }
+    const rawFeatures = config.features ?? [];
+    const features = rawFeatures.map((feat, idx) => {
+        if (!isPlainRecord(feat)) {
+            throw new Error(`features[${idx}] must be an object.`);
+        }
+        if (typeof feat.tag !== 'string' || !feat.tag.trim()) {
+            throw new Error(`features[${idx}].tag must be a non-empty string.`);
+        }
+        const tag = feat.tag.trim();
+        const rawKind = feat.kind !== undefined ? feat.kind : feat.type;
+        if (typeof rawKind !== 'string' || !rawKind.trim()) {
+            throw new Error(`features[${idx}].kind must be a non-empty string.`);
+        }
+        const kind = rawKind.trim();
+        if (typeof feat.wall !== 'string' || !Object.hasOwn(wallById, feat.wall)) {
+            throw new Error(`Feature "${tag}" references unknown wall "${String(feat.wall)}".`);
+        }
+        const hostWall = wallById[feat.wall];
+        const pos = assertStrictFiniteNumber(feat.pos, `features[${idx}].pos`);
+        const width = feat.width !== undefined
+            ? assertStrictFiniteNumber(feat.width, `features[${idx}].width`)
+            : Math.min(0.2, hostWall.length);
+        if (width <= 0) {
+            throw new Error(`Feature "${tag}" must have width > 0.`);
+        }
+        const z = feat.z !== undefined
+            ? assertStrictFiniteNumber(feat.z, `features[${idx}].z`)
+            : (feat.sill !== undefined ? assertStrictFiniteNumber(feat.sill, `features[${idx}].sill`) : 0);
+        if (z < 0) {
+            throw new Error(`Feature "${tag}" z/sill must be >= 0.`);
+        }
+        const height = feat.height !== undefined
+            ? assertStrictFiniteNumber(feat.height, `features[${idx}].height`)
+            : Math.min(0.6, Math.max(0.05, ceilingHeight - z));
+        if (height <= 0) {
+            throw new Error(`Feature "${tag}" must have height > 0.`);
+        }
+        if (z + height > ceilingHeight + 0.01) {
+            throw new Error(`Feature "${tag}" top (${z + height}) exceeds ceilingHeight (${ceilingHeight}).`);
+        }
+        if (pos - width / 2 < -0.01 || pos + width / 2 > hostWall.length + 0.01) {
+            throw new Error(`Feature "${tag}" runs past wall "${hostWall.id}" bounds.`);
+        }
+        return {
+            tag,
+            kind,
+            wall: hostWall.id,
+            pos: cleanNegativeZero(pos),
+            width: cleanNegativeZero(width),
+            height: cleanNegativeZero(height),
+            z: cleanNegativeZero(z),
+            desc: typeof feat.desc === 'string' ? feat.desc : '',
+        };
+    });
+
+    const rawKeyDims = config.keyDimensions !== undefined ? config.keyDimensions : config.key_dimensions;
+    if (rawKeyDims !== undefined && !isPlainRecord(rawKeyDims)) {
+        throw new Error('keyDimensions must be a plain object.');
+    }
+    let dimAcross = maxX - minX;
+    let dimAlong = maxY - minY;
+    if (rawKeyDims) {
+        if (rawKeyDims.across !== undefined) {
+            const across = assertStrictFiniteNumber(rawKeyDims.across, 'keyDimensions.across');
+            if (across <= 0) {
+                throw new Error('keyDimensions.across must be > 0.');
+            }
+            dimAcross = across;
+        }
+        if (rawKeyDims.along !== undefined) {
+            const along = assertStrictFiniteNumber(rawKeyDims.along, 'keyDimensions.along');
+            if (along <= 0) {
+                throw new Error('keyDimensions.along must be > 0.');
+            }
+            dimAlong = along;
+        }
+    }
+    const narrowDim = roundSpatial(Math.min(dimAcross, dimAlong), 6);
+    const longDim = roundSpatial(Math.max(dimAcross, dimAlong), 6);
+
+    const rawMustAppear = config.mustAppear !== undefined ? config.mustAppear : config.must_appear;
+    if (rawMustAppear !== undefined && !Array.isArray(rawMustAppear)) {
+        throw new Error('mustAppear must be an array of strings.');
+    }
+    const mustAppear = (rawMustAppear ?? []).map((entry, idx) => {
+        if (typeof entry !== 'string') {
+            throw new Error(`mustAppear[${idx}] must be a string.`);
+        }
+        return entry.trim();
+    }).filter(Boolean);
+
+    const rawShellNotes = config.shellNotes !== undefined ? config.shellNotes : config.shell_notes;
+    if (rawShellNotes !== undefined && !Array.isArray(rawShellNotes)) {
+        throw new Error('shellNotes must be an array of strings.');
+    }
+    const shellNotes = (rawShellNotes ?? []).map((entry, idx) => {
+        if (typeof entry !== 'string') {
+            throw new Error(`shellNotes[${idx}] must be a string.`);
+        }
+        return entry.trim();
+    }).filter(Boolean);
+
+    const solidWallIds = walls
+        .filter((w) => !Object.hasOwn(openingsByWall, w.id) || openingsByWall[w.id].length === 0)
+        .map((w) => w.id);
+
+    return {
+        name,
+        units,
+        ceilingHeight: cleanNegativeZero(ceilingHeight),
+        winding,
+        area,
+        bbox: {
+            minX: cleanNegativeZero(minX),
+            minY: cleanNegativeZero(minY),
+            maxX: cleanNegativeZero(maxX),
+            maxY: cleanNegativeZero(maxY),
+        },
+        narrowDim,
+        longDim,
+        confirmed,
+        mustAppear,
+        shellNotes,
+        walls,
+        openings,
+        features,
+        solidWallIds,
+    };
+}
+
+/**
+ * Project a right-handed Cartesian floor-plan coordinate `[x, y]` into SVG screen coordinates,
+ * inverting Y so North (`+Y`) points up on screen and East (`+X`) points right without mirroring.
+ *
+ * @param {object} roomModel - Compiled spatial room model containing `bbox`.
+ * @param {[number, number]} point - World plan point `[x, y]`.
+ * @param {object} [options={}] - Projection options (`scale`, `marginLeft`, `marginTop`).
+ * @returns {{ x: number, y: number }}
+ */
+export function projectPlanPointToSvg(roomModel, point, options = {}) {
+    if (!isPlainRecord(roomModel) || !isPlainRecord(roomModel.bbox)) {
+        throw new Error('projectPlanPointToSvg requires a roomModel with a valid bbox.');
+    }
+    const minX = assertStrictFiniteNumber(roomModel.bbox.minX, 'roomModel.bbox.minX');
+    const maxY = assertStrictFiniteNumber(roomModel.bbox.maxY, 'roomModel.bbox.maxY');
+    assertStrictFiniteNumber(roomModel.bbox.maxX, 'roomModel.bbox.maxX');
+    assertStrictFiniteNumber(roomModel.bbox.minY, 'roomModel.bbox.minY');
+
+    const [px, py] = parseStrictPoint2D(point, 'point');
+    if (options !== undefined && !isPlainRecord(options)) {
+        throw new Error('projectPlanPointToSvg options must be a plain object.');
+    }
+    const safeOpts = options ?? {};
+    const scale = safeOpts.scale !== undefined
+        ? assertStrictFiniteNumber(safeOpts.scale, 'options.scale')
+        : 100;
+    if (scale <= 0) {
+        throw new Error('options.scale must be > 0.');
+    }
+    const marginLeft = safeOpts.marginLeft !== undefined
+        ? assertStrictFiniteNumber(safeOpts.marginLeft, 'options.marginLeft')
+        : 80;
+    const marginTop = safeOpts.marginTop !== undefined
+        ? assertStrictFiniteNumber(safeOpts.marginTop, 'options.marginTop')
+        : 80;
+
+    return {
+        x: roundSpatial(marginLeft + (px - minX) * scale, 6),
+        y: roundSpatial(marginTop + (maxY - py) * scale, 6),
+    };
+}
+
+function isPointInPolygonRayCast(px, py, walls) {
+    let inside = false;
+    for (let i = 0; i < walls.length; i += 1) {
+        const x0 = walls[i].p0[0];
+        const y0 = walls[i].p0[1];
+        const x1 = walls[i].p1[0];
+        const y1 = walls[i].p1[1];
+        const intersects = ((y0 > py) !== (y1 > py)) &&
+            (px < ((x1 - x0) * (py - y0)) / (y1 - y0) + x0);
+        if (intersects) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+function isPointInsideOrOnRoomBoundary(px, py, walls, boundaryTol) {
+    for (let i = 0; i < walls.length; i += 1) {
+        const w = walls[i];
+        if (distPointToSegment2D(px, py, w.p0[0], w.p0[1], w.p1[0], w.p1[1]) <= boundaryTol + 1e-9) {
+            return true;
+        }
+    }
+    return isPointInPolygonRayCast(px, py, walls);
+}
+
+function findSegmentIntersectionParamsOnEdge(p0, p1, q0, q1) {
+    const rX = p1[0] - p0[0];
+    const rY = p1[1] - p0[1];
+    const rLenSq = rX * rX + rY * rY;
+    if (rLenSq <= 1e-18) return [];
+    const sX = q1[0] - q0[0];
+    const sY = q1[1] - q0[1];
+    const denom = rX * sY - rY * sX;
+    const qpX = q0[0] - p0[0];
+    const qpY = q0[1] - p0[1];
+    const params = [];
+
+    if (Math.abs(denom) > 1e-12) {
+        const t = (qpX * sY - qpY * sX) / denom;
+        const u = (qpX * rY - qpY * rX) / denom;
+        if (t >= -1e-7 && t <= 1 + 1e-7 && u >= -1e-7 && u <= 1 + 1e-7) {
+            params.push(Math.max(0, Math.min(1, t)));
+        }
+    } else {
+        const crossCol = qpX * rY - qpY * rX;
+        if (Math.abs(crossCol) <= 1e-7 * Math.sqrt(rLenSq)) {
+            const t0 = (qpX * rX + qpY * rY) / rLenSq;
+            const t1 = ((q1[0] - p0[0]) * rX + (q1[1] - p0[1]) * rY) / rLenSq;
+            if (t0 >= -1e-7 && t0 <= 1 + 1e-7) params.push(Math.max(0, Math.min(1, t0)));
+            if (t1 >= -1e-7 && t1 <= 1 + 1e-7) params.push(Math.max(0, Math.min(1, t1)));
+        }
+    }
+    return params;
+}
+
+function clipPolygonHalfPlane(poly, normalX, normalY, offset, maxVal) {
+    // Keeps points where (p · normal - offset) <= maxVal
+    if (poly.length === 0) return [];
+    const out = [];
+    const evalDist = (pt) => pt[0] * normalX + pt[1] * normalY - offset - maxVal;
+    for (let i = 0; i < poly.length; i += 1) {
+        const curr = poly[i];
+        const next = poly[(i + 1) % poly.length];
+        const dCurr = evalDist(curr);
+        const dNext = evalDist(next);
+        const currIn = dCurr <= 1e-9;
+        const nextIn = dNext <= 1e-9;
+        if (currIn && nextIn) {
+            out.push(next);
+        } else if (currIn && !nextIn) {
+            const denom = dCurr - dNext;
+            const t = Math.abs(denom) > 1e-15 ? dCurr / denom : 0;
+            out.push([curr[0] + t * (next[0] - curr[0]), curr[1] + t * (next[1] - curr[1])]);
+        } else if (!currIn && nextIn) {
+            const denom = dCurr - dNext;
+            const t = Math.abs(denom) > 1e-15 ? dCurr / denom : 0;
+            out.push([curr[0] + t * (next[0] - curr[0]), curr[1] + t * (next[1] - curr[1])]);
+            out.push(next);
+        }
+    }
+    return out;
+}
+
+function obbPenetration2D(itemA, itemB) {
+    const axes = [itemA.axisU, itemA.axisV, itemB.axisU, itemB.axisV];
+    let minOverlap = Infinity;
+    for (let a = 0; a < axes.length; a += 1) {
+        const ux = axes[a][0];
+        const uy = axes[a][1];
+        let minA = Infinity;
+        let maxA = -Infinity;
+        let minB = Infinity;
+        let maxB = -Infinity;
+        for (let i = 0; i < 4; i += 1) {
+            const projA = itemA.corners[i][0] * ux + itemA.corners[i][1] * uy;
+            if (projA < minA) minA = projA;
+            if (projA > maxA) maxA = projA;
+            const projB = itemB.corners[i][0] * ux + itemB.corners[i][1] * uy;
+            if (projB < minB) minB = projB;
+            if (projB > maxB) maxB = projB;
+        }
+        const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
+        if (overlap <= 0) {
+            return 0;
+        }
+        if (overlap < minOverlap) {
+            minOverlap = overlap;
+        }
+    }
+    return minOverlap;
+}
+
+function doesSegmentIntersectObbLocal(p0, p1, cx, cy, axisU, axisV, hU, hV) {
+    if (hU <= 0 || hV <= 0) {
+        return false;
+    }
+    const d0x = p0[0] - cx;
+    const d0y = p0[1] - cy;
+    const d1x = p1[0] - cx;
+    const d1y = p1[1] - cy;
+    const u0 = d0x * axisU[0] + d0y * axisU[1];
+    const v0 = d0x * axisV[0] + d0y * axisV[1];
+    const u1 = d1x * axisU[0] + d1y * axisU[1];
+    const v1 = d1x * axisV[0] + d1y * axisV[1];
+
+    const du = u1 - u0;
+    const dv = v1 - v0;
+    let tMin = 0;
+    let tMax = 1;
+
+    const clipSlab = (p, q) => {
+        if (Math.abs(p) <= 1e-15) {
+            return q >= 0;
+        }
+        const r = q / p;
+        if (p < 0) {
+            if (r > tMax) return false;
+            if (r > tMin) tMin = r;
+        } else {
+            if (r < tMin) return false;
+            if (r < tMax) tMax = r;
+        }
+        return true;
+    };
+
+    if (!clipSlab(-du, u0 + hU)) return false;
+    if (!clipSlab(du, hU - u0)) return false;
+    if (!clipSlab(-dv, v0 + hV)) return false;
+    if (!clipSlab(dv, hV - v0)) return false;
+    return tMin <= tMax;
+}
+
+/**
+ * Deterministically audit 2.5D furniture/fixture layout items against a compiled room polygon,
+ * catching non-convex chimney-breast/alcove boundary excursions, 3D-aware OBB collisions,
+ * doorway blockages, and right-handed interior wall elevation offsets.
+ *
+ * @param {object} roomModel - Compiled spatial room model.
+ * @param {Array<object>} items - Placed layout items.
+ * @param {object} [options={}] - Tolerance overrides.
+ * @returns {{
+ *   valid: boolean,
+ *   defects: Array<{ code: string, item: string, detail: string }>,
+ *   wallAttributions: Array<{
+ *     label: string,
+ *     wallId: string,
+ *     wallUStart: number,
+ *     run: number,
+ *     interiorLeftOffset: number,
+ *     interiorRightOffset: number,
+ *     z: number,
+ *     h: number
+ *   }>
+ * }}
+ */
+export function auditSpatialLayoutContainment(roomModel, items, options = {}) {
+    if (!isPlainRecord(roomModel) || !Array.isArray(roomModel.walls) || roomModel.walls.length < 3) {
+        throw new Error('auditSpatialLayoutContainment requires a compiled roomModel with >= 3 walls.');
+    }
+    if (!Array.isArray(items)) {
+        throw new Error('auditSpatialLayoutContainment requires an items array.');
+    }
+    if (options !== undefined && !isPlainRecord(options)) {
+        throw new Error('auditSpatialLayoutContainment options must be a plain object.');
+    }
+    const safeOpts = options ?? {};
+    const rawMinWallRun = safeOpts.minWallRun !== undefined ? safeOpts.minWallRun : safeOpts.min_wall_run;
+    const rawProxTol = safeOpts.wallProximityTol !== undefined ? safeOpts.wallProximityTol : safeOpts.wall_proximity_tol;
+    const rawBoundTol = safeOpts.boundaryTol !== undefined ? safeOpts.boundaryTol : safeOpts.boundary_tol;
+    const rawCollTol = safeOpts.collisionTol !== undefined ? safeOpts.collisionTol : safeOpts.collision_tol;
+
+    const minWallRun = rawMinWallRun !== undefined
+        ? assertStrictFiniteNumber(rawMinWallRun, 'options.minWallRun')
+        : SPATIAL_GROUNDING_DEFAULTS.minWallRun;
+    const wallProximityTol = rawProxTol !== undefined
+        ? assertStrictFiniteNumber(rawProxTol, 'options.wallProximityTol')
+        : SPATIAL_GROUNDING_DEFAULTS.wallProximityTol;
+    const boundaryTol = rawBoundTol !== undefined
+        ? assertStrictFiniteNumber(rawBoundTol, 'options.boundaryTol')
+        : SPATIAL_GROUNDING_DEFAULTS.boundaryTol;
+    const collisionTol = rawCollTol !== undefined
+        ? assertStrictFiniteNumber(rawCollTol, 'options.collisionTol')
+        : SPATIAL_GROUNDING_DEFAULTS.collisionTol;
+
+    if (minWallRun < 0 || wallProximityTol < 0 || boundaryTol < 0 || collisionTol < 0) {
+        throw new Error('Spatial containment tolerances must be >= 0.');
+    }
+
+    const walls = roomModel.walls;
+    const openings = Array.isArray(roomModel.openings) ? roomModel.openings : [];
+    const openingsByWall = Object.create(null);
+    for (const op of openings) {
+        if (!Object.hasOwn(openingsByWall, op.wall)) {
+            openingsByWall[op.wall] = [];
+        }
+        openingsByWall[op.wall].push(op);
+    }
+
+    const prepared = items.map((it, idx) => {
+        if (!isPlainRecord(it)) {
+            throw new Error(`items[${idx}] must be an object.`);
+        }
+        if (typeof it.label !== 'string' || !it.label.trim()) {
+            throw new Error(`items[${idx}].label must be a non-empty string.`);
+        }
+        const label = it.label.trim();
+        const x = assertStrictFiniteNumber(it.x, `items[${idx}].x`);
+        const y = assertStrictFiniteNumber(it.y, `items[${idx}].y`);
+        const w = assertStrictFiniteNumber(it.w, `items[${idx}].w`);
+        const d = assertStrictFiniteNumber(it.d, `items[${idx}].d`);
+        if (w <= 0 || d <= 0) {
+            throw new Error(`Item "${label}" must have positive w and d.`);
+        }
+        const z = it.z !== undefined ? assertStrictFiniteNumber(it.z, `items[${idx}].z`) : 0;
+        if (z < 0) {
+            throw new Error(`Item "${label}" must have z >= 0.`);
+        }
+        const h = it.h !== undefined ? assertStrictFiniteNumber(it.h, `items[${idx}].h`) : 0.75;
+        if (h <= 0) {
+            throw new Error(`Item "${label}" must have h > 0.`);
+        }
+        const rawRot = it.rotationDeg !== undefined ? it.rotationDeg : it.rotation_deg;
+        const rotationDeg = rawRot !== undefined ? assertStrictFiniteNumber(rawRot, `items[${idx}].rotationDeg`) : 0;
+        const cx = x + w / 2;
+        const cy = y + d / 2;
+        const rad = (rotationDeg * Math.PI) / 180;
+        const cosT = Math.cos(rad);
+        const sinT = Math.sin(rad);
+        const axisU = [cosT, sinT];
+        const axisV = [-sinT, cosT];
+        const hw = w / 2;
+        const hd = d / 2;
+        const corners = [
+            [cx - hw * axisU[0] - hd * axisV[0], cy - hw * axisU[1] - hd * axisV[1]],
+            [cx + hw * axisU[0] - hd * axisV[0], cy + hw * axisU[1] - hd * axisV[1]],
+            [cx + hw * axisU[0] + hd * axisV[0], cy + hw * axisU[1] + hd * axisV[1]],
+            [cx - hw * axisU[0] + hd * axisV[0], cy - hw * axisU[1] + hd * axisV[1]],
+        ];
+        return {
+            label,
+            x,
+            y,
+            w,
+            d,
+            z,
+            h,
+            hw,
+            hd,
+            cx,
+            cy,
+            axisU,
+            axisV,
+            corners,
+            inside: it.inside === true,
+            allowFloorOverlay: (it.allowFloorOverlay ?? it.allow_floor_overlay) === true,
+        };
+    });
+
+    const defects = [];
+    const wallAttributions = [];
+
+    // 1. Polygon containment + wall attributions + opening blockages per item
+    for (const item of prepared) {
+        let outsideReason = null;
+
+        // Check 4 corners, 4 edge midpoints, and center
+        const samplePoints = [
+            ...item.corners,
+            [item.cx, item.cy],
+        ];
+        for (let e = 0; e < 4; e += 1) {
+            const cA = item.corners[e];
+            const cB = item.corners[(e + 1) % 4];
+            samplePoints.push([(cA[0] + cB[0]) / 2, (cA[1] + cB[1]) / 2]);
+        }
+        for (const pt of samplePoints) {
+            if (!isPointInsideOrOnRoomBoundary(pt[0], pt[1], walls, boundaryTol)) {
+                outsideReason = `Point (${pt[0].toFixed(3)}, ${pt[1].toFixed(3)}) of "${item.label}" falls outside the room polygon.`;
+                break;
+            }
+        }
+
+        // Check all 4 item edges for sub-segments crossing past room walls or collinear cutout gaps
+        if (!outsideReason) {
+            for (let e = 0; e < 4 && !outsideReason; e += 1) {
+                const cA = item.corners[e];
+                const cB = item.corners[(e + 1) % 4];
+                const edgeDx = cB[0] - cA[0];
+                const edgeDy = cB[1] - cA[1];
+                const edgeLenSq = edgeDx * edgeDx + edgeDy * edgeDy;
+                const edgeLen = Math.sqrt(edgeLenSq);
+                const tolParam = edgeLen > 1e-9 ? (2 * boundaryTol) / edgeLen : 0;
+                const rawSplits = [0, 1];
+                for (let wIdx = 0; wIdx < walls.length; wIdx += 1) {
+                    const hits = findSegmentIntersectionParamsOnEdge(cA, cB, walls[wIdx].p0, walls[wIdx].p1);
+                    for (const tHit of hits) {
+                        rawSplits.push(tHit);
+                    }
+                    if (edgeLenSq > 1e-18) {
+                        for (const vPt of [walls[wIdx].p0, walls[wIdx].p1]) {
+                            const tProj = ((vPt[0] - cA[0]) * edgeDx + (vPt[1] - cA[1]) * edgeDy) / edgeLenSq;
+                            if (tProj > 1e-7 && tProj < 1 - 1e-7) {
+                                rawSplits.push(tProj);
+                            }
+                            if (tolParam > 0) {
+                                const tLo = tProj - tolParam;
+                                const tHi = tProj + tolParam;
+                                if (tLo > 1e-7 && tLo < 1 - 1e-7) {
+                                    rawSplits.push(tLo);
+                                }
+                                if (tHi > 1e-7 && tHi < 1 - 1e-7) {
+                                    rawSplits.push(tHi);
+                                }
+                            }
+                        }
+                    }
+                }
+                rawSplits.sort((a, b) => a - b);
+                for (let s = 0; s < rawSplits.length - 1; s += 1) {
+                    const t0 = rawSplits[s];
+                    const t1 = rawSplits[s + 1];
+                    if ((t1 - t0) * edgeLen <= 1e-6) continue;
+                    for (const frac of [0.25, 0.5, 0.75]) {
+                        const tm = t0 + (t1 - t0) * frac;
+                        const mx = cA[0] + tm * edgeDx;
+                        const my = cA[1] + tm * edgeDy;
+                        if (!isPointInsideOrOnRoomBoundary(mx, my, walls, boundaryTol)) {
+                            outsideReason = `Edge of "${item.label}" crosses room wall into exterior/concave cutout space near (${mx.toFixed(3)}, ${my.toFixed(3)}).`;
+                            break;
+                        }
+                    }
+                    if (outsideReason) break;
+                }
+            }
+        }
+
+        // Check if any room wall segment or reflex vertex slices strictly inside the boundaryTol-shrunk item OBB
+        if (!outsideReason && item.w > 2 * boundaryTol && item.d > 2 * boundaryTol) {
+            const shrunkHw = item.hw - boundaryTol - 1e-9;
+            const shrunkHd = item.hd - boundaryTol - 1e-9;
+            if (shrunkHw > 0 && shrunkHd > 0) {
+                for (let wIdx = 0; wIdx < walls.length; wIdx += 1) {
+                    if (
+                        doesSegmentIntersectObbLocal(
+                            walls[wIdx].p0,
+                            walls[wIdx].p1,
+                            item.cx,
+                            item.cy,
+                            item.axisU,
+                            item.axisV,
+                            shrunkHw,
+                            shrunkHd
+                        )
+                    ) {
+                        outsideReason = `Room wall "${walls[wIdx].id}" slices or intrudes inside "${item.label}".`;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (outsideReason) {
+            defects.push({
+                code: 'OUTSIDE_ROOM_POLYGON',
+                item: item.label,
+                detail: outsideReason,
+            });
+        }
+
+        // Wall proximity, doorway blockage, and elevation attribution candidates
+        const candidateWalls = [];
+        for (let wIdx = 0; wIdx < walls.length; wIdx += 1) {
+            const wall = walls[wIdx];
+            const nx = wall.inward[0];
+            const ny = wall.inward[1];
+            const tx = wall.tangent[0];
+            const ty = wall.tangent[1];
+            const wallOffsetN = wall.p0[0] * nx + wall.p0[1] * ny;
+
+            // Clip item OBB to proximity slab [-max(boundaryTol, 0.02), wallProximityTol] along inward normal
+            let bandPoly = clipPolygonHalfPlane(item.corners, nx, ny, wallOffsetN, wallProximityTol);
+            bandPoly = clipPolygonHalfPlane(
+                bandPoly,
+                -nx,
+                -ny,
+                -wallOffsetN,
+                Math.max(boundaryTol, 0.02)
+            );
+            if (bandPoly.length === 0) {
+                continue;
+            }
+
+            let minBandU = Infinity;
+            let maxBandU = -Infinity;
+            for (let p = 0; p < bandPoly.length; p += 1) {
+                const u = (bandPoly[p][0] - wall.p0[0]) * tx + (bandPoly[p][1] - wall.p0[1]) * ty;
+                if (u < minBandU) minBandU = u;
+                if (u > maxBandU) maxBandU = u;
+            }
+            const u0 = Math.max(0, minBandU);
+            const u1 = Math.min(wall.length, maxBandU);
+            const run = u1 - u0;
+            if (run <= 0) {
+                continue;
+            }
+
+            // Check blocked walk-through openings on this proximate wall
+            const wallOps = Object.hasOwn(openingsByWall, wall.id) ? openingsByWall[wall.id] : [];
+            for (const op of wallOps) {
+                if (op.type !== 'door' && op.type !== 'doorway' && op.type !== 'arch') {
+                    continue;
+                }
+                const opStart = op.pos - op.width / 2;
+                const opEnd = op.pos + op.width / 2;
+                const spanOverlap = Math.min(u1, opEnd) - Math.max(u0, opStart);
+                if (
+                    spanOverlap > collisionTol + 1e-9 &&
+                    item.z < op.head - 0.01 &&
+                    item.z + item.h > op.sill + 0.05
+                ) {
+                    defects.push({
+                        code: 'OPENING_BLOCKED',
+                        item: item.label,
+                        detail: `"${item.label}" blocks ${op.type} "${op.tag}" on wall "${wall.id}" (overlap=${spanOverlap.toFixed(3)}).`,
+                    });
+                }
+            }
+
+            if (run >= minWallRun - 1e-9) {
+                const cperp = Math.abs((item.cx - wall.p0[0]) * nx + (item.cy - wall.p0[1]) * ny);
+                candidateWalls.push({
+                    wall,
+                    u0,
+                    run,
+                    cperpRounded: roundSpatial(cperp, 4),
+                    wIdx,
+                });
+            }
+        }
+
+        if (candidateWalls.length > 0) {
+            candidateWalls.sort((a, b) => {
+                if (a.cperpRounded !== b.cperpRounded) {
+                    return a.cperpRounded - b.cperpRounded;
+                }
+                if (Math.abs(b.run - a.run) > 1e-6) {
+                    return b.run - a.run;
+                }
+                return a.wIdx - b.wIdx;
+            });
+            const win = candidateWalls[0];
+            const wall = win.wall;
+            const viewDir = [-wall.inward[0], -wall.inward[1]];
+            const screenRight = [viewDir[1], -viewDir[0]];
+            const dotRight = wall.tangent[0] * screenRight[0] + wall.tangent[1] * screenRight[1];
+            const rawLeft = dotRight < 0
+                ? wall.length - (win.u0 + win.run)
+                : win.u0;
+            const clampedLeft = Math.max(0, rawLeft);
+            wallAttributions.push({
+                label: item.label,
+                wallId: wall.id,
+                wallUStart: roundSpatial(win.u0, 6),
+                run: roundSpatial(win.run, 6),
+                interiorLeftOffset: roundSpatial(clampedLeft, 6),
+                interiorRightOffset: roundSpatial(clampedLeft + win.run, 6),
+                z: roundSpatial(item.z, 6),
+                h: roundSpatial(item.h, 6),
+            });
+        }
+    }
+
+    // 2. Pairwise 3D-aware OBB collision detection
+    for (let i = 0; i < prepared.length; i += 1) {
+        const itemA = prepared[i];
+        if (itemA.inside || (itemA.allowFloorOverlay && itemA.h <= 0.05)) {
+            continue;
+        }
+        for (let j = i + 1; j < prepared.length; j += 1) {
+            const itemB = prepared[j];
+            if (itemB.inside || (itemB.allowFloorOverlay && itemB.h <= 0.05)) {
+                continue;
+            }
+            const zOverlap = Math.min(itemA.z + itemA.h, itemB.z + itemB.h) - Math.max(itemA.z, itemB.z);
+            if (zOverlap <= collisionTol + 1e-9) {
+                continue;
+            }
+            const xyPenetration = obbPenetration2D(itemA, itemB);
+            if (xyPenetration > collisionTol + 1e-9) {
+                defects.push({
+                    code: 'ITEM_COLLISION',
+                    item: `${itemA.label}, ${itemB.label}`,
+                    detail: `"${itemA.label}" and "${itemB.label}" collide (2D overlap=${xyPenetration.toFixed(3)}, Z overlap=${zOverlap.toFixed(3)}).`,
+                });
+            }
+        }
+    }
+
+    return {
+        valid: defects.length === 0,
+        defects,
+        wallAttributions,
+    };
+}
+
+/**
+ * Compile a camera-relative spatial architectural prompt block for a specific view,
+ * classifying walls into `LEFT`, `AHEAD`, `RIGHT`, and `BEHIND`, computing visible windows,
+ * enforcing solid-wall and tight-room scale invariants, and auditing scene descriptions for conflicts.
+ *
+ * @param {object} roomModel - Compiled spatial room model.
+ * @param {object} viewConfig - Camera view configuration (`id`, `from`, `lookAt`, `camera`, `scene`).
+ * @param {object} [options={}] - Prompt compilation options (`tightRoomThreshold`).
+ * @returns {object}
+ */
+export function compileSpatialCameraPrompt(roomModel, viewConfig, options = {}) {
+    if (!isPlainRecord(roomModel) || !Array.isArray(roomModel.walls) || roomModel.walls.length < 3) {
+        throw new Error('compileSpatialCameraPrompt requires a compiled roomModel.');
+    }
+    if (!isPlainRecord(viewConfig)) {
+        throw new Error('compileSpatialCameraPrompt requires a viewConfig object.');
+    }
+    if (options !== undefined && !isPlainRecord(options)) {
+        throw new Error('compileSpatialCameraPrompt options must be a plain object.');
+    }
+    if (typeof viewConfig.id !== 'string' || !viewConfig.id.trim()) {
+        throw new Error('viewConfig.id must be a non-empty string.');
+    }
+    const viewId = viewConfig.id.trim();
+    const from = parseStrictPoint2D(viewConfig.from, 'viewConfig.from');
+    const rawLookAt = viewConfig.lookAt !== undefined ? viewConfig.lookAt : viewConfig.look_at;
+    const lookAt = parseStrictPoint2D(rawLookAt, 'viewConfig.lookAt');
+
+    const dx = lookAt[0] - from[0];
+    const dy = lookAt[1] - from[1];
+    const lookDist = Math.hypot(dx, dy);
+    if (lookDist <= 1e-6) {
+        throw new Error('viewConfig.from and viewConfig.lookAt must be distinct coordinates.');
+    }
+
+    const safeOpts = options ?? {};
+    const rawThresh = safeOpts.tightRoomThreshold !== undefined
+        ? safeOpts.tightRoomThreshold
+        : safeOpts.tight_room_threshold;
+    const tightRoomThreshold = rawThresh !== undefined
+        ? assertStrictFiniteNumber(rawThresh, 'options.tightRoomThreshold')
+        : SPATIAL_GROUNDING_DEFAULTS.tightRoomThreshold;
+    if (tightRoomThreshold <= 0) {
+        throw new Error('options.tightRoomThreshold must be > 0.');
+    }
+
+    const forward = [dx / lookDist, dy / lookDist];
+    const screenRight = [forward[1], -forward[0]];
+
+    const sides = {
+        LEFT: [],
+        AHEAD: [],
+        RIGHT: [],
+        BEHIND: [],
+    };
+    const visibleWallMap = Object.create(null);
+
+    const projectRel = (pt) => ({
+        f: (pt[0] - from[0]) * forward[0] + (pt[1] - from[1]) * forward[1],
+        r: (pt[0] - from[0]) * screenRight[0] + (pt[1] - from[1]) * screenRight[1],
+    });
+
+    for (const wall of roomModel.walls) {
+        const mid = [(wall.p0[0] + wall.p1[0]) / 2, (wall.p0[1] + wall.p1[1]) / 2];
+        const pr0 = projectRel(wall.p0);
+        const pr1 = projectRel(wall.p1);
+        const prM = projectRel(mid);
+        const maxF = Math.max(pr0.f, pr1.f, prM.f);
+
+        if (maxF <= 0.05) {
+            sides.BEHIND.push(wall.id);
+            continue;
+        }
+
+        // Clip wall segment [p0, p1] to camera front plane f >= 0
+        let v0 = wall.p0;
+        let v1 = wall.p1;
+        if (pr0.f < 0 && pr1.f >= 0) {
+            const t = pr0.f / (pr0.f - pr1.f);
+            v0 = [wall.p0[0] + t * (wall.p1[0] - wall.p0[0]), wall.p0[1] + t * (wall.p1[1] - wall.p0[1])];
+        } else if (pr1.f < 0 && pr0.f >= 0) {
+            const t = pr0.f / (pr0.f - pr1.f);
+            v1 = [wall.p0[0] + t * (wall.p1[0] - wall.p0[0]), wall.p0[1] + t * (wall.p1[1] - wall.p0[1])];
+        }
+
+        if (Math.hypot(v1[0] - v0[0], v1[1] - v0[1]) <= 0.05) {
+            sides.BEHIND.push(wall.id);
+            continue;
+        }
+
+        const visMid = [(v0[0] + v1[0]) / 2, (v0[1] + v1[1]) / 2];
+        const vr0 = projectRel(v0);
+        const vr1 = projectRel(v1);
+        const vrM = projectRel(visMid);
+        const straddlesAxis = (vr0.r <= 0.05 && vr1.r >= -0.05) || (vr1.r <= 0.05 && vr0.r >= -0.05);
+
+        let bucket;
+        if (straddlesAxis || Math.abs(vrM.r) <= vrM.f * 0.55) {
+            bucket = 'AHEAD';
+        } else if (vrM.r < 0) {
+            bucket = 'LEFT';
+        } else {
+            bucket = 'RIGHT';
+        }
+        sides[bucket].push(wall.id);
+        visibleWallMap[wall.id] = bucket;
+    }
+
+    const openings = Array.isArray(roomModel.openings) ? roomModel.openings : [];
+    const features = Array.isArray(roomModel.features) ? roomModel.features : [];
+    const visibleWindowTags = openings
+        .filter((op) => op.type === 'window' && Object.hasOwn(visibleWallMap, op.wall))
+        .map((op) => op.tag);
+
+    const units = typeof roomModel.units === 'string' && roomModel.units ? roomModel.units : 'm';
+    const ceilingHeight = isStrictFiniteNumber(roomModel.ceilingHeight) ? roomModel.ceilingHeight : 2.7;
+    const narrowDim = isStrictFiniteNumber(roomModel.narrowDim) ? roomModel.narrowDim : 0;
+    const longDim = isStrictFiniteNumber(roomModel.longDim) ? roomModel.longDim : 0;
+    const isTightRoom = narrowDim > 0 && narrowDim <= tightRoomThreshold;
+
+    const wallNameMap = Object.create(null);
+    for (const w of roomModel.walls) {
+        wallNameMap[w.id] = w.name || w.id;
+    }
+
+    const wallSummaries = roomModel.walls.map((w) => {
+        const wOps = openings.filter((op) => op.wall === w.id).map((op) => `${op.tag} (${op.type}, ${op.width}${units})`);
+        const wFeats = features.filter((ft) => ft.wall === w.id).map((ft) => `${ft.tag} (${ft.kind})`);
+        const details = [...wOps, ...wFeats];
+        return `- ${w.name} [${w.id}] (${w.length.toFixed(2)}${units}): ${details.length > 0 ? details.join(', ') : 'solid unbroken wall'}`;
+    });
+    const shellNotes = Array.isArray(roomModel.shellNotes) ? roomModel.shellNotes : [];
+    const shellBlock = [
+        `ROOM SHELL (${roomModel.name || 'Room'}): ${narrowDim.toFixed(2)}${units} x ${longDim.toFixed(2)}${units}, ceiling ${ceilingHeight.toFixed(2)}${units}.`,
+        ...wallSummaries,
+        ...(shellNotes.length > 0 ? [`Notes: ${shellNotes.join('; ')}`] : []),
+    ].join('\n');
+
+    const solidWallIds = Array.isArray(roomModel.solidWallIds) ? roomModel.solidWallIds : [];
+    const solidLabels = solidWallIds.map((id) => `${id} (${Object.hasOwn(wallNameMap, id) ? wallNameMap[id] : id})`);
+    const solidClause = solidWallIds.length > 0
+        ? `SOLID WALL INVARIANT: Walls [${solidLabels.join(', ')}] have zero openings; do not depict any windows, doors, or alcoves on them.`
+        : 'SOLID WALL INVARIANT: Every wall opening must match its exact compiled tag and span.';
+
+    const scaleBlock = isTightRoom
+        ? `SCALE LOCK (TIGHT ROOM ${narrowDim.toFixed(2)}${units} <= ${tightRoomThreshold.toFixed(2)}${units}): Preserve true compact architectural proportions; do not stretch wall spacing or exaggerate room depth with ultra-wide distortion.`
+        : `SCALE LOCK: Maintain true ${narrowDim.toFixed(2)}${units} x ${longDim.toFixed(2)}${units} floor-plan proportions and ${ceilingHeight.toFixed(2)}${units} ceiling height.`;
+
+    const cameraLine = typeof viewConfig.camera === 'string' && viewConfig.camera.trim()
+        ? ` (${viewConfig.camera.trim()})`
+        : '';
+    const windowClause = visibleWindowTags.length > 0
+        ? `Visible windows in frame: [${visibleWindowTags.join(', ')}].`
+        : 'No windows are visible in this camera orientation (any windows lie behind the camera or room is windowless).';
+    const orientationBlock = [
+        `CAMERA ORIENTATION [${viewId}]${cameraLine}: from (${from[0].toFixed(2)}, ${from[1].toFixed(2)}) looking at (${lookAt[0].toFixed(2)}, ${lookAt[1].toFixed(2)}).`,
+        `AHEAD: [${sides.AHEAD.join(', ') || 'none'}] | LEFT: [${sides.LEFT.join(', ') || 'none'}] | RIGHT: [${sides.RIGHT.join(', ') || 'none'}] | BEHIND (out of frame): [${sides.BEHIND.join(', ') || 'none'}].`,
+        windowClause,
+    ].join('\n');
+
+    const mustAppear = Array.isArray(roomModel.mustAppear) ? roomModel.mustAppear : [];
+    const mustAppearBlock = mustAppear.length > 0
+        ? `MUST APPEAR: ${mustAppear.join('; ')}.`
+        : '';
+
+    const sceneText = typeof viewConfig.scene === 'string' ? viewConfig.scene.trim() : '';
+    const sceneConflicts = [];
+    if (sceneText.length > 0) {
+        const deniesWindowRe = /\b(?:no\s+windows?(?:\s+(?:is|are))?(?:\s+visible|\s+in\s+(?:view|frame|sight|shot|this\s+room))?|windowless|without\s+(?:any\s+)?windows?|zero\s+windows?)\b/i;
+        let mentionsUnnegatedWindow = false;
+        const winIter = sceneText.matchAll(/\bwindows?\b/gi);
+        for (const m of winIter) {
+            const idx = m.index ?? 0;
+            const prefix = sceneText.slice(Math.max(0, idx - 32), idx).toLowerCase();
+            const after = sceneText.slice(idx, Math.min(sceneText.length, idx + 36)).toLowerCase();
+            const negatedBefore = /\b(?:no|not|without|zero|lack|lacks|lacking|absent|behind|off-camera)\s+(?:[a-z0-9_-]+\s+){0,3}$/.test(prefix);
+            const negatedAfter = /^windows?\s+(?:is\s+|are\s+)?(?:out\s+of\s+(?:shot|frame|view)|behind\s+the\s+camera|not\s+(?:in\s+(?:shot|frame|view)|visible))/.test(after);
+            if (!negatedBefore && !negatedAfter) {
+                mentionsUnnegatedWindow = true;
+                break;
+            }
+        }
+        const daylightStream = /\b(?:sunlight|daylight|morning\s+light|afternoon\s+sun)\s+(?:streams?|streaming|pouring|filtering|flooding|coming|through)\b/i.test(sceneText);
+
+        if (visibleWindowTags.length === 0 && !deniesWindowRe.test(sceneText) && (mentionsUnnegatedWindow || daylightStream)) {
+            sceneConflicts.push(
+                `View "${viewId}" scene description claims a visible window or direct window light, but visibleWindowTags is empty for this camera orientation.`
+            );
+        }
+        if (visibleWindowTags.length > 0 && deniesWindowRe.test(sceneText)) {
+            sceneConflicts.push(
+                `View "${viewId}" scene description claims no window is visible, contradicting visibleWindowTags [${visibleWindowTags.join(', ')}].`
+            );
+        }
+        for (const solidId of solidWallIds) {
+            const cardinalLower = solidId.toLowerCase();
+            if (cardinalLower === 'north' || cardinalLower === 'south' || cardinalLower === 'east' || cardinalLower === 'west') {
+                const solidClaimRe = new RegExp(`\\b(?:window|door|doorway|archway)s?\\s+on\\s+the\\s+${cardinalLower}\\s+wall\\b`, 'i');
+                if (solidClaimRe.test(sceneText)) {
+                    sceneConflicts.push(
+                        `View "${viewId}" scene description places an opening on solid wall "${solidId}".`
+                    );
+                }
+            }
+        }
+    }
+
+    const promptParts = [
+        shellBlock,
+        solidClause,
+        scaleBlock,
+        orientationBlock,
+        ...(mustAppearBlock ? [mustAppearBlock] : []),
+        ...(sceneText ? [`SCENE: ${sceneText}`] : []),
+    ];
+
+    return {
+        viewId,
+        prompt: promptParts.join('\n\n'),
+        shellBlock,
+        solidClause,
+        scaleBlock,
+        orientationBlock,
+        mustAppearBlock,
+        sides,
+        visibleWindowTags,
+        isTightRoom,
+        sceneConflicts,
+    };
+}
+
+function tokenizeAxisDescription(text) {
+    const matches = text.toLowerCase().match(/[a-z0-9]{2,}/g);
+    if (!matches) return new Set();
+    return new Set(matches);
+}
+
+/**
+ * Evaluate pairwise structural $k$-of-$N$ axis differentiation across design direction candidates,
+ * preventing cosmetic palette swaps by enforcing normalized string + lexical Jaccard diversity,
+ * non-empty axis coverage, and required budget-tier coverage.
+ *
+ * @param {Array<object>} candidates - Direction candidates with `id`, optional `budgetTier`, and `axes`.
+ * @param {object} [options={}] - Diversity gate options.
+ * @returns {object}
+ */
+export function evaluateStructuralAxesDiversity(candidates, options = {}) {
+    if (!Array.isArray(candidates)) {
+        throw new Error('evaluateStructuralAxesDiversity requires a candidates array.');
+    }
+    if (options !== undefined && !isPlainRecord(options)) {
+        throw new Error('evaluateStructuralAxesDiversity options must be a plain object.');
+    }
+    const safeOpts = options ?? {};
+
+    let axes;
+    if (safeOpts.axes !== undefined) {
+        if (!Array.isArray(safeOpts.axes) || safeOpts.axes.length === 0) {
+            throw new Error('options.axes must be a non-empty array of axis names.');
+        }
+        const seenAxes = Object.create(null);
+        axes = [];
+        for (let i = 0; i < safeOpts.axes.length; i += 1) {
+            const rawAx = safeOpts.axes[i];
+            if (typeof rawAx !== 'string' || !rawAx.trim()) {
+                throw new Error(`options.axes[${i}] must be a non-empty string.`);
+            }
+            const cleanAx = rawAx.trim();
+            if (!Object.hasOwn(seenAxes, cleanAx)) {
+                seenAxes[cleanAx] = true;
+                axes.push(cleanAx);
+            }
+        }
+    } else {
+        axes = [...DEFAULT_STRUCTURAL_DESIGN_AXES];
+    }
+
+    const rawMinDiff = safeOpts.minDifferingAxes !== undefined
+        ? safeOpts.minDifferingAxes
+        : safeOpts.min_differing_axes;
+    const minDifferingAxes = rawMinDiff !== undefined
+        ? assertStrictFiniteNumber(rawMinDiff, 'options.minDifferingAxes')
+        : Math.ceil(axes.length / 2);
+    if (!Number.isInteger(minDifferingAxes) || minDifferingAxes < 1 || minDifferingAxes > axes.length) {
+        throw new Error(`options.minDifferingAxes must be an integer between 1 and ${axes.length}.`);
+    }
+
+    const rawSim = safeOpts.similarityThreshold !== undefined
+        ? safeOpts.similarityThreshold
+        : safeOpts.similarity_threshold;
+    const similarityThreshold = rawSim !== undefined
+        ? assertStrictFiniteNumber(rawSim, 'options.similarityThreshold')
+        : 0.72;
+    if (similarityThreshold <= 0 || similarityThreshold > 1) {
+        throw new Error('options.similarityThreshold must be in (0, 1].');
+    }
+
+    const rawReqTiers = safeOpts.requiredBudgetTiers !== undefined
+        ? safeOpts.requiredBudgetTiers
+        : safeOpts.required_budget_tiers;
+    if (rawReqTiers !== undefined && !Array.isArray(rawReqTiers)) {
+        throw new Error('options.requiredBudgetTiers must be an array of strings.');
+    }
+    const requiredBudgetTiers = (rawReqTiers ?? []).map((t, idx) => {
+        if (typeof t !== 'string' || !t.trim()) {
+            throw new Error(`options.requiredBudgetTiers[${idx}] must be a non-empty string.`);
+        }
+        return t.trim();
+    });
+
+    const missingAxes = [];
+    const presentTiersMap = Object.create(null);
+    const seenCandidateIds = Object.create(null);
+
+    const parsedCandidates = candidates.map((cand, idx) => {
+        if (!isPlainRecord(cand) || typeof cand.id !== 'string' || !cand.id.trim()) {
+            throw new Error(`candidates[${idx}] must be an object with a non-empty string "id".`);
+        }
+        const id = cand.id.trim();
+        if (Object.hasOwn(seenCandidateIds, id)) {
+            throw new Error(`Duplicate candidate id "${id}".`);
+        }
+        seenCandidateIds[id] = true;
+
+        const rawTier = cand.budgetTier !== undefined ? cand.budgetTier : cand.budget_tier;
+        if (rawTier !== undefined && rawTier !== null) {
+            if (typeof rawTier !== 'string') {
+                throw new Error(`candidates[${idx}].budgetTier must be a string.`);
+            }
+            if (rawTier.trim()) {
+                presentTiersMap[rawTier.trim().toLowerCase()] = true;
+            }
+        }
+
+        if (cand.axes !== undefined && !isPlainRecord(cand.axes)) {
+            throw new Error(`candidates[${idx}].axes must be a plain object.`);
+        }
+        const candAxes = cand.axes ?? {};
+        const axisData = Object.create(null);
+        for (const axis of axes) {
+            const rawVal = Object.hasOwn(candAxes, axis) ? candAxes[axis] : undefined;
+            if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
+                missingAxes.push({ id, axis });
+                axisData[axis] = null;
+            } else {
+                const normalized = rawVal.trim().toLowerCase().replace(/\s+/g, ' ');
+                axisData[axis] = {
+                    normalized,
+                    tokens: tokenizeAxisDescription(normalized),
+                };
+            }
+        }
+        return { id, axisData };
+    });
+
+    const pairResults = [];
+    const nearDuplicates = [];
+    for (let i = 0; i < parsedCandidates.length; i += 1) {
+        for (let j = i + 1; j < parsedCandidates.length; j += 1) {
+            const cA = parsedCandidates[i];
+            const cB = parsedCandidates[j];
+            const differingAxes = [];
+            const sharedAxes = [];
+
+            for (const axis of axes) {
+                const entryA = cA.axisData[axis];
+                const entryB = cB.axisData[axis];
+                if (!entryA || !entryB) {
+                    // Missing/blank axis values never count as valid structural differentiation
+                    continue;
+                }
+                let isSame = entryA.normalized === entryB.normalized;
+                if (!isSame && entryA.tokens.size > 0 && entryB.tokens.size > 0) {
+                    let inter = 0;
+                    for (const tok of entryA.tokens) {
+                        if (entryB.tokens.has(tok)) {
+                            inter += 1;
+                        }
+                    }
+                    const union = entryA.tokens.size + entryB.tokens.size - inter;
+                    const jaccard = union > 0 ? inter / union : 0;
+                    if (jaccard >= similarityThreshold) {
+                        isSame = true;
+                    }
+                }
+                if (isSame) {
+                    sharedAxes.push(axis);
+                } else {
+                    differingAxes.push(axis);
+                }
+            }
+
+            const diffCount = differingAxes.length;
+            const distinct = diffCount >= minDifferingAxes;
+            pairResults.push({
+                a: cA.id,
+                b: cB.id,
+                differingAxes,
+                sharedAxes,
+                diffCount,
+                distinct,
+            });
+            if (!distinct) {
+                nearDuplicates.push({
+                    a: cA.id,
+                    b: cB.id,
+                    diffCount,
+                    sharedAxes: [...sharedAxes],
+                });
+            }
+        }
+    }
+
+    const missingBudgetTiers = requiredBudgetTiers.filter(
+        (tier) => !Object.hasOwn(presentTiersMap, tier.toLowerCase())
+    );
+
+    const valid =
+        parsedCandidates.length > 0 &&
+        nearDuplicates.length === 0 &&
+        missingAxes.length === 0 &&
+        missingBudgetTiers.length === 0;
+
+    const summary = valid
+        ? `Diversity gate PASSED across ${parsedCandidates.length} candidate(s) (${pairResults.length} pair(s) >= ${minDifferingAxes}/${axes.length} differing axes).`
+        : `Diversity gate FAILED: ${nearDuplicates.length} near-duplicate pair(s), ${missingAxes.length} missing axis value(s), ${missingBudgetTiers.length} missing budget tier(s).`;
+
+    return {
+        valid,
+        axes,
+        minDifferingAxes,
+        candidateCount: parsedCandidates.length,
+        pairResults,
+        nearDuplicates,
+        missingAxes,
+        missingBudgetTiers,
+        summary,
+    };
+}
+
+/**
+ * Zero-I/O preflight validator across `directions × views`, distinguishing blocking errors from warnings,
+ * resolving `<dirId>-<dwg>.png` with `_shell-<dwg>.png` fallback warnings, and forecasting quota windows/spend.
+ *
+ * @param {object} spec - Batch render dry-run specification.
+ * @returns {object}
+ */
+export function validateRenderBatchDryRun(spec) {
+    if (!isPlainRecord(spec)) {
+        throw new Error('validateRenderBatchDryRun requires a plain specification object.');
+    }
+    if (!Array.isArray(spec.directions)) {
+        throw new Error('spec.directions must be an array.');
+    }
+    if (!Array.isArray(spec.views)) {
+        throw new Error('spec.views must be an array.');
+    }
+
+    const rawAvailDrawings = spec.availableDrawings !== undefined ? spec.availableDrawings : spec.available_drawings;
+    if (rawAvailDrawings !== undefined && !Array.isArray(rawAvailDrawings)) {
+        throw new Error('spec.availableDrawings must be an array of strings.');
+    }
+    const drawingMap = Object.create(null);
+    for (const item of rawAvailDrawings ?? []) {
+        if (typeof item !== 'string') {
+            throw new Error('availableDrawings entries must be strings.');
+        }
+        const trimmed = item.trim();
+        if (trimmed) {
+            drawingMap[trimmed] = true;
+        }
+    }
+
+    const rawAvailPhotos = spec.availablePhotos !== undefined ? spec.availablePhotos : spec.available_photos;
+    if (rawAvailPhotos !== undefined && !Array.isArray(rawAvailPhotos)) {
+        throw new Error('spec.availablePhotos must be an array of strings.');
+    }
+    const photoMap = Object.create(null);
+    for (const item of rawAvailPhotos ?? []) {
+        if (typeof item !== 'string') {
+            throw new Error('availablePhotos entries must be strings.');
+        }
+        const trimmed = item.trim();
+        if (trimmed) {
+            photoMap[trimmed] = true;
+        }
+    }
+
+    const rawConfirmed = spec.roomConfirmed !== undefined ? spec.roomConfirmed : spec.room_confirmed;
+    if (rawConfirmed !== undefined && typeof rawConfirmed !== 'boolean') {
+        throw new Error('spec.roomConfirmed must be a boolean.');
+    }
+    const roomConfirmed = rawConfirmed === true;
+
+    if (spec.backend !== undefined && (typeof spec.backend !== 'string' || !spec.backend.trim())) {
+        throw new Error('spec.backend must be a non-empty string.');
+    }
+    const backend = typeof spec.backend === 'string' ? spec.backend.trim() : 'local';
+
+    const rawFreeIds = spec.freeBackendIds !== undefined ? spec.freeBackendIds : spec.free_backend_ids;
+    if (rawFreeIds !== undefined && !Array.isArray(rawFreeIds)) {
+        throw new Error('spec.freeBackendIds must be an array of strings.');
+    }
+    const freeBackendMap = Object.create(null);
+    for (const fb of rawFreeIds ?? ['local', 'codex']) {
+        if (typeof fb !== 'string' || !fb.trim()) {
+            throw new Error('freeBackendIds entries must be non-empty strings.');
+        }
+        freeBackendMap[fb.trim()] = true;
+    }
+
+    const rawQuota = spec.freeQuotaPerWindow !== undefined ? spec.freeQuotaPerWindow : spec.free_quota_per_window;
+    const freeQuotaPerWindow = rawQuota !== undefined
+        ? assertStrictFiniteNumber(rawQuota, 'spec.freeQuotaPerWindow')
+        : 45;
+    if (!Number.isInteger(freeQuotaPerWindow) || freeQuotaPerWindow < 1) {
+        throw new Error('spec.freeQuotaPerWindow must be an integer >= 1.');
+    }
+
+    const rawPaidRate = spec.paidUsdPerImage !== undefined ? spec.paidUsdPerImage : spec.paid_usd_per_image;
+    const paidUsdPerImage = rawPaidRate !== undefined
+        ? assertStrictFiniteNumber(rawPaidRate, 'spec.paidUsdPerImage')
+        : 0.183;
+    if (paidUsdPerImage < 0) {
+        throw new Error('spec.paidUsdPerImage must be >= 0.');
+    }
+
+    const rawSpent = spec.spentUsd !== undefined ? spec.spentUsd : spec.spent_usd;
+    const spentUsd = rawSpent !== undefined
+        ? assertStrictFiniteNumber(rawSpent, 'spec.spentUsd')
+        : 0;
+    if (spentUsd < 0) {
+        throw new Error('spec.spentUsd must be >= 0.');
+    }
+
+    const rawMaxSpend = spec.maxSpendUsd !== undefined ? spec.maxSpendUsd : spec.max_spend_usd;
+    let maxSpendUsd = null;
+    if (rawMaxSpend !== undefined && rawMaxSpend !== null) {
+        maxSpendUsd = assertStrictFiniteNumber(rawMaxSpend, 'spec.maxSpendUsd');
+        if (maxSpendUsd < 0) {
+            throw new Error('spec.maxSpendUsd must be >= 0.');
+        }
+    }
+
+    const directions = spec.directions.map((dir, idx) => {
+        if (!isPlainRecord(dir) || typeof dir.id !== 'string' || !dir.id.trim()) {
+            throw new Error(`directions[${idx}] must have a non-empty string "id".`);
+        }
+        return { ...dir, id: dir.id.trim() };
+    });
+
+    const views = spec.views.map((vw, idx) => {
+        if (!isPlainRecord(vw) || typeof vw.id !== 'string' || !vw.id.trim()) {
+            throw new Error(`views[${idx}] must have a non-empty string "id".`);
+        }
+        return { ...vw, id: vw.id.trim() };
+    });
+
+    const viewReports = [];
+    let errorCount = 0;
+    let warningCount = 0;
+    let readyViews = 0;
+
+    for (const dir of directions) {
+        for (const vw of views) {
+            const errors = [];
+            const warnings = [];
+            const resolvedRefs = [];
+
+            if (typeof vw.camera !== 'string' || vw.camera.trim().length === 0) {
+                errors.push({
+                    code: BATCH_RENDER_GATE_CODES.MISSING_VIEW_CAMERA,
+                    message: `View "${vw.id}" is missing a non-empty camera specification.`,
+                });
+            }
+
+            const rawFrom = vw.from;
+            const rawLook = vw.lookAt !== undefined ? vw.lookAt : vw.look_at;
+            if (
+                rawFrom === undefined ||
+                rawFrom === null ||
+                rawLook === undefined ||
+                rawLook === null ||
+                (Array.isArray(rawFrom) && rawFrom.length === 0) ||
+                (Array.isArray(rawLook) && rawLook.length === 0)
+            ) {
+                errors.push({
+                    code: BATCH_RENDER_GATE_CODES.MISSING_ORIENTATION_VECTORS,
+                    message: `View "${vw.id}" is missing spatial orientation vectors (from / lookAt).`,
+                });
+            } else {
+                const fromPt = parseStrictPoint2D(rawFrom, `view(${vw.id}).from`);
+                const lookPt = parseStrictPoint2D(rawLook, `view(${vw.id}).lookAt`);
+                if (Math.hypot(lookPt[0] - fromPt[0], lookPt[1] - fromPt[1]) <= 1e-6) {
+                    errors.push({
+                        code: BATCH_RENDER_GATE_CODES.MISSING_ORIENTATION_VECTORS,
+                        message: `View "${vw.id}" has degenerate identical from and lookAt coordinates.`,
+                    });
+                }
+            }
+
+            const withPng = (s) => {
+                const lastSlash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+                const base = lastSlash >= 0 ? s.slice(lastSlash + 1) : s;
+                return /\.[a-z0-9]{1,8}$/i.test(base) ? s : `${s}.png`;
+            };
+            if (vw.drawings !== undefined && !Array.isArray(vw.drawings)) {
+                throw new Error(`view(${vw.id}).drawings must be an array of strings.`);
+            }
+            for (const dwgRaw of vw.drawings ?? []) {
+                if (typeof dwgRaw !== 'string' || !dwgRaw.trim()) {
+                    throw new Error(`view(${vw.id}).drawings entries must be non-empty strings.`);
+                }
+                const trimmedDwg = dwgRaw.trim();
+                const hadPlaceholder = /\{(?:dir|direction|direction_id|id)\}/i.test(trimmedDwg);
+                const templated = trimmedDwg.replace(/\{(?:dir|direction|direction_id|id)\}/gi, dir.id);
+                const stem = trimmedDwg.replace(/\.png$/i, '');
+                const primaryCandidates = hadPlaceholder
+                    ? Array.from(new Set([templated, withPng(templated)]))
+                    : Array.from(new Set([`${dir.id}-${stem}.png`, withPng(trimmedDwg), trimmedDwg]));
+                const matchedPrimary = primaryCandidates.find((cand) => Object.hasOwn(drawingMap, cand));
+                if (matchedPrimary !== undefined) {
+                    resolvedRefs.push(matchedPrimary);
+                } else {
+                    const prefixFallbacks = [];
+                    for (const sep of ['-', '_', '/']) {
+                        const pref = `${dir.id}${sep}`;
+                        if (trimmedDwg.startsWith(pref)) {
+                            const tail = trimmedDwg.slice(pref.length);
+                            prefixFallbacks.push(
+                                withPng(`_shell${sep}${tail}`),
+                                `_shell${sep}${tail}`,
+                                withPng(`shell${sep}${tail}`),
+                                `shell${sep}${tail}`
+                            );
+                        }
+                    }
+                    const shellCandidates = Array.from(
+                        new Set([
+                            ...(hadPlaceholder
+                                ? [
+                                    trimmedDwg.replace(/\{(?:dir|direction|direction_id|id)\}/gi, '_shell'),
+                                    withPng(trimmedDwg.replace(/\{(?:dir|direction|direction_id|id)\}/gi, '_shell')),
+                                    trimmedDwg.replace(/\{(?:dir|direction|direction_id|id)\}/gi, 'shell'),
+                                    withPng(trimmedDwg.replace(/\{(?:dir|direction|direction_id|id)\}/gi, 'shell')),
+                                ]
+                                : []),
+                            ...prefixFallbacks,
+                            `_shell-${stem}.png`,
+                            `shell-${stem}.png`,
+                            withPng(`_shell-${trimmedDwg}`),
+                            withPng(`shell-${trimmedDwg}`),
+                        ])
+                    ).filter((cand) => !primaryCandidates.includes(cand));
+                    const matchedShell = shellCandidates.find((cand) => Object.hasOwn(drawingMap, cand));
+                    if (matchedShell !== undefined) {
+                        resolvedRefs.push(matchedShell);
+                        warnings.push({
+                            code: BATCH_RENDER_GATE_CODES.SHELL_DRAWING_FALLBACK,
+                            message: `Direction "${dir.id}" view "${vw.id}" missing "${primaryCandidates[0]}"; falling back to "${matchedShell}".`,
+                        });
+                    } else {
+                        errors.push({
+                            code: BATCH_RENDER_GATE_CODES.MISSING_REFERENCE_DRAWING,
+                            message: `Direction "${dir.id}" view "${vw.id}" missing reference drawing "${primaryCandidates[0]}".`,
+                        });
+                    }
+                }
+            }
+
+            if (vw.photos !== undefined && !Array.isArray(vw.photos)) {
+                throw new Error(`view(${vw.id}).photos must be an array of strings.`);
+            }
+            for (const photoRaw of vw.photos ?? []) {
+                if (typeof photoRaw !== 'string' || !photoRaw.trim()) {
+                    throw new Error(`view(${vw.id}).photos entries must be non-empty strings.`);
+                }
+                const cleanPhoto = photoRaw.trim();
+                const templatedPhoto = cleanPhoto.replace(/\{(?:dir|direction|direction_id|id)\}/gi, dir.id);
+                if (Object.hasOwn(photoMap, templatedPhoto)) {
+                    resolvedRefs.push(templatedPhoto);
+                } else if (Object.hasOwn(photoMap, cleanPhoto)) {
+                    resolvedRefs.push(cleanPhoto);
+                } else {
+                    errors.push({
+                        code: BATCH_RENDER_GATE_CODES.MISSING_REFERENCE_PHOTO,
+                        message: `View "${vw.id}" references missing site photo "${templatedPhoto}".`,
+                    });
+                }
+            }
+
+            if (!roomConfirmed) {
+                warnings.push({
+                    code: BATCH_RENDER_GATE_CODES.UNCONFIRMED_DIMENSIONS,
+                    message: `Room dimensions are unconfirmed for direction "${dir.id}" view "${vw.id}".`,
+                });
+            }
+
+            const ready = errors.length === 0;
+            if (ready) {
+                readyViews += 1;
+            }
+            errorCount += errors.length;
+            warningCount += warnings.length;
+            viewReports.push({
+                directionId: dir.id,
+                viewId: vw.id,
+                ready,
+                errors,
+                warnings,
+                resolvedRefs,
+            });
+        }
+    }
+
+    const totalViews = viewReports.length;
+    const isFree = Object.hasOwn(freeBackendMap, backend);
+    const totalImages = totalViews;
+    const windowsNeeded = totalImages === 0
+        ? 0
+        : (isFree ? Math.ceil(totalImages / freeQuotaPerWindow) : 1);
+    const quotaPauses = isFree ? Math.max(0, windowsNeeded - 1) : 0;
+    const estimatedCostUsd = isFree ? 0 : roundSpatial(totalImages * paidUsdPerImage, 6);
+    const exceedsCeiling = maxSpendUsd !== null
+        ? (isFree ? spentUsd > maxSpendUsd + 1e-9 : spentUsd + estimatedCostUsd > maxSpendUsd + 1e-9)
+        : false;
+
+    const forecast = {
+        backend,
+        isFree,
+        totalImages,
+        windowsNeeded,
+        quotaPauses,
+        estimatedCostUsd,
+        exceedsCeiling,
+    };
+
+    return {
+        valid: totalViews > 0 && errorCount === 0 && !exceedsCeiling,
+        totalViews,
+        readyViews,
+        errorCount,
+        warningCount,
+        viewReports,
+        forecast,
+    };
+}
+
+/**
+ * Create a stateful pilot-first & spend-ceiling batch render gate enforcing client approvals
+ * (`brief`, `room-model`, `direction-set`, `pilot`, `spend`, `report`), `$0` free-backend defaults,
+ * non-silent paid fallback blocks, pilot-direction isolation, and consecutive-failure circuit breaking.
+ *
+ * @param {object} [options={}] - Batch gate configuration.
+ * @returns {object}
+ */
+export function createPilotSpendBatchGate(options = {}) {
+    if (options !== undefined && !isPlainRecord(options)) {
+        throw new Error('createPilotSpendBatchGate options must be a plain object.');
+    }
+    const safeOpts = options ?? {};
+
+    const rawDefaultBackend = safeOpts.defaultBackend !== undefined
+        ? safeOpts.defaultBackend
+        : safeOpts.default_backend;
+    if (rawDefaultBackend !== undefined && (typeof rawDefaultBackend !== 'string' || !rawDefaultBackend.trim())) {
+        throw new Error('options.defaultBackend must be a non-empty string.');
+    }
+    const defaultBackend = typeof rawDefaultBackend === 'string' ? rawDefaultBackend.trim() : 'local';
+
+    const rawFallback = safeOpts.fallbackBackend !== undefined
+        ? safeOpts.fallbackBackend
+        : safeOpts.fallback_backend;
+    if (rawFallback !== undefined && rawFallback !== null && typeof rawFallback !== 'string') {
+        throw new Error('options.fallbackBackend must be a string or null.');
+    }
+    const fallbackBackend = typeof rawFallback === 'string' && rawFallback.trim()
+        ? rawFallback.trim()
+        : null;
+
+    const rawFreeBackends = safeOpts.freeBackends !== undefined
+        ? safeOpts.freeBackends
+        : safeOpts.free_backends;
+    if (rawFreeBackends !== undefined && !Array.isArray(rawFreeBackends)) {
+        throw new Error('options.freeBackends must be an array of strings.');
+    }
+    const freeBackendsList = [];
+    const freeBackendMap = Object.create(null);
+    for (const entry of rawFreeBackends ?? ['local', 'codex']) {
+        if (typeof entry !== 'string' || !entry.trim()) {
+            throw new Error('options.freeBackends entries must be non-empty strings.');
+        }
+        const clean = entry.trim();
+        if (!Object.hasOwn(freeBackendMap, clean)) {
+            freeBackendMap[clean] = true;
+            freeBackendsList.push(clean);
+        }
+    }
+
+    const rawMaxSpend = safeOpts.maxSpendUsd !== undefined
+        ? safeOpts.maxSpendUsd
+        : safeOpts.max_spend_usd;
+    let maxSpendUsd = null;
+    if (rawMaxSpend !== undefined && rawMaxSpend !== null) {
+        maxSpendUsd = assertStrictFiniteNumber(rawMaxSpend, 'options.maxSpendUsd');
+        if (maxSpendUsd < 0) {
+            throw new Error('options.maxSpendUsd must be >= 0.');
+        }
+    }
+
+    const rawInitSpent = safeOpts.initialSpentUsd !== undefined
+        ? safeOpts.initialSpentUsd
+        : safeOpts.initial_spent_usd;
+    const initSpentVal = rawInitSpent !== undefined
+        ? assertStrictFiniteNumber(rawInitSpent, 'options.initialSpentUsd')
+        : 0;
+    if (initSpentVal < 0) {
+        throw new Error('options.initialSpentUsd must be >= 0.');
+    }
+    let spentUsd = roundSpatial(initSpentVal, 6);
+
+    const rawMaxFailures = safeOpts.maxConsecutiveFailures !== undefined
+        ? safeOpts.maxConsecutiveFailures
+        : safeOpts.max_consecutive_failures;
+    const maxConsecutiveFailures = rawMaxFailures !== undefined
+        ? assertStrictFiniteNumber(rawMaxFailures, 'options.maxConsecutiveFailures')
+        : 3;
+    if (!Number.isInteger(maxConsecutiveFailures) || maxConsecutiveFailures < 1) {
+        throw new Error('options.maxConsecutiveFailures must be an integer >= 1.');
+    }
+
+    const rawPilotId = safeOpts.pilotDirectionId !== undefined
+        ? safeOpts.pilotDirectionId
+        : safeOpts.pilot_direction_id;
+    if (rawPilotId !== undefined && rawPilotId !== null && (typeof rawPilotId !== 'string' || !rawPilotId.trim())) {
+        throw new Error('options.pilotDirectionId must be a non-empty string or null.');
+    }
+    let latchedPilotDirectionId = typeof rawPilotId === 'string' ? rawPilotId.trim() : null;
+
+    const validGateMap = Object.create(null);
+    for (const g of VALID_BATCH_RENDER_GATES) {
+        validGateMap[g] = true;
+    }
+
+    const approvals = Object.create(null);
+    const ledger = [];
+    const auditLog = [];
+    let consecutiveFailures = 0;
+
+    const rawInitialApprovals = safeOpts.initialApprovals !== undefined
+        ? safeOpts.initialApprovals
+        : safeOpts.initial_approvals;
+    if (rawInitialApprovals !== undefined) {
+        if (!isPlainRecord(rawInitialApprovals)) {
+            throw new Error('options.initialApprovals must be a plain object.');
+        }
+        for (const gateKey of Object.keys(rawInitialApprovals)) {
+            if (!Object.hasOwn(validGateMap, gateKey)) {
+                throw new Error(`Unknown initial approval gate "${gateKey}".`);
+            }
+            const meta = rawInitialApprovals[gateKey];
+            if (typeof meta !== 'boolean' && !isPlainRecord(meta)) {
+                throw new Error(`initialApprovals["${gateKey}"] must be boolean or an approval metadata object.`);
+            }
+            if (meta === false) {
+                continue;
+            }
+            let by = 'client';
+            let note = '';
+            if (isPlainRecord(meta)) {
+                if (meta.approved !== undefined && typeof meta.approved !== 'boolean') {
+                    throw new Error(`initialApprovals["${gateKey}"].approved must be a boolean.`);
+                }
+                if (meta.by !== undefined) {
+                    if (typeof meta.by !== 'string' || !meta.by.trim()) {
+                        throw new Error(`initialApprovals["${gateKey}"].by must be a non-empty string.`);
+                    }
+                    by = meta.by.trim();
+                }
+                if (meta.note !== undefined) {
+                    if (typeof meta.note !== 'string') {
+                        throw new Error(`initialApprovals["${gateKey}"].note must be a string.`);
+                    }
+                    note = meta.note;
+                }
+                if (meta.approved === false) {
+                    continue;
+                }
+            }
+            approvals[gateKey] = { approved: true, by, note };
+            auditLog.push({ action: 'approve', gate: gateKey, by, note });
+        }
+    }
+
+    function assertValidGateName(gate) {
+        if (typeof gate !== 'string' || !Object.hasOwn(validGateMap, gate)) {
+            throw new Error(
+                `Invalid gate "${String(gate)}". Valid gates: ${VALID_BATCH_RENDER_GATES.join(', ')}.`
+            );
+        }
+    }
+
+    function isApproved(gate) {
+        return Boolean(
+            typeof gate === 'string' &&
+            Object.hasOwn(validGateMap, gate) &&
+            Object.hasOwn(approvals, gate) &&
+            approvals[gate].approved === true
+        );
+    }
+
+    function approveGate(gate, meta = {}) {
+        assertValidGateName(gate);
+        let by = 'client';
+        let note = '';
+        if (typeof meta === 'string') {
+            if (!meta.trim()) {
+                throw new Error('approveGate meta string must be non-empty.');
+            }
+            by = meta.trim();
+        } else if (isPlainRecord(meta)) {
+            if (meta.approved !== undefined) {
+                if (typeof meta.approved !== 'boolean' || meta.approved !== true) {
+                    throw new Error('approveGate meta.approved must be true when provided (use revokeGate to revoke).');
+                }
+            }
+            if (meta.by !== undefined) {
+                if (typeof meta.by !== 'string' || !meta.by.trim()) {
+                    throw new Error('approveGate meta.by must be a non-empty string.');
+                }
+                by = meta.by.trim();
+            }
+            if (meta.note !== undefined) {
+                if (typeof meta.note !== 'string') {
+                    throw new Error('approveGate meta.note must be a string.');
+                }
+                note = meta.note;
+            }
+        } else if (meta !== undefined) {
+            throw new Error('approveGate meta must be an object or string.');
+        }
+        approvals[gate] = { approved: true, by, note };
+        auditLog.push({ action: 'approve', gate, by, note });
+        return { ok: true, gate, approved: true, by, note };
+    }
+
+    function revokeGate(gate, reason = '') {
+        assertValidGateName(gate);
+        let cleanReason = '';
+        if (typeof reason === 'string') {
+            cleanReason = reason;
+        } else if (isPlainRecord(reason) && typeof reason.reason === 'string') {
+            cleanReason = reason.reason;
+        } else if (reason !== undefined) {
+            throw new Error('revokeGate reason must be a string.');
+        }
+        delete approvals[gate];
+        auditLog.push({ action: 'revoke', gate, reason: cleanReason });
+        return { ok: true, gate, approved: false, reason: cleanReason };
+    }
+
+    function evaluateBackendEligibility(backendId, source) {
+        const isFree = Object.hasOwn(freeBackendMap, backendId);
+        if (!isFree) {
+            if (!isApproved('spend')) {
+                return {
+                    ok: false,
+                    backend: null,
+                    source,
+                    code: BATCH_RENDER_GATE_CODES.SPEND_GATE_UNAPPROVED,
+                    reason: `Paid backend "${backendId}" is blocked until the "spend" gate is approved.`,
+                };
+            }
+            if (maxSpendUsd !== null && spentUsd >= maxSpendUsd - 1e-9) {
+                return {
+                    ok: false,
+                    backend: null,
+                    source,
+                    code: BATCH_RENDER_GATE_CODES.SPEND_CEILING_EXCEEDED,
+                    reason: `Spend ceiling reached ($${spentUsd.toFixed(4)} / $${maxSpendUsd.toFixed(4)}); paid backend "${backendId}" blocked.`,
+                };
+            }
+        }
+        return {
+            ok: true,
+            backend: backendId,
+            source,
+            code: null,
+            reason: null,
+        };
+    }
+
+    function resolveBackend(requested) {
+        if (requested !== undefined && requested !== null) {
+            if (typeof requested !== 'string' || !requested.trim()) {
+                throw new Error('resolveBackend requested backend must be a non-empty string.');
+            }
+            return evaluateBackendEligibility(requested.trim(), 'requested');
+        }
+        return evaluateBackendEligibility(defaultBackend, 'default');
+    }
+
+    function resolveFallback(currentBackend) {
+        if (currentBackend !== undefined && currentBackend !== null && typeof currentBackend !== 'string') {
+            throw new Error('resolveFallback currentBackend must be a string.');
+        }
+        const curr = typeof currentBackend === 'string' && currentBackend.trim()
+            ? currentBackend.trim()
+            : defaultBackend;
+        if (!fallbackBackend || fallbackBackend === curr) {
+            return {
+                ok: false,
+                backend: null,
+                code: null,
+                reason: 'No distinct fallback backend is configured.',
+            };
+        }
+        const check = evaluateBackendEligibility(fallbackBackend, 'fallback');
+        return {
+            ok: check.ok,
+            backend: check.backend,
+            code: check.code,
+            reason: check.reason,
+        };
+    }
+
+    function isFreeBackend(backendId) {
+        return Object.hasOwn(freeBackendMap, backendId);
+    }
+
+    function isSpendCeilingTripped(backendToCheck = defaultBackend) {
+        if (maxSpendUsd === null) return false;
+        if (spentUsd > maxSpendUsd + 1e-9) return true;
+        if (maxSpendUsd > 0 && spentUsd >= maxSpendUsd - 1e-9) return true;
+        if (maxSpendUsd === 0 && !isFreeBackend(backendToCheck)) return true;
+        return false;
+    }
+
+    function planBatchTodo(tasks) {
+        if (!Array.isArray(tasks)) {
+            throw new Error('planBatchTodo requires a tasks array.');
+        }
+        const normalizedTasks = tasks.map((t, idx) => {
+            if (!isPlainRecord(t)) {
+                throw new Error(`tasks[${idx}] must be an object.`);
+            }
+            const rawDir = t.directionId !== undefined ? t.directionId : t.direction_id;
+            const rawView = t.viewId !== undefined ? t.viewId : t.view_id;
+            if (typeof rawDir !== 'string' || !rawDir.trim()) {
+                throw new Error(`tasks[${idx}].directionId must be a non-empty string.`);
+            }
+            if (typeof rawView !== 'string' || !rawView.trim()) {
+                throw new Error(`tasks[${idx}].viewId must be a non-empty string.`);
+            }
+            if (t.completed !== undefined && typeof t.completed !== 'boolean') {
+                throw new Error(`tasks[${idx}].completed must be a boolean.`);
+            }
+            return {
+                directionId: rawDir.trim(),
+                viewId: rawView.trim(),
+                completed: t.completed === true,
+            };
+        });
+
+        if (normalizedTasks.length > 0 && latchedPilotDirectionId === null) {
+            latchedPilotDirectionId = normalizedTasks[0].directionId;
+        }
+
+        if (!isApproved('room-model')) {
+            return {
+                ok: false,
+                code: BATCH_RENDER_GATE_CODES.ROOM_MODEL_UNAPPROVED,
+                allowedTasks: [],
+                blockedReason: 'Gate "room-model" must be approved before executing batch render tasks.',
+                pilotRestricted: false,
+            };
+        }
+
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+            return {
+                ok: false,
+                code: BATCH_RENDER_GATE_CODES.CONSECUTIVE_FAILURES_ABORT,
+                allowedTasks: [],
+                blockedReason: `Batch halted after ${consecutiveFailures} consecutive render failures (max ${maxConsecutiveFailures}).`,
+                pilotRestricted: false,
+            };
+        }
+
+        if (isSpendCeilingTripped()) {
+            return {
+                ok: false,
+                code: BATCH_RENDER_GATE_CODES.SPEND_CEILING_EXCEEDED,
+                allowedTasks: [],
+                blockedReason: `Spend ceiling reached ($${spentUsd.toFixed(4)} / $${(maxSpendUsd ?? 0).toFixed(4)}).`,
+                pilotRestricted: false,
+            };
+        }
+
+        const pending = normalizedTasks.filter((t) => !t.completed);
+        if (pending.length === 0) {
+            return {
+                ok: true,
+                code: null,
+                allowedTasks: [],
+                blockedReason: null,
+                pilotRestricted: false,
+            };
+        }
+
+        if (!isApproved('pilot')) {
+            const targetPilotDir = latchedPilotDirectionId ?? normalizedTasks[0].directionId;
+            const pilotPending = pending.filter((t) => t.directionId === targetPilotDir);
+            if (pilotPending.length > 0) {
+                return {
+                    ok: true,
+                    code: null,
+                    allowedTasks: pilotPending,
+                    blockedReason: null,
+                    pilotRestricted: true,
+                };
+            }
+            return {
+                ok: false,
+                code: BATCH_RENDER_GATE_CODES.PILOT_UNAPPROVED,
+                allowedTasks: [],
+                blockedReason: `Pilot direction "${targetPilotDir}" is complete; approve "pilot" gate before rendering remaining directions.`,
+                pilotRestricted: true,
+            };
+        }
+
+        return {
+            ok: true,
+            code: null,
+            allowedTasks: pending,
+            blockedReason: null,
+            pilotRestricted: false,
+        };
+    }
+
+    function recordOutcome(outcome) {
+        if (!isPlainRecord(outcome)) {
+            throw new Error('recordOutcome requires an outcome object.');
+        }
+        const rawDir = outcome.directionId !== undefined ? outcome.directionId : outcome.direction_id;
+        const rawView = outcome.viewId !== undefined ? outcome.viewId : outcome.view_id;
+        if (typeof rawDir !== 'string' || !rawDir.trim()) {
+            throw new Error('outcome.directionId must be a non-empty string.');
+        }
+        if (typeof rawView !== 'string' || !rawView.trim()) {
+            throw new Error('outcome.viewId must be a non-empty string.');
+        }
+        if (typeof outcome.ok !== 'boolean') {
+            throw new Error('outcome.ok must be a boolean.');
+        }
+        const rawCost = outcome.costUsd !== undefined ? outcome.costUsd : outcome.cost_usd;
+        const costUsd = rawCost !== undefined
+            ? assertStrictFiniteNumber(rawCost, 'outcome.costUsd')
+            : 0;
+        if (costUsd < 0) {
+            throw new Error('outcome.costUsd must be >= 0.');
+        }
+        if (outcome.backend !== undefined && (typeof outcome.backend !== 'string' || !outcome.backend.trim())) {
+            throw new Error('outcome.backend must be a non-empty string.');
+        }
+        const usedBackend = typeof outcome.backend === 'string' ? outcome.backend.trim() : defaultBackend;
+        const dirId = rawDir.trim();
+        if (latchedPilotDirectionId === null) {
+            latchedPilotDirectionId = dirId;
+        }
+
+        spentUsd = roundSpatial(spentUsd + costUsd, 6);
+        if (outcome.ok) {
+            consecutiveFailures = 0;
+        } else {
+            consecutiveFailures += 1;
+        }
+
+        const entry = {
+            directionId: dirId,
+            viewId: rawView.trim(),
+            ok: outcome.ok,
+            costUsd: cleanNegativeZero(costUsd),
+            backend: usedBackend,
+        };
+        ledger.push(entry);
+
+        const remainingBudgetUsd = maxSpendUsd === null
+            ? null
+            : roundSpatial(Math.max(0, maxSpendUsd - spentUsd), 6);
+
+        let haltedCode = null;
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+            haltedCode = BATCH_RENDER_GATE_CODES.CONSECUTIVE_FAILURES_ABORT;
+        } else if (isSpendCeilingTripped(usedBackend) || isSpendCeilingTripped()) {
+            haltedCode = BATCH_RENDER_GATE_CODES.SPEND_CEILING_EXCEEDED;
+        }
+
+        return {
+            ok: haltedCode === null,
+            spentUsd,
+            remainingBudgetUsd,
+            consecutiveFailures,
+            haltedCode,
+        };
+    }
+
+    function getState() {
+        const approvalsSnapshot = Object.create(null);
+        for (const key of Object.keys(approvals)) {
+            approvalsSnapshot[key] = { ...approvals[key] };
+        }
+        return {
+            approvals: approvalsSnapshot,
+            spentUsd,
+            maxSpendUsd,
+            remainingBudgetUsd: maxSpendUsd === null
+                ? null
+                : roundSpatial(Math.max(0, maxSpendUsd - spentUsd), 6),
+            consecutiveFailures,
+            maxConsecutiveFailures,
+            defaultBackend,
+            fallbackBackend,
+            freeBackends: [...freeBackendsList],
+            pilotDirectionId: latchedPilotDirectionId,
+            ledger: ledger.map((item) => ({ ...item })),
+            auditLog: auditLog.map((item) => ({ ...item })),
+        };
+    }
+
+    return {
+        approveGate,
+        revokeGate,
+        isApproved,
+        resolveBackend,
+        resolveFallback,
+        planBatchTodo,
+        recordOutcome,
+        getState,
+    };
+}
+
+// ============================================================================
+// ChanMeng666/archlang Harvested Primitives:
+// 1. Filtered Snapshot Update Guard (`evaluateSnapshotUpdateCommand`)
+// 2. Symlink / Junction-Safe Recursive Delete Guard (`inspectRecursiveDeleteSymlinks`)
+// 3. Count-Based Pre-Allocation Step & Output Budget Meter (`createDeterministicStepMeter`)
+// ============================================================================
+
+const VITEST_JEST_VALUE_FLAGS = new Set([
+    '-c',
+    '--config',
+    '-r',
+    '--root',
+    '--dir',
+    '--project',
+    '--shard',
+    '--reporter',
+    '--outputFile',
+    '--output-file',
+    '--environment',
+    '--pool',
+    '--mode',
+    '--exclude',
+    '--maxWorkers',
+    '--max-workers',
+    '--testTimeout',
+    '--test-timeout',
+    '--timeout',
+    '--hookTimeout',
+    '--hook-timeout',
+    '--seed',
+    '--preload',
+    '--rerun-each',
+]);
+
+const PYTEST_VALUE_FLAGS = new Set([
+    '-m',
+    '-c',
+    '--config-file',
+    '-o',
+    '--override-ini',
+    '--rootdir',
+    '--confcutdir',
+    '--basetemp',
+    '--durations',
+    '--durations-min',
+    '--maxfail',
+    '--tb',
+    '--capture',
+    '--log-level',
+    '--log-cli-level',
+    '--junitxml',
+    '--cov',
+    '--cov-report',
+    '--cov-config',
+    '--ignore',
+    '--ignore-glob',
+    '--deselect',
+    '-p',
+    '-W',
+    '--numprocesses',
+    '-n',
+]);
+
+const VITEST_SUBCOMMANDS = new Set([
+    'run',
+    'watch',
+    'dev',
+    'related',
+    'bench',
+    'typecheck',
+    'coverage',
+    'list',
+    'init',
+]);
+
+const SHELL_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_REDIR_TOKEN_RE = /^(?:[0-9]*>>?|[0-9]*<>?|&>>?|[0-9]*>&[0-9-]*|[0-9]*<&[0-9-]*)$/;
+const SHELL_REDIR_NEEDS_TARGET_RE = /^(?:[0-9]*>>?|[0-9]*<>?|&>>?)$/;
+
+const PWSH_NON_RECURSIVE_LONG_FLAGS = new Set([
+    '-force',
+    '-confirm',
+    '-whatif',
+    '-verbose',
+    '-debug',
+    '-erroraction',
+    '-warningaction',
+    '-informationaction',
+    '-outvariable',
+    '-outbuffer',
+    '-pipelinevariable',
+]);
+
+function normalizeArchlangOptions(options, fnName) {
+    if (options === undefined || options === null) {
+        return {};
+    }
+    if (typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError(`[${fnName}] "options" must be a plain object.`);
+    }
+    return options;
+}
+
+function isPowerShellDialect(shell) {
+    const clean = String(shell ?? 'bash').trim().toLowerCase();
+    return clean === 'powershell' || clean === 'pwsh' || clean === 'ps1';
+}
+
+function scanDollarParenSubst(str, startIdx, pwsh) {
+    const len = str.length;
+    const escChar = pwsh ? '`' : '\\';
+    let depth = 1;
+    let j = startIdx + 2;
+    let subSingle = false;
+    let subDouble = false;
+
+    while (j < len && depth > 0) {
+        const sc = str[j];
+        if (subSingle) {
+            if (pwsh && sc === '\'' && j + 1 < len && str[j + 1] === '\'') {
+                j += 2;
+                continue;
+            }
+            if (sc === '\'') subSingle = false;
+            j += 1;
+            continue;
+        }
+        if (subDouble) {
+            if (sc === escChar && j + 1 < len) {
+                j += 2;
+                continue;
+            }
+            if (sc === '$' && j + 1 < len && str[j + 1] === '(') {
+                const nested = scanDollarParenSubst(str, j, pwsh);
+                j = nested.endIdx;
+                continue;
+            }
+            if (!pwsh && sc === '`') {
+                const bt = scanBacktickSubst(str, j, true);
+                j = bt.endIdx;
+                continue;
+            }
+            if (sc === '"') subDouble = false;
+            j += 1;
+            continue;
+        }
+        if (sc === escChar && j + 1 < len) {
+            j += 2;
+            continue;
+        }
+        if (sc === '\'') {
+            subSingle = true;
+            j += 1;
+            continue;
+        }
+        if (sc === '"') {
+            subDouble = true;
+            j += 1;
+            continue;
+        }
+        if (sc === '$' && j + 1 < len && str[j + 1] === '(') {
+            const nested = scanDollarParenSubst(str, j, pwsh);
+            j = nested.endIdx;
+            continue;
+        }
+        if (!pwsh && sc === '`') {
+            const bt = scanBacktickSubst(str, j, false);
+            j = bt.endIdx;
+            continue;
+        }
+        if (pwsh && sc === '<' && j + 1 < len && str[j + 1] === '#') {
+            const closeIdx = str.indexOf('#>', j + 2);
+            if (closeIdx !== -1) {
+                j = closeIdx + 2;
+                continue;
+            }
+        }
+        if (sc === '#') {
+            const prev = j > startIdx + 2 ? str[j - 1] : '';
+            if (!prev || /[\s;&|()<>]/.test(prev)) {
+                while (j < len && str[j] !== '\n') {
+                    j += 1;
+                }
+                continue;
+            }
+        }
+        if (sc === '(') depth += 1;
+        else if (sc === ')') depth -= 1;
+        j += 1;
+    }
+
+    const fullSubst = str.slice(startIdx, j);
+    const innerSubst = depth === 0
+        ? str.slice(startIdx + 2, j - 1)
+        : str.slice(startIdx + 2);
+    return { endIdx: j, fullSubst, innerSubst };
+}
+
+function scanBacktickSubst(str, startIdx, inOuterDouble) {
+    const len = str.length;
+    let j = startIdx + 1;
+    let inner = '';
+
+    while (j < len) {
+        const bc = str[j];
+        if (bc === '\\' && j + 1 < len) {
+            const nxt = str[j + 1];
+            if (nxt === '`' || nxt === '\\' || nxt === '$' || (inOuterDouble && nxt === '"')) {
+                inner += nxt;
+            } else if (nxt === '\n') {
+                inner += ' ';
+            } else {
+                inner += `\\${nxt}`;
+            }
+            j += 2;
+            continue;
+        }
+        if (bc === '`') {
+            return {
+                endIdx: j + 1,
+                fullSubst: str.slice(startIdx, j + 1),
+                innerSubst: inner,
+            };
+        }
+        inner += bc;
+        j += 1;
+    }
+
+    return {
+        endIdx: j,
+        fullSubst: str.slice(startIdx, j),
+        innerSubst: inner,
+    };
+}
+
+function parseHeredocDelimiterToken(line, startIdx) {
+    let idx = startIdx;
+    const len = line.length;
+    let stripTabs = false;
+    if (idx < len && line[idx] === '-') {
+        stripTabs = true;
+        idx += 1;
+    }
+    while (idx < len && (line[idx] === ' ' || line[idx] === '\t')) {
+        idx += 1;
+    }
+    if (idx >= len) {
+        return null;
+    }
+
+    let delimiter = '';
+    let inSingle = false;
+    let inDouble = false;
+    while (idx < len) {
+        const ch = line[idx];
+        if (inSingle) {
+            if (ch === '\'') {
+                inSingle = false;
+            } else {
+                delimiter += ch;
+            }
+            idx += 1;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === '"') {
+                inDouble = false;
+            } else if (ch === '\\' && idx + 1 < len && (line[idx + 1] === '"' || line[idx + 1] === '\\')) {
+                delimiter += line[idx + 1];
+                idx += 2;
+                continue;
+            } else {
+                delimiter += ch;
+            }
+            idx += 1;
+            continue;
+        }
+        if (ch === '\'') {
+            inSingle = true;
+            idx += 1;
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+            idx += 1;
+            continue;
+        }
+        if (ch === '\\' && idx + 1 < len) {
+            delimiter += line[idx + 1];
+            idx += 2;
+            continue;
+        }
+        if (
+            ch === ' '
+            || ch === '\t'
+            || ch === ';'
+            || ch === '&'
+            || ch === '|'
+            || ch === ')'
+            || ch === '('
+            || ch === '<'
+            || ch === '>'
+        ) {
+            break;
+        }
+        delimiter += ch;
+        idx += 1;
+    }
+
+    if (!delimiter || inSingle || inDouble) {
+        return null;
+    }
+    return { delimiter, stripTabs, endIdx: idx };
+}
+
+function stripShellHeredocsAndComments(rawCommand, shell = 'bash') {
+    const normalized = String(rawCommand ?? '').replace(/\r\n/g, '\n');
+    if (!normalized) return '';
+    const pwsh = isPowerShellDialect(shell);
+    const escChar = pwsh ? '`' : '\\';
+
+    // Whole-script multi-line lexer: strips heredoc bodies across lines at each unescaped
+    // newline and strips `#` comments with full nested `$(...)` and quote-frame tracking.
+    const len = normalized.length;
+    const pendingHeredocs = [];
+    const frames = [{ subst: false, inSingle: false, inDouble: false, parenDepth: 0 }];
+    let out = '';
+    let i = 0;
+
+    const consumePendingHeredocsAfterNewline = () => {
+        while (pendingHeredocs.length > 0 && i < len) {
+            const nlPos = normalized.indexOf('\n', i);
+            const rawLine = nlPos === -1 ? normalized.slice(i) : normalized.slice(i, nlPos);
+            i = nlPos === -1 ? len : nlPos + 1;
+            const current = pendingHeredocs[0];
+            const candidate = current.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+            if (candidate === current.delimiter) {
+                pendingHeredocs.shift();
+            }
+        }
+    };
+
+    while (i < len) {
+        const ch = normalized[i];
+        const frame = frames[frames.length - 1];
+
+        if (ch === '\n' && pendingHeredocs.length > 0) {
+            out += '\n';
+            i += 1;
+            consumePendingHeredocsAfterNewline();
+            continue;
+        }
+
+        if (frame.inSingle) {
+            out += ch;
+            if (pwsh && ch === '\'' && i + 1 < len && normalized[i + 1] === '\'') {
+                out += normalized[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '\'') {
+                frame.inSingle = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (frame.inDouble) {
+            if (ch === escChar && i + 1 < len) {
+                out += ch + normalized[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '$' && i + 1 < len && normalized[i + 1] === '(') {
+                frames.push({ subst: true, inSingle: false, inDouble: false, parenDepth: 1 });
+                out += '$(';
+                i += 2;
+                continue;
+            }
+            if (!pwsh && ch === '`') {
+                const bt = scanBacktickSubst(normalized, i, true);
+                out += bt.fullSubst;
+                i = bt.endIdx;
+                continue;
+            }
+            out += ch;
+            if (ch === '"') {
+                frame.inDouble = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (ch === escChar && i + 1 < len) {
+            out += ch + normalized[i + 1];
+            i += 2;
+            continue;
+        }
+
+        if (ch === '\'') {
+            frame.inSingle = true;
+            out += ch;
+            i += 1;
+            continue;
+        }
+
+        if (ch === '"') {
+            frame.inDouble = true;
+            out += ch;
+            i += 1;
+            continue;
+        }
+
+        if (ch === '$' && i + 1 < len && normalized[i + 1] === '(') {
+            frames.push({ subst: true, inSingle: false, inDouble: false, parenDepth: 1 });
+            out += '$(';
+            i += 2;
+            continue;
+        }
+
+        if (!pwsh && ch === '`') {
+            const bt = scanBacktickSubst(normalized, i, false);
+            out += bt.fullSubst;
+            i = bt.endIdx;
+            continue;
+        }
+
+        if (pwsh && ch === '<' && i + 1 < len && normalized[i + 1] === '#') {
+            const closeIdx = normalized.indexOf('#>', i + 2);
+            if (closeIdx !== -1) {
+                const skipped = normalized.slice(i + 2, closeIdx);
+                out += skipped.includes('\n') ? '\n' : ' ';
+                i = closeIdx + 2;
+                continue;
+            }
+        }
+
+        if (ch === '#') {
+            const prev = out.length > 0 ? out[out.length - 1] : '';
+            if (!prev || /[\s;&|()<>]/.test(prev)) {
+                while (i < len && normalized[i] !== '\n') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        if (
+            !pwsh
+            && ch === '<'
+            && i + 1 < len
+            && normalized[i + 1] === '<'
+            && (i + 2 >= len || normalized[i + 2] !== '<')
+            && (i === 0 || normalized[i - 1] !== '<')
+        ) {
+            const lineEnd = normalized.indexOf('\n', i);
+            const lineSlice = lineEnd === -1 ? normalized : normalized.slice(0, lineEnd);
+            const parsed = parseHeredocDelimiterToken(lineSlice, i + 2);
+            if (parsed) {
+                pendingHeredocs.push({
+                    delimiter: parsed.delimiter,
+                    stripTabs: parsed.stripTabs,
+                });
+                out += ' ';
+                i = parsed.endIdx;
+                continue;
+            }
+        }
+
+        if (frame.subst) {
+            if (ch === '(') {
+                frame.parenDepth += 1;
+            } else if (ch === ')') {
+                frame.parenDepth -= 1;
+                if (frame.parenDepth === 0) {
+                    frames.pop();
+                }
+            }
+        }
+
+        out += ch;
+        i += 1;
+    }
+
+    return out;
+}
+
+function parseShellCommandItems(cleanedCommand, shell = 'bash') {
+    const pwsh = isPowerShellDialect(shell);
+    const items = [];
+    let extraInnerSegments = [];
+    let current = '';
+    let inSingle = false;
+    let inDouble = false;
+    const len = cleanedCommand.length;
+    let i = 0;
+
+    const flushCurrent = () => {
+        const trimmed = current.trim();
+        current = '';
+        if (extraInnerSegments.length > 0) {
+            const pendingInner = extraInnerSegments;
+            extraInnerSegments = [];
+            for (const inner of pendingInner) {
+                items.push({ type: 'subst', script: inner });
+            }
+        }
+        if (trimmed) {
+            items.push({ type: 'cmd', segment: trimmed });
+        }
+    };
+
+    while (i < len) {
+        const ch = cleanedCommand[i];
+        if (inSingle) {
+            current += ch;
+            if (pwsh && ch === '\'' && i + 1 < len && cleanedCommand[i + 1] === '\'') {
+                current += cleanedCommand[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '\'') inSingle = false;
+            i += 1;
+            continue;
+        }
+        if (inDouble) {
+            const escChar = pwsh ? '`' : '\\';
+            if (ch === escChar && i + 1 < len) {
+                current += ch + cleanedCommand[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch === '$' && i + 1 < len && cleanedCommand[i + 1] === '(') {
+                const subst = scanDollarParenSubst(cleanedCommand, i, pwsh);
+                if (subst.innerSubst.trim()) {
+                    extraInnerSegments.push(subst.innerSubst);
+                }
+                current += subst.fullSubst;
+                i = subst.endIdx;
+                continue;
+            }
+            if (!pwsh && ch === '`') {
+                const subst = scanBacktickSubst(cleanedCommand, i, true);
+                if (subst.innerSubst.trim()) {
+                    extraInnerSegments.push(subst.innerSubst);
+                }
+                current += subst.fullSubst;
+                i = subst.endIdx;
+                continue;
+            }
+            current += ch;
+            if (ch === '"') inDouble = false;
+            i += 1;
+            continue;
+        }
+
+        const escChar = pwsh ? '`' : '\\';
+        if (ch === escChar && i + 1 < len) {
+            if (!pwsh && cleanedCommand[i + 1] === '\n') {
+                current += ' ';
+                i += 2;
+                continue;
+            }
+            current += ch + cleanedCommand[i + 1];
+            i += 2;
+            continue;
+        }
+
+        if (ch === '\'') {
+            inSingle = true;
+            current += ch;
+            i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+            current += ch;
+            i += 1;
+            continue;
+        }
+        if (!pwsh && ch === '`') {
+            const subst = scanBacktickSubst(cleanedCommand, i, false);
+            if (subst.innerSubst.trim()) {
+                extraInnerSegments.push(subst.innerSubst);
+            }
+            current += subst.fullSubst;
+            i = subst.endIdx;
+            continue;
+        }
+
+        if (ch === '$' && i + 1 < len && cleanedCommand[i + 1] === '(') {
+            const subst = scanDollarParenSubst(cleanedCommand, i, pwsh);
+            if (subst.innerSubst.trim()) {
+                extraInnerSegments.push(subst.innerSubst);
+            }
+            current += subst.fullSubst;
+            i = subst.endIdx;
+            continue;
+        }
+
+        if (ch === '(') {
+            flushCurrent();
+            items.push({ type: 'enter_subshell' });
+            i += 1;
+            continue;
+        }
+        if (ch === ')') {
+            flushCurrent();
+            items.push({ type: 'exit_subshell' });
+            i += 1;
+            continue;
+        }
+        if (ch === '\n' || ch === ';') {
+            flushCurrent();
+            i += 1;
+            continue;
+        }
+        if (ch === '&') {
+            const prev = i > 0 ? cleanedCommand[i - 1] : '';
+            const next = i + 1 < len ? cleanedCommand[i + 1] : '';
+            if (next === '&') {
+                flushCurrent();
+                i += 2;
+                continue;
+            }
+            if (prev === '>' || prev === '<' || next === '>') {
+                current += ch;
+                i += 1;
+                continue;
+            }
+            flushCurrent();
+            i += 1;
+            continue;
+        }
+        if (ch === '|') {
+            flushCurrent();
+            if (i + 1 < len && (cleanedCommand[i + 1] === '|' || cleanedCommand[i + 1] === '&')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        current += ch;
+        i += 1;
+    }
+
+    flushCurrent();
+    return items;
+}
+
+function splitShellCommandSegments(cleanedCommand, shell = 'bash') {
+    const items = parseShellCommandItems(cleanedCommand, shell);
+    const segments = [];
+    for (const item of items) {
+        if (item.type === 'cmd') {
+            segments.push(item.segment);
+        } else if (item.type === 'subst') {
+            const innerCleaned = stripShellHeredocsAndComments(item.script, shell);
+            segments.push(...splitShellCommandSegments(innerCleaned, shell));
+        }
+    }
+    return segments;
+}
+
+function tokenizeShellSegment(segment, shell = 'bash') {
+    const pwsh = isPowerShellDialect(shell);
+    const tokens = [];
+    let value = '';
+    let raw = '';
+    let quoted = false;
+    let singleQuotedOnly = true;
+    let hasAnyPart = false;
+    let inSingle = false;
+    let inDouble = false;
+    const len = segment.length;
+    let i = 0;
+
+    const pushToken = () => {
+        if (!hasAnyPart) return;
+        tokens.push({
+            value,
+            raw,
+            quoted,
+            singleQuoted: quoted && singleQuotedOnly,
+        });
+        value = '';
+        raw = '';
+        quoted = false;
+        singleQuotedOnly = true;
+        hasAnyPart = false;
+    };
+
+    while (i < len) {
+        const ch = segment[i];
+        if (inSingle) {
+            if (pwsh && ch === '\'' && i + 1 < len && segment[i + 1] === '\'') {
+                value += '\'';
+                raw += '\'\'';
+                i += 2;
+                continue;
+            }
+            raw += ch;
+            if (ch === '\'') {
+                inSingle = false;
+            } else {
+                value += ch;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (inDouble) {
+            const escChar = pwsh ? '`' : '\\';
+            if (ch === escChar && i + 1 < len) {
+                const nxt = segment[i + 1];
+                raw += ch + nxt;
+                if (pwsh || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
+                    value += nxt;
+                } else {
+                    value += ch + nxt;
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === '$' && i + 1 < len && segment[i + 1] === '(') {
+                const subst = scanDollarParenSubst(segment, i, pwsh);
+                raw += subst.fullSubst;
+                value += subst.fullSubst;
+                i = subst.endIdx;
+                continue;
+            }
+            if (!pwsh && ch === '`') {
+                const subst = scanBacktickSubst(segment, i, true);
+                raw += subst.fullSubst;
+                value += subst.fullSubst;
+                i = subst.endIdx;
+                continue;
+            }
+            raw += ch;
+            if (ch === '"') {
+                inDouble = false;
+            } else {
+                value += ch;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            pushToken();
+            i += 1;
+            continue;
+        }
+
+        const escChar = pwsh ? '`' : '\\';
+        if (ch === escChar && i + 1 < len) {
+            hasAnyPart = true;
+            singleQuotedOnly = false;
+            raw += ch + segment[i + 1];
+            value += segment[i + 1];
+            i += 2;
+            continue;
+        }
+
+        if (ch === '\'') {
+            hasAnyPart = true;
+            quoted = true;
+            raw += ch;
+            inSingle = true;
+            i += 1;
+            continue;
+        }
+
+        if (ch === '"') {
+            hasAnyPart = true;
+            quoted = true;
+            singleQuotedOnly = false;
+            raw += ch;
+            inDouble = true;
+            i += 1;
+            continue;
+        }
+
+        if (ch === '$' && i + 1 < len && segment[i + 1] === '(') {
+            const subst = scanDollarParenSubst(segment, i, pwsh);
+            hasAnyPart = true;
+            singleQuotedOnly = false;
+            raw += subst.fullSubst;
+            value += subst.fullSubst;
+            i = subst.endIdx;
+            continue;
+        }
+
+        if (!pwsh && ch === '`') {
+            const subst = scanBacktickSubst(segment, i, false);
+            hasAnyPart = true;
+            singleQuotedOnly = false;
+            raw += subst.fullSubst;
+            value += subst.fullSubst;
+            i = subst.endIdx;
+            continue;
+        }
+
+        hasAnyPart = true;
+        singleQuotedOnly = false;
+        raw += ch;
+        value += ch;
+        i += 1;
+    }
+
+    pushToken();
+
+    const filtered = [];
+    for (let idx = 0; idx < tokens.length; idx += 1) {
+        const tok = tokens[idx];
+        if (!tok.quoted && SHELL_REDIR_TOKEN_RE.test(tok.value)) {
+            if (SHELL_REDIR_NEEDS_TARGET_RE.test(tok.value)) {
+                idx += 1;
+            }
+            continue;
+        }
+        if (!tok.quoted && /^(?:[0-9]*>>?|[0-9]*<>?|&>>?).+/.test(tok.value)) {
+            continue;
+        }
+        filtered.push(tok);
+    }
+    return filtered;
+}
+
+function hasUnescapedShellExpansion(rawToken, pwsh = false) {
+    if (typeof rawToken !== 'string' || !rawToken) return false;
+    const escChar = pwsh ? '`' : '\\';
+    let inSingle = false;
+    let inDouble = false;
+    const len = rawToken.length;
+    let i = 0;
+
+    while (i < len) {
+        const ch = rawToken[i];
+        if (inSingle) {
+            if (pwsh && ch === '\'' && i + 1 < len && rawToken[i + 1] === '\'') {
+                i += 2;
+                continue;
+            }
+            if (ch === '\'') inSingle = false;
+            i += 1;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === escChar && i + 1 < len) {
+                i += 2;
+                continue;
+            }
+            if (ch === '"') {
+                inDouble = false;
+                i += 1;
+                continue;
+            }
+            if (!pwsh && ch === '`') return true;
+            if (ch === '$' && i + 1 < len && /[A-Za-z_({0-9#@*?!$-]/.test(rawToken[i + 1])) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === escChar && i + 1 < len) {
+            i += 2;
+            continue;
+        }
+        if (ch === '\'') {
+            inSingle = true;
+            i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+            i += 1;
+            continue;
+        }
+        if (!pwsh && ch === '`') return true;
+        if (ch === '$' && i + 1 < len && /[A-Za-z_({0-9#@*?!$-]/.test(rawToken[i + 1])) {
+            return true;
+        }
+        if (ch === '%' && i === 0 && /^%[A-Za-z_][A-Za-z0-9_]*%/.test(rawToken)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+function hasUnquotedShellGlob(rawToken, pwsh = false) {
+    if (typeof rawToken !== 'string' || !rawToken) return false;
+    const escChar = pwsh ? '`' : '\\';
+    let inSingle = false;
+    let inDouble = false;
+    const len = rawToken.length;
+    let i = 0;
+
+    while (i < len) {
+        const ch = rawToken[i];
+        if (inSingle) {
+            if (pwsh && ch === '\'' && i + 1 < len && rawToken[i + 1] === '\'') {
+                i += 2;
+                continue;
+            }
+            if (ch === '\'') inSingle = false;
+            i += 1;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === escChar && i + 1 < len) {
+                i += 2;
+                continue;
+            }
+            if (ch === '"') inDouble = false;
+            i += 1;
+            continue;
+        }
+        if (ch === escChar && i + 1 < len) {
+            i += 2;
+            continue;
+        }
+        if (ch === '\'') {
+            inSingle = true;
+            i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            inDouble = true;
+            i += 1;
+            continue;
+        }
+        if (ch === '*' || ch === '?') return true;
+        i += 1;
+    }
+    return false;
+}
+
+function sliceRawTokenAfterPrefix(tok, prefix) {
+    const raw = typeof tok?.raw === 'string' ? tok.raw : '';
+    if (raw.startsWith(prefix)) {
+        return raw.slice(prefix.length);
+    }
+    if (raw.startsWith(`"${prefix}`)) {
+        return `"${raw.slice(1 + prefix.length)}`;
+    }
+    return raw;
+}
+
+function resolveShellDirChange(rawDirVal, rawDirToken, currentCwd, pwsh = false, isLiteral = false) {
+    if (typeof rawDirVal !== 'string' || !rawDirVal.trim()) return currentCwd;
+    if (!isLiteral && hasUnescapedShellExpansion(rawDirToken ?? rawDirVal, pwsh)) {
+        return currentCwd;
+    }
+    let dirStr = rawDirVal.trim();
+    if (pwsh && path.sep === '/') {
+        dirStr = dirStr.replace(/\\/g, '/');
+    }
+    if (!isLiteral) {
+        if (dirStr === '~') {
+            dirStr = os.homedir();
+        } else if (dirStr.startsWith('~/') || dirStr.startsWith('~\\')) {
+            dirStr = path.join(os.homedir(), dirStr.slice(2));
+        }
+    }
+    return path.resolve(currentCwd, dirStr);
+}
+
+function normalizeBinaryName(tokenValue, stripVersion = false) {
+    const clean = String(tokenValue ?? '').trim().replace(/\\/g, '/');
+    let base = clean.split('/').pop() || '';
+    if (stripVersion) {
+        const atIdx = base.indexOf('@', 1);
+        if (atIdx > 0) {
+            base = base.slice(0, atIdx);
+        }
+    }
+    return base.replace(/\.(?:cmd|exe|bat|ps1|js|mjs|cjs)$/i, '').toLowerCase();
+}
+
+const SUDO_LONG_VALUE_FLAGS = new Set([
+    '--user',
+    '--group',
+    '--chdir',
+    '--chroot',
+    '--host',
+    '--prompt',
+    '--role',
+    '--type',
+    '--other-user',
+    '--close-from',
+    '--command-timeout',
+]);
+
+function unwrapLeadingCommandWrappers(tokens, baseCwd = null, pwsh = false) {
+    let idx = 0;
+    let effectiveCwd = baseCwd;
+
+    while (idx < tokens.length) {
+        const tok = tokens[idx];
+        if (!tok.quoted && SHELL_ENV_ASSIGN_RE.test(tok.value)) {
+            idx += 1;
+            continue;
+        }
+        const bin = normalizeBinaryName(tok.value);
+        if (bin === 'env') {
+            idx += 1;
+            while (idx < tokens.length) {
+                const sub = tokens[idx];
+                const sv = sub.value;
+                if (!sub.quoted && SHELL_ENV_ASSIGN_RE.test(sv)) {
+                    idx += 1;
+                    continue;
+                }
+                if (sv === '-C' || sv === '--chdir') {
+                    if (idx + 1 < tokens.length) {
+                        if (effectiveCwd !== null) {
+                            effectiveCwd = resolveShellDirChange(
+                                tokens[idx + 1].value,
+                                tokens[idx + 1].raw,
+                                effectiveCwd,
+                                pwsh,
+                                tokens[idx + 1].singleQuoted
+                            );
+                        }
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if (sv.startsWith('--chdir=')) {
+                    if (effectiveCwd !== null) {
+                        effectiveCwd = resolveShellDirChange(
+                            sv.slice('--chdir='.length),
+                            sliceRawTokenAfterPrefix(sub, '--chdir='),
+                            effectiveCwd,
+                            pwsh,
+                            sub.singleQuoted
+                        );
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if (sv.startsWith('-C') && !sv.startsWith('--') && sv.length > 2) {
+                    if (effectiveCwd !== null) {
+                        effectiveCwd = resolveShellDirChange(
+                            sv.slice(2),
+                            sliceRawTokenAfterPrefix(sub, '-C'),
+                            effectiveCwd,
+                            pwsh,
+                            sub.singleQuoted
+                        );
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if (sv === '-u' || sv === '--unset') {
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                if (sv.startsWith('-') && sv !== '--') {
+                    idx += 1;
+                    continue;
+                }
+                if (sv === '--') {
+                    idx += 1;
+                }
+                break;
+            }
+            continue;
+        }
+        if (bin === 'timeout') {
+            idx += 1;
+            while (idx < tokens.length) {
+                const sv = tokens[idx].value;
+                if (sv === '--') {
+                    idx += 1;
+                    break;
+                }
+                if (sv === '-k' || sv === '--kill-after' || sv === '-s' || sv === '--signal') {
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                if (sv.startsWith('-')) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if (idx < tokens.length) {
+                idx += 1;
+            }
+            continue;
+        }
+        if (bin === 'nice') {
+            idx += 1;
+            while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+                const sv = tokens[idx].value;
+                if (sv === '--') {
+                    idx += 1;
+                    break;
+                }
+                if (sv === '-n' || sv === '--adjustment') {
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if (bin === 'command') {
+            idx += 1;
+            let queryOnly = false;
+            while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+                const sv = tokens[idx].value;
+                if (sv === '--') {
+                    idx += 1;
+                    break;
+                }
+                if (/^-[pVv]+$/.test(sv) && (sv.includes('v') || sv.includes('V'))) {
+                    queryOnly = true;
+                }
+                idx += 1;
+            }
+            if (queryOnly) {
+                return { tokens: [], cwd: effectiveCwd };
+            }
+            continue;
+        }
+        if (bin === 'exec' || bin === 'nohup' || bin === 'time') {
+            idx += 1;
+            while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+                const sv = tokens[idx].value;
+                if (sv === '--') {
+                    idx += 1;
+                    break;
+                }
+                if (bin === 'exec' && sv === '-a') {
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                if (bin === 'time' && (sv === '-f' || sv === '-o' || sv === '--format' || sv === '--output')) {
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if (bin === 'sudo') {
+            idx += 1;
+            while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+                const subTok = tokens[idx];
+                const flag = subTok.value;
+                if (flag === '--') {
+                    idx += 1;
+                    break;
+                }
+                if (SUDO_LONG_VALUE_FLAGS.has(flag)) {
+                    if (flag === '--chdir' && idx + 1 < tokens.length && effectiveCwd !== null) {
+                        effectiveCwd = resolveShellDirChange(
+                            tokens[idx + 1].value,
+                            tokens[idx + 1].raw,
+                            effectiveCwd,
+                            pwsh,
+                            tokens[idx + 1].singleQuoted
+                        );
+                    }
+                    idx += idx + 1 < tokens.length ? 2 : 1;
+                    continue;
+                }
+                if (flag.startsWith('--') && flag.includes('=')) {
+                    if (flag.startsWith('--chdir=') && effectiveCwd !== null) {
+                        effectiveCwd = resolveShellDirChange(
+                            flag.slice('--chdir='.length),
+                            sliceRawTokenAfterPrefix(subTok, '--chdir='),
+                            effectiveCwd,
+                            pwsh,
+                            subTok.singleQuoted
+                        );
+                    }
+                    idx += 1;
+                    continue;
+                }
+                const shortMatch = !flag.startsWith('--')
+                    ? flag.match(/^-[AbEeHiKklnPSsVv]*([ugCDhprtTUR])(.*)$/)
+                    : null;
+                if (shortMatch) {
+                    const optChar = shortMatch[1];
+                    const tail = shortMatch[2];
+                    if (tail.length === 0) {
+                        if (optChar === 'D' && idx + 1 < tokens.length && effectiveCwd !== null) {
+                            effectiveCwd = resolveShellDirChange(
+                                tokens[idx + 1].value,
+                                tokens[idx + 1].raw,
+                                effectiveCwd,
+                                pwsh,
+                                tokens[idx + 1].singleQuoted
+                            );
+                        }
+                        idx += idx + 1 < tokens.length ? 2 : 1;
+                    } else {
+                        if (optChar === 'D' && effectiveCwd !== null) {
+                            const pref = flag.slice(0, flag.length - tail.length);
+                            effectiveCwd = resolveShellDirChange(
+                                tail,
+                                sliceRawTokenAfterPrefix(subTok, pref),
+                                effectiveCwd,
+                                pwsh,
+                                subTok.singleQuoted
+                            );
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    return { tokens: tokens.slice(idx), cwd: effectiveCwd };
+}
+
+function stripLeadingCommandWrappers(tokens) {
+    return unwrapLeadingCommandWrappers(tokens, null, false).tokens;
+}
+
+function extractNestedShellEvalCommand(tokens, defaultShell = 'bash') {
+    if (tokens.length < 2) return null;
+    const bin = normalizeBinaryName(tokens[0].value);
+
+    if (bin === 'eval') {
+        let start = 1;
+        if (start < tokens.length && !tokens[start].quoted && tokens[start].value === '--') {
+            start += 1;
+        }
+        if (start >= tokens.length) return null;
+        const joined = tokens.slice(start).map((t) => t.value).join(' ');
+        if (!joined.trim()) return null;
+        return { command: joined, shell: defaultShell || 'bash' };
+    }
+
+    if (tokens.length < 3) return null;
+
+    if (bin === 'sh' || bin === 'bash' || bin === 'zsh' || bin === 'dash' || bin === 'ksh') {
+        let i = 1;
+        while (i < tokens.length - 1) {
+            const val = tokens[i].value;
+            if (val === '--') break;
+            if (
+                val === '-o'
+                || val === '+o'
+                || val === '-O'
+                || val === '+O'
+                || val === '--rcfile'
+                || val === '--init-file'
+            ) {
+                i += 2;
+                continue;
+            }
+            if (val === '--command' || /^-[A-Za-z]*c[A-Za-z]*$/.test(val)) {
+                if (i + 1 < tokens.length) {
+                    return { command: tokens[i + 1].value, shell: 'bash' };
+                }
+                break;
+            }
+            if (val.startsWith('-') || val.startsWith('+')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    if (bin === 'pwsh' || bin === 'powershell') {
+        const pwshShellValueFlags = new Set([
+            '-executionpolicy',
+            '-ep',
+            '-windowstyle',
+            '-w',
+            '-inputformat',
+            '-outputformat',
+            '-configurationname',
+        ]);
+        let i = 1;
+        while (i < tokens.length - 1) {
+            const lower = tokens[i].value.toLowerCase();
+            if (lower === '-c' || lower === '-command') {
+                if (i + 1 < tokens.length) {
+                    return { command: tokens[i + 1].value, shell: 'powershell' };
+                }
+                break;
+            }
+            if (pwshShellValueFlags.has(lower)) {
+                i += 2;
+                continue;
+            }
+            if (lower.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    return null;
+}
+
+const PKG_MGR_VALUE_FLAGS = new Set([
+    '--prefix',
+    '-C',
+    '--dir',
+    '--workspace',
+    '-F',
+    '--filter',
+    '--cwd',
+    '--script-shell',
+    '--env-file',
+]);
+
+const PKG_MGR_UNAMBIGUOUS_VALUE_FLAGS = new Set([
+    '--prefix',
+    '-C',
+    '--dir',
+    '--workspace',
+    '-F',
+    '--filter',
+    '--cwd',
+    '--script-shell',
+    '--env-file',
+]);
+
+const PKG_MGR_BOOL_FLAGS = new Set([
+    '--silent',
+    '-s',
+    '--quiet',
+    '-q',
+    '--if-present',
+    '--workspaces',
+    '-ws',
+    '--workspace-root',
+    '--include-workspace-root',
+    '--stream',
+    '--parallel',
+    '--recursive',
+    '--bun',
+    '-b',
+]);
+
+const PKG_MGR_EQ_PREFIXES = [
+    '--prefix=',
+    '--dir=',
+    '--workspace=',
+    '--filter=',
+    '--cwd=',
+    '--script-shell=',
+    '--env-file=',
+    '--if-present=',
+    '--workspaces=',
+];
+
+function advancePastRunPostFlagsAndDoubleDash(tokens, startIdx, firstBin = '') {
+    let scan = startIdx;
+    while (scan < tokens.length) {
+        const tok = tokens[scan];
+        const v = tok.value;
+        if (!tok.quoted && v === '--') {
+            return scan + 1;
+        }
+        if (PKG_MGR_VALUE_FLAGS.has(v) || (firstBin === 'npm' && v === '-w')) {
+            scan += (scan + 1 < tokens.length && !tokens[scan + 1].value.startsWith('-')) ? 2 : 1;
+            continue;
+        }
+        if (
+            PKG_MGR_BOOL_FLAGS.has(v)
+            || PKG_MGR_EQ_PREFIXES.some((pref) => v.startsWith(pref))
+            || (firstBin === 'pnpm' && /^-[rwsqb]+$/.test(v))
+        ) {
+            scan += 1;
+            continue;
+        }
+        break;
+    }
+
+    let pos = startIdx;
+    while (pos < tokens.length) {
+        const tok = tokens[pos];
+        const v = tok.value;
+        if (PKG_MGR_UNAMBIGUOUS_VALUE_FLAGS.has(v)) {
+            pos += (pos + 1 < tokens.length && !tokens[pos + 1].value.startsWith('-')) ? 2 : 1;
+            continue;
+        }
+        if (PKG_MGR_BOOL_FLAGS.has(v) || PKG_MGR_EQ_PREFIXES.some((pref) => v.startsWith(pref))) {
+            pos += 1;
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+
+function detectTestRunnerInvocation(rawTokens) {
+    const tokens = stripLeadingCommandWrappers(rawTokens);
+    if (tokens.length === 0) return null;
+
+    const firstBin = normalizeBinaryName(tokens[0].value);
+
+    const resolveDirectRunner = (name) => {
+        if (name === 'vitest') return 'vitest';
+        if (name === 'jest') return 'jest';
+        if (name === 'pytest' || name === 'py.test') return 'pytest';
+        return null;
+    };
+
+    const direct = resolveDirectRunner(normalizeBinaryName(tokens[0].value, true));
+    if (direct) {
+        return { runner: direct, argTokens: tokens.slice(1), inferredFromNpmTest: false };
+    }
+
+    if (firstBin === 'node') {
+        const nodeValueFlags = new Set([
+            '-r',
+            '--require',
+            '--import',
+            '--loader',
+            '--experimental-loader',
+            '--env-file',
+            '-C',
+            '--conditions',
+        ]);
+        let i = 1;
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (v === '--') {
+                i += 1;
+                break;
+            }
+            if (v === '-e' || v === '--eval' || v === '-p' || v === '--print') {
+                return null;
+            }
+            if (nodeValueFlags.has(v)) {
+                i += (i + 1 < tokens.length && !tokens[i + 1].value.startsWith('-')) ? 2 : 1;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i < tokens.length) {
+            const subRunner = resolveDirectRunner(normalizeBinaryName(tokens[i].value, true));
+            if (subRunner) {
+                return { runner: subRunner, argTokens: tokens.slice(i + 1), inferredFromNpmTest: false };
+            }
+        }
+        return null;
+    }
+
+    if (firstBin === 'npx' || firstBin === 'bunx' || firstBin === 'pnpx' || firstBin === 'uvx') {
+        let i = 1;
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (v === '--') {
+                i += 1;
+                break;
+            }
+            if (v === '-p' || v === '--package' || v === '--from') {
+                i += (i + 1 < tokens.length && !tokens[i + 1].value.startsWith('-')) ? 2 : 1;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i < tokens.length) {
+            const subRunner = resolveDirectRunner(normalizeBinaryName(tokens[i].value, true));
+            if (subRunner) {
+                return { runner: subRunner, argTokens: tokens.slice(i + 1), inferredFromNpmTest: false };
+            }
+        }
+        return null;
+    }
+
+    if (firstBin === 'npm' || firstBin === 'pnpm' || firstBin === 'yarn' || firstBin === 'bun') {
+        let i = 1;
+        const topMgrValueFlags = new Set([
+            ...PKG_MGR_VALUE_FLAGS,
+            '--config',
+            '-c',
+            ...(firstBin === 'npm' ? ['-w'] : []),
+            ...(firstBin === 'bun' ? ['--preload', '-r'] : []),
+        ]);
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (topMgrValueFlags.has(v)) {
+                i += (i + 1 < tokens.length && !tokens[i + 1].value.startsWith('-')) ? 2 : 1;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i >= tokens.length) return null;
+        const sub = tokens[i].value;
+        const subBin = normalizeBinaryName(sub, true);
+        const directSub = resolveDirectRunner(subBin);
+        if (directSub) {
+            return { runner: directSub, argTokens: tokens.slice(i + 1), inferredFromNpmTest: false };
+        }
+
+        if (firstBin === 'bun' && sub === 'test') {
+            let argsStart = i + 1;
+            if (argsStart < tokens.length && !tokens[argsStart].quoted && tokens[argsStart].value === '--') {
+                argsStart += 1;
+            }
+            return { runner: 'bun', argTokens: tokens.slice(argsStart), inferredFromNpmTest: false };
+        }
+
+        if (sub === 'exec' || sub === 'dlx' || (firstBin === 'bun' && sub === 'x')) {
+            let j = i + 1;
+            while (j < tokens.length && tokens[j].value.startsWith('-') && tokens[j].value !== '--') {
+                const jv = tokens[j].value;
+                if (jv === '-p' || jv === '--package') {
+                    j += (j + 1 < tokens.length && !tokens[j + 1].value.startsWith('-')) ? 2 : 1;
+                    continue;
+                }
+                j += 1;
+            }
+            if (j < tokens.length && tokens[j].value === '--') j += 1;
+            if (j < tokens.length) {
+                const execRunner = resolveDirectRunner(normalizeBinaryName(tokens[j].value, true));
+                if (execRunner) {
+                    return { runner: execRunner, argTokens: tokens.slice(j + 1), inferredFromNpmTest: false };
+                }
+            }
+            return null;
+        }
+
+        let scriptName = null;
+        let argsStart = -1;
+        if (sub === 'test' || sub === 't' || sub === 'tst') {
+            scriptName = 'test';
+            argsStart = advancePastRunPostFlagsAndDoubleDash(tokens, i + 1, firstBin);
+        } else if (sub === 'run' || sub === 'run-script') {
+            let k = i + 1;
+            while (k < tokens.length) {
+                const kv = tokens[k].value;
+                if (!tokens[k].quoted && kv === '--') break;
+                if (PKG_MGR_VALUE_FLAGS.has(kv) || (firstBin === 'npm' && kv === '-w')) {
+                    k += (k + 1 < tokens.length && !tokens[k + 1].value.startsWith('-')) ? 2 : 1;
+                    continue;
+                }
+                if (kv.startsWith('-')) {
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            if (k < tokens.length && (tokens[k].quoted || tokens[k].value !== '--')) {
+                const candidateScript = tokens[k].value;
+                const directScriptRunner = resolveDirectRunner(normalizeBinaryName(candidateScript, true));
+                if (directScriptRunner) {
+                    argsStart = advancePastRunPostFlagsAndDoubleDash(tokens, k + 1, firstBin);
+                    return { runner: directScriptRunner, argTokens: tokens.slice(argsStart), inferredFromNpmTest: false };
+                }
+                if (/^(?:test|test[:_-].*|.*[:_-]test)$/i.test(candidateScript)) {
+                    scriptName = candidateScript;
+                    argsStart = advancePastRunPostFlagsAndDoubleDash(tokens, k + 1, firstBin);
+                }
+            }
+        }
+
+        if (scriptName !== null && argsStart !== -1) {
+            const rest = tokens.slice(argsStart);
+            const rawVals = rest.map((t) => t.value);
+            let guessedRunner = firstBin === 'bun' ? 'bun' : 'vitest';
+            if (/vitest/i.test(scriptName)) {
+                guessedRunner = 'vitest';
+            } else if (/jest/i.test(scriptName)) {
+                guessedRunner = 'jest';
+            } else if (
+                /pytest/i.test(scriptName)
+                || rawVals.some((rv) => /^--snapshot-update(?:=|$)/.test(rv))
+            ) {
+                guessedRunner = 'pytest';
+            } else if (
+                rawVals.some((rv) => /^--updateSnapshots?(?:=|$)/.test(rv))
+                && !/vitest/i.test(scriptName)
+            ) {
+                guessedRunner = 'jest';
+            }
+            return { runner: guessedRunner, argTokens: rest, inferredFromNpmTest: true };
+        }
+        return null;
+    }
+
+    if (/^python(?:\d+(?:\.\d+)*)?$|^py$/.test(firstBin)) {
+        let i = 1;
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (v === '-m' && i + 1 < tokens.length) {
+                const mod = tokens[i + 1].value.toLowerCase();
+                if (mod === 'pytest') {
+                    return { runner: 'pytest', argTokens: tokens.slice(i + 2), inferredFromNpmTest: false };
+                }
+                return null;
+            }
+            if (v === '-W' || v === '-X' || v === '-c') {
+                if (v === '-c') return null;
+                i += 2;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        return null;
+    }
+
+    if (firstBin === 'uv' || firstBin === 'poetry' || firstBin === 'pipenv' || firstBin === 'pdm' || firstBin === 'hatch') {
+        let i = 1;
+        const uvTopValueFlags = new Set(['--directory', '--project', '--config-file', '--python', '-p']);
+        while (i < tokens.length && tokens[i].value !== 'run') {
+            const v = tokens[i].value;
+            if (uvTopValueFlags.has(v)) {
+                i += (i + 1 < tokens.length && !tokens[i + 1].value.startsWith('-')) ? 2 : 1;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            return null;
+        }
+        if (i >= tokens.length || tokens[i].value !== 'run') return null;
+        i += 1;
+        const uvRunValueFlags = new Set(['--with', '--with-editable', '--extra', '--group', '--python', '-p', '--env-file']);
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (v === '--') {
+                i += 1;
+                break;
+            }
+            if (uvRunValueFlags.has(v)) {
+                i += (i + 1 < tokens.length && !tokens[i + 1].value.startsWith('-')) ? 2 : 1;
+                continue;
+            }
+            if (v.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i < tokens.length) {
+            const subResult = detectTestRunnerInvocation(tokens.slice(i));
+            if (subResult) return subResult;
+        }
+    }
+
+    return null;
+}
+
+const JS_UPDATE_TRUE_FLAGS = new Set([
+    '-u',
+    '--update',
+    '--update=true',
+    '--update=1',
+    '--updateSnapshot',
+    '--updateSnapshot=true',
+    '--updateSnapshot=1',
+    '--update-snapshot',
+    '--update-snapshot=true',
+    '--update-snapshot=1',
+    '--update-snapshots',
+    '--update-snapshots=true',
+    '--update-snapshots=1',
+    '--updateSnapshots',
+    '--updateSnapshots=true',
+    '--updateSnapshots=1',
+]);
+
+const JS_UPDATE_FALSE_FLAGS = new Set([
+    '--update=false',
+    '--update=0',
+    '--no-update',
+    '--updateSnapshot=false',
+    '--updateSnapshot=0',
+    '--update-snapshot=false',
+    '--update-snapshot=0',
+    '--update-snapshots=false',
+    '--update-snapshots=0',
+    '--updateSnapshots=false',
+    '--updateSnapshots=0',
+]);
+
+function parseRunnerSnapshotAndFilterArgs(runner, argTokens) {
+    let hasUpdate = false;
+    let filter = null;
+    const files = [];
+    let endOfFlags = false;
+    let subcommandConsumed = false;
+    let idx = 0;
+
+    while (idx < argTokens.length) {
+        const tok = argTokens[idx];
+        const val = tok.value;
+
+        if (endOfFlags) {
+            if (val) files.push(val);
+            idx += 1;
+            continue;
+        }
+
+        if (!tok.quoted && val === '--') {
+            endOfFlags = true;
+            idx += 1;
+            continue;
+        }
+
+        if (runner === 'vitest' || runner === 'jest' || runner === 'bun') {
+            if (
+                runner === 'vitest'
+                && !subcommandConsumed
+                && files.length === 0
+                && !val.startsWith('-')
+                && VITEST_SUBCOMMANDS.has(val)
+            ) {
+                subcommandConsumed = true;
+                idx += 1;
+                continue;
+            }
+            if (JS_UPDATE_TRUE_FLAGS.has(val)) {
+                hasUpdate = true;
+                idx += 1;
+                continue;
+            }
+            if (JS_UPDATE_FALSE_FLAGS.has(val)) {
+                hasUpdate = false;
+                idx += 1;
+                continue;
+            }
+            if (val === '-t' || val === '--testNamePattern' || val === '--test-name-pattern') {
+                if (idx + 1 < argTokens.length && (!argTokens[idx + 1].value.startsWith('-') || argTokens[idx + 1].quoted)) {
+                    filter = argTokens[idx + 1].value;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if (val.startsWith('-t=')) {
+                filter = val.slice(3);
+                idx += 1;
+                continue;
+            }
+            if (val.startsWith('--testNamePattern=')) {
+                filter = val.slice('--testNamePattern='.length);
+                idx += 1;
+                continue;
+            }
+            if (val.startsWith('--test-name-pattern=')) {
+                filter = val.slice('--test-name-pattern='.length);
+                idx += 1;
+                continue;
+            }
+            if (VITEST_JEST_VALUE_FLAGS.has(val) || (runner === 'jest' && val === '-w')) {
+                if (idx + 1 < argTokens.length && !argTokens[idx + 1].value.startsWith('-')) {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            const eqPos = val.indexOf('=');
+            if (
+                eqPos > 0
+                && (VITEST_JEST_VALUE_FLAGS.has(val.slice(0, eqPos)) || (runner === 'jest' && val.slice(0, eqPos) === '-w'))
+            ) {
+                idx += 1;
+                continue;
+            }
+            if (val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+                const shortBody = val.slice(1);
+                if (
+                    shortBody[0] === 'c'
+                    || shortBody[0] === 'r'
+                    || (runner === 'jest' && shortBody[0] === 'w')
+                ) {
+                    idx += 1;
+                    continue;
+                }
+                if (
+                    /^[uwtibefov]+$/.test(shortBody)
+                    && shortBody.includes('u')
+                    && shortBody.includes('t')
+                    && shortBody.indexOf('t') < shortBody.indexOf('u')
+                ) {
+                    hasUpdate = true;
+                    if (
+                        idx + 1 < argTokens.length
+                        && (!argTokens[idx + 1].value.startsWith('-') || argTokens[idx + 1].quoted)
+                    ) {
+                        filter = argTokens[idx + 1].value;
+                        idx += 2;
+                    } else {
+                        filter = shortBody.slice(shortBody.indexOf('t') + 1) || 'true';
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if (/^[A-Za-z]/.test(shortBody)) {
+                    const tIdx = shortBody.indexOf('t');
+                    if (tIdx !== -1 && /^[A-Za-z]*$/.test(shortBody.slice(0, tIdx))) {
+                        const beforeT = shortBody.slice(0, tIdx);
+                        const afterT = shortBody.slice(tIdx + 1);
+                        if (beforeT.includes('u')) {
+                            hasUpdate = true;
+                        }
+                        if (afterT.length === 0) {
+                            if (
+                                idx + 1 < argTokens.length
+                                && (!argTokens[idx + 1].value.startsWith('-') || argTokens[idx + 1].quoted)
+                            ) {
+                                filter = argTokens[idx + 1].value;
+                                idx += 2;
+                            } else {
+                                filter = 'true';
+                                idx += 1;
+                            }
+                        } else {
+                            filter = afterT.startsWith('=') ? afterT.slice(1) : afterT;
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    if (/^[A-Za-z]+$/.test(shortBody) && shortBody.includes('u')) {
+                        hasUpdate = true;
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            if (val.startsWith('-')) {
+                idx += 1;
+                continue;
+            }
+            files.push(val);
+            idx += 1;
+            continue;
+        }
+
+        if (runner === 'pytest') {
+            if (
+                val === '--snapshot-update'
+                || val === '--snapshot-update=true'
+                || val === '--snapshot-update=1'
+            ) {
+                hasUpdate = true;
+                idx += 1;
+                continue;
+            }
+            if (val === '--snapshot-update=false' || val === '--snapshot-update=0') {
+                hasUpdate = false;
+                idx += 1;
+                continue;
+            }
+            if (PYTEST_VALUE_FLAGS.has(val)) {
+                if (idx + 1 < argTokens.length && !argTokens[idx + 1].value.startsWith('-')) {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            const eqPos = val.indexOf('=');
+            if (eqPos > 0 && PYTEST_VALUE_FLAGS.has(val.slice(0, eqPos))) {
+                idx += 1;
+                continue;
+            }
+            if (!val.startsWith('--')) {
+                const kMatch = val.match(/^-[vqxslf]*k(.*)$/);
+                if (kMatch) {
+                    const tail = kMatch[1];
+                    if (tail.length > 0) {
+                        filter = tail.startsWith('=') ? tail.slice(1) : tail;
+                        idx += 1;
+                    } else if (
+                        idx + 1 < argTokens.length
+                        && (!argTokens[idx + 1].value.startsWith('-') || argTokens[idx + 1].quoted)
+                    ) {
+                        filter = argTokens[idx + 1].value;
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
+            if (val.startsWith('-')) {
+                idx += 1;
+                continue;
+            }
+            files.push(val);
+            idx += 1;
+            continue;
+        }
+
+        idx += 1;
+    }
+
+    return { hasUpdate, filter, files };
+}
+
+function matchesAllowedScopedUpdates(files, filter, allowedScopedUpdates) {
+    if (!Array.isArray(files) || files.length === 0 || typeof filter !== 'string') {
+        return false;
+    }
+    if (!Array.isArray(allowedScopedUpdates) || allowedScopedUpdates.length === 0) {
+        return false;
+    }
+    return files.every((targetFile) => {
+        const normTarget = path.posix.normalize(String(targetFile).replace(/\\/g, '/'));
+        return allowedScopedUpdates.some((entry) => {
+            if (!entry || typeof entry !== 'object') return false;
+            const fileSub = entry.fileSubstring ?? entry.file_substring;
+            const entryFilter = entry.filter;
+            if (typeof fileSub !== 'string' || fileSub.length === 0 || typeof entryFilter !== 'string') {
+                return false;
+            }
+            const normSub = fileSub.replace(/\\/g, '/');
+            return entryFilter === filter && normTarget.includes(normSub);
+        });
+    });
+}
+
+function evaluateSnapshotUpdateInternal(command, shell, allowedScopedUpdates, depth) {
+    if (typeof command !== 'string' || command.trim().length === 0 || depth > 3) {
+        return {
+            allowed: true,
+            code: null,
+            runner: null,
+            filter: null,
+            files: [],
+            reason: null,
+            correctivePrompt: null,
+        };
+    }
+
+    const stripped = stripShellHeredocsAndComments(command, shell);
+    const segments = splitShellCommandSegments(stripped, shell);
+    let lastAllowedRunnerResult = null;
+
+    for (const seg of segments) {
+        const tokens = tokenizeShellSegment(seg, shell);
+        if (tokens.length === 0) continue;
+
+        const nested = extractNestedShellEvalCommand(stripLeadingCommandWrappers(tokens), shell);
+        if (nested) {
+            const nestedVerdict = evaluateSnapshotUpdateInternal(
+                nested.command,
+                nested.shell,
+                allowedScopedUpdates,
+                depth + 1
+            );
+            if (!nestedVerdict.allowed) return nestedVerdict;
+            if (nestedVerdict.runner) lastAllowedRunnerResult = nestedVerdict;
+            continue;
+        }
+
+        const detected = detectTestRunnerInvocation(tokens);
+        if (!detected) continue;
+
+        const { runner, argTokens } = detected;
+        const { hasUpdate, filter, files } = parseRunnerSnapshotAndFilterArgs(runner, argTokens);
+
+        if (hasUpdate && filter !== null) {
+            if (!matchesAllowedScopedUpdates(files, filter, allowedScopedUpdates)) {
+                const filterFlag = runner === 'pytest' ? '-k' : '-t';
+                const updateFlag = runner === 'pytest' ? '--snapshot-update' : '-u';
+                const reason = `Refused filtered snapshot update on ${runner} (combining ${updateFlag} with ${filterFlag} ${JSON.stringify(filter)} marks unmatched snapshots in the same snapshot file obsolete or corrupts sibling snapshots).`;
+                const correctivePrompt = `Do not combine snapshot update (${updateFlag}) with test-name filtering (${filterFlag} ${JSON.stringify(filter)}) on ${runner}. Run snapshot updates against the full target test file(s) without ${filterFlag}, or remove ${updateFlag} while filtering.`;
+                return {
+                    allowed: false,
+                    code: 'SNAPSHOT_FILTERED_UPDATE',
+                    runner,
+                    filter,
+                    files,
+                    reason,
+                    correctivePrompt,
+                };
+            }
+        }
+
+        lastAllowedRunnerResult = {
+            allowed: true,
+            code: null,
+            runner,
+            filter,
+            files,
+            reason: null,
+            correctivePrompt: null,
+        };
+    }
+
+    if (lastAllowedRunnerResult) {
+        return lastAllowedRunnerResult;
+    }
+
+    return {
+        allowed: true,
+        code: null,
+        runner: null,
+        filter: null,
+        files: [],
+        reason: null,
+        correctivePrompt: null,
+    };
+}
+
+/**
+ * Deterministically guard against filtered snapshot updates (`vitest -u -t`, `jest --updateSnapshot --testNamePattern`,
+ * `bun test -u -t`, `pytest --snapshot-update -k`) that silently delete or corrupt sibling snapshots in shared `.snap` files.
+ *
+ * @param {string} command - Shell command string to audit.
+ * @param {object|null} [options={}] - Options (`shell`, `allowedScopedUpdates`).
+ * @returns {{
+ *   allowed: boolean,
+ *   code: 'SNAPSHOT_FILTERED_UPDATE' | null,
+ *   runner: 'vitest' | 'jest' | 'pytest' | 'bun' | null,
+ *   filter: string | null,
+ *   files: string[],
+ *   reason: string | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function evaluateSnapshotUpdateCommand(command, options = {}) {
+    const safeOpts = normalizeArchlangOptions(options, 'evaluateSnapshotUpdateCommand');
+    if (safeOpts.shell !== undefined && safeOpts.shell !== null && typeof safeOpts.shell !== 'string') {
+        throw new TypeError('[evaluateSnapshotUpdateCommand] "options.shell" must be a string.');
+    }
+    const shell = typeof safeOpts.shell === 'string' && safeOpts.shell.trim()
+        ? safeOpts.shell.trim()
+        : 'bash';
+    const allowedScopedUpdates = safeOpts.allowedScopedUpdates ?? safeOpts.allowed_scoped_updates ?? null;
+    if (allowedScopedUpdates !== null && !Array.isArray(allowedScopedUpdates)) {
+        throw new TypeError('[evaluateSnapshotUpdateCommand] "allowedScopedUpdates" must be an array or null.');
+    }
+    return evaluateSnapshotUpdateInternal(command, shell, allowedScopedUpdates, 0);
+}
+
+function compileSingleSegmentGlob(pattern) {
+    let regexSrc = '^';
+    for (let i = 0; i < pattern.length; i += 1) {
+        const ch = pattern[i];
+        if (ch === '*') {
+            regexSrc += '[^/\\\\]*';
+        } else if (ch === '?') {
+            regexSrc += '[^/\\\\]';
+        } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+            regexSrc += `\\${ch}`;
+        } else {
+            regexSrc += ch;
+        }
+    }
+    regexSrc += '$';
+    return new RegExp(regexSrc);
+}
+
+function expandTargetSpecAgainstCwd(
+    rawTarget,
+    baseCwd,
+    {
+        isLiteralPath = false,
+        rawToken = null,
+        shell = 'bash',
+        normalizeBackslashes = false,
+        scanState = null,
+    } = {}
+) {
+    if (typeof rawTarget !== 'string') return [];
+    const trimmed = rawTarget.trim();
+    if (!trimmed) return [];
+
+    const pwsh = isPowerShellDialect(shell);
+    if (!isLiteralPath) {
+        const tokenForExpansionCheck = typeof rawToken === 'string' ? rawToken : trimmed;
+        if (hasUnescapedShellExpansion(tokenForExpansionCheck, pwsh)) {
+            return [];
+        }
+    }
+
+    let expanded = trimmed;
+    if ((pwsh || normalizeBackslashes) && path.sep === '/') {
+        expanded = expanded.replace(/\\/g, '/');
+    }
+
+    if (!isLiteralPath) {
+        if (expanded === '~') {
+            expanded = os.homedir();
+        } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+            expanded = path.join(os.homedir(), expanded.slice(2));
+        }
+    }
+
+    const strippedTrailing = expanded.length > 1
+        ? expanded.replace(/[\\/]+$/, '')
+        : expanded;
+    const baseName = path.basename(strippedTrailing);
+    const dirPart = path.dirname(strippedTrailing);
+
+    const allowGlob = !isLiteralPath
+        && (typeof rawToken === 'string' ? hasUnquotedShellGlob(rawToken, pwsh) : (baseName.includes('*') || baseName.includes('?')));
+
+    if (allowGlob && (baseName.includes('*') || baseName.includes('?') || dirPart.includes('*') || dirPart.includes('?'))) {
+        if (dirPart.includes('*') || dirPart.includes('?')) {
+            const parts = dirPart.split(/[\\/]+/);
+            const staticParts = [];
+            for (const p of parts) {
+                if (p.includes('*') || p.includes('?')) break;
+                staticParts.push(p);
+            }
+            if (staticParts.length > 0) {
+                const prefixStr = (dirPart.startsWith('/') ? '/' : '') + staticParts.join(path.sep);
+                const resolvedPrefix = path.resolve(baseCwd, prefixStr);
+                if (findIntermediateSymlinkUnderBase(resolvedPrefix, baseCwd, scanState)) {
+                    return [resolvedPrefix];
+                }
+                try {
+                    if (fs.lstatSync(resolvedPrefix).isSymbolicLink()) {
+                        return [resolvedPrefix];
+                    }
+                } catch (err) {
+                    if (err && (err.code === 'EACCES' || err.code === 'EPERM') && scanState) {
+                        scanState.truncatedScan = true;
+                    }
+                }
+            }
+            return [];
+        }
+        const resolvedParent = path.resolve(baseCwd, dirPart);
+        if (findIntermediateSymlinkUnderBase(resolvedParent, baseCwd, scanState)) {
+            return [resolvedParent];
+        }
+        try {
+            const parentSt = fs.lstatSync(resolvedParent);
+            if (parentSt.isSymbolicLink()) {
+                return [resolvedParent];
+            }
+        } catch (err) {
+            if (err && (err.code === 'EACCES' || err.code === 'EPERM') && scanState) {
+                scanState.truncatedScan = true;
+            }
+            return [];
+        }
+        let entries;
+        try {
+            entries = fs.readdirSync(resolvedParent).sort();
+        } catch (err) {
+            if (err && (err.code === 'EACCES' || err.code === 'EPERM') && scanState) {
+                scanState.truncatedScan = true;
+            }
+            return [];
+        }
+        const matcher = compileSingleSegmentGlob(baseName);
+        const matchesHidden = baseName.startsWith('.');
+        const out = [];
+        for (const entry of entries) {
+            if (entry === '.' || entry === '..') continue;
+            if (!matchesHidden && entry.startsWith('.')) continue;
+            if (matcher.test(entry)) {
+                out.push(path.join(resolvedParent, entry));
+            }
+        }
+        return out;
+    }
+
+    return [path.resolve(baseCwd, strippedTrailing)];
+}
+
+function isRmOrUnlinkTokenList(cmdTokens) {
+    if (!Array.isArray(cmdTokens) || cmdTokens.length === 0) return false;
+    const unwrapped = stripLeadingCommandWrappers(cmdTokens);
+    if (unwrapped.length === 0) return false;
+    const bin = normalizeBinaryName(unwrapped[0].value);
+    return (
+        bin === 'rm'
+        || bin === 'unlink'
+        || bin === 'remove-item'
+        || bin === 'ri'
+        || bin === 'del'
+        || bin === 'erase'
+    );
+}
+
+function isRmTokenListRecursive(rmTokens, pwsh = false) {
+    if (!Array.isArray(rmTokens) || rmTokens.length === 0) return false;
+    const unwrapped = stripLeadingCommandWrappers(rmTokens);
+    if (unwrapped.length === 0) return false;
+    const bin = normalizeBinaryName(unwrapped[0].value);
+    if (bin !== 'rm') return false;
+    const pwshValueFlags = new Set(['-filter', '-include', '-exclude', '-credential', '-stream', '-erroraction', '-ea']);
+    const pwshPathFlags = new Set(['-path', '-literalpath', '-lp']);
+
+    for (let i = 1; i < unwrapped.length; i += 1) {
+        const tok = unwrapped[i];
+        const val = tok.value;
+        const lower = val.toLowerCase();
+        const flagBase = lower.includes(':') ? lower.slice(0, lower.indexOf(':')) : lower;
+        if (!tok.quoted && val === '--') break;
+        if (lower === '--recursive' || flagBase === '-recurse') {
+            if (!lower.endsWith(':$false')) return true;
+            continue;
+        }
+        if (pwshPathFlags.has(flagBase) || pwshValueFlags.has(flagBase)) {
+            if (!lower.includes(':')) i += 1;
+            continue;
+        }
+        if (PWSH_NON_RECURSIVE_LONG_FLAGS.has(flagBase)) {
+            continue;
+        }
+        if (pwsh && (lower === '-r' || lower === '-rec')) {
+            return true;
+        }
+        if (!pwsh && val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+            const shortChars = val.slice(1);
+            if (/^[A-Za-z]+$/.test(shortChars) && (shortChars.includes('r') || shortChars.includes('R'))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function extractRecursiveDeleteTargetsFromTokens(rawTokens, baseCwd, shell = 'bash') {
+    const pwsh = isPowerShellDialect(shell);
+    const { tokens, cwd: effectiveBaseCwd } = unwrapLeadingCommandWrappers(rawTokens, baseCwd, pwsh);
+    if (tokens.length === 0) return [];
+
+    const firstBin = normalizeBinaryName(tokens[0].value);
+    const results = [];
+    const pwshValueFlags = new Set(['-filter', '-include', '-exclude', '-credential', '-stream', '-erroraction', '-ea']);
+    const pwshPathFlags = new Set(['-path', '-literalpath', '-lp']);
+
+    if (firstBin === 'rm') {
+        let isRecursive = false;
+        let endOfFlags = false;
+        const candidateTokens = [];
+
+        for (let i = 1; i < tokens.length; i += 1) {
+            const tok = tokens[i];
+            const val = tok.value;
+            const lower = val.toLowerCase();
+            const flagBase = lower.includes(':') ? lower.slice(0, lower.indexOf(':')) : lower;
+
+            if (endOfFlags) {
+                candidateTokens.push(tok);
+                continue;
+            }
+            if (!tok.quoted && val === '--') {
+                endOfFlags = true;
+                continue;
+            }
+            if (lower === '--recursive' || flagBase === '-recurse') {
+                isRecursive = !lower.endsWith(':$false');
+                continue;
+            }
+            if (pwshPathFlags.has(flagBase)) {
+                if (!lower.includes(':') && i + 1 < tokens.length) {
+                    candidateTokens.push(tokens[i + 1]);
+                    i += 1;
+                }
+                continue;
+            }
+            if (pwshValueFlags.has(flagBase)) {
+                if (!lower.includes(':')) i += 1;
+                continue;
+            }
+            if (PWSH_NON_RECURSIVE_LONG_FLAGS.has(flagBase)) {
+                continue;
+            }
+            if (pwsh) {
+                if (lower === '-r' || lower === '-rec') {
+                    isRecursive = true;
+                    continue;
+                }
+                if (val.startsWith('-')) {
+                    continue;
+                }
+            } else if (val.startsWith('-') && !val.startsWith('--') && val.length > 1) {
+                const shortChars = val.slice(1);
+                if (/^[A-Za-z]+$/.test(shortChars) && (shortChars.includes('r') || shortChars.includes('R'))) {
+                    isRecursive = true;
+                }
+                continue;
+            } else if (val.startsWith('-')) {
+                continue;
+            }
+            candidateTokens.push(tok);
+        }
+
+        if (isRecursive) {
+            for (const ct of candidateTokens) {
+                results.push({
+                    rawTarget: ct.value,
+                    rawToken: ct.raw,
+                    cwd: effectiveBaseCwd,
+                    isLiteralPath: ct.singleQuoted,
+                    normalizeBackslashes: pwsh,
+                });
+            }
+        }
+        return results;
+    }
+
+    if (firstBin === 'find') {
+        let i = 1;
+        let symlinkMode = 'P';
+        const startTokens = [];
+        while (i < tokens.length) {
+            const v = tokens[i].value;
+            if (/^-[HLPEXsx]+$/.test(v)) {
+                for (let ci = 1; ci < v.length; ci += 1) {
+                    const flagCh = v[ci];
+                    if (flagCh === 'L' || flagCh === 'H' || flagCh === 'P') {
+                        symlinkMode = flagCh;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if (/^-O[0-3]$/.test(v)) {
+                i += 1;
+                continue;
+            }
+            if (v === '-D' && i + 1 < tokens.length) {
+                i += 2;
+                continue;
+            }
+            if (v === '-f' && i + 1 < tokens.length) {
+                startTokens.push(tokens[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (!tokens[i].quoted && v === '--') {
+                i += 1;
+                break;
+            }
+            break;
+        }
+
+        while (i < tokens.length) {
+            const tok = tokens[i];
+            const v = tok.value;
+            if (v.startsWith('-') || v === '(' || v === '!') {
+                break;
+            }
+            startTokens.push(tok);
+            i += 1;
+        }
+
+        let hasExplicitDelete = false;
+        let hasAnyRmOrUnlink = false;
+        let hasFollowPredicate = false;
+
+        for (let k = i; k < tokens.length; k += 1) {
+            const kv = tokens[k].value;
+            if (kv === '-follow') {
+                hasFollowPredicate = true;
+                continue;
+            }
+            if (kv === '-delete') {
+                hasExplicitDelete = true;
+                continue;
+            }
+            if (kv === '-exec' || kv === '-execdir' || kv === '-ok' || kv === '-okdir') {
+                const clauseTokens = [];
+                let m = k + 1;
+                while (m < tokens.length) {
+                    const mv = tokens[m].value;
+                    if (mv === ';' || (mv === '+' && m > k + 1 && tokens[m - 1].value === '{}')) {
+                        break;
+                    }
+                    clauseTokens.push(tokens[m]);
+                    m += 1;
+                }
+                if (isRmTokenListRecursive(clauseTokens, false)) {
+                    hasExplicitDelete = true;
+                } else if (isRmOrUnlinkTokenList(clauseTokens)) {
+                    hasAnyRmOrUnlink = true;
+                }
+                const nestedExec = extractNestedShellEvalCommand(stripLeadingCommandWrappers(clauseTokens), 'bash');
+                if (nestedExec) {
+                    const subStripped = stripShellHeredocsAndComments(nestedExec.command, nestedExec.shell);
+                    const subSegs = splitShellCommandSegments(subStripped, nestedExec.shell);
+                    for (const s of subSegs) {
+                        const subToks = tokenizeShellSegment(s, nestedExec.shell);
+                        if (isRmTokenListRecursive(subToks, false)) {
+                            hasExplicitDelete = true;
+                        } else if (isRmOrUnlinkTokenList(subToks)) {
+                            hasAnyRmOrUnlink = true;
+                        }
+                    }
+                }
+                k = m;
+            }
+        }
+
+        const candidateSpecs = startTokens.length === 0
+            ? [{
+                rawTarget: '.',
+                rawToken: '.',
+                cwd: effectiveBaseCwd,
+                isLiteralPath: true,
+                normalizeBackslashes: false,
+            }]
+            : startTokens.map((stTok) => ({
+                rawTarget: stTok.value,
+                rawToken: stTok.raw,
+                cwd: effectiveBaseCwd,
+                isLiteralPath: stTok.singleQuoted,
+                normalizeBackslashes: pwsh,
+            }));
+
+        const derefEnabled = symlinkMode !== 'P' || hasFollowPredicate;
+        if (hasExplicitDelete || (hasAnyRmOrUnlink && derefEnabled)) {
+            results.push(...candidateSpecs);
+        } else if (hasAnyRmOrUnlink) {
+            for (const spec of candidateSpecs) {
+                const trimmedRaw = spec.rawTarget.trim();
+                const hasTrailingSep = trimmedRaw.length > 1 && /[\\/]$/.test(trimmedRaw);
+                if (hasTrailingSep) {
+                    results.push(spec);
+                    continue;
+                }
+                const expandedPaths = expandTargetSpecAgainstCwd(spec.rawTarget, spec.cwd, {
+                    isLiteralPath: spec.isLiteralPath,
+                    rawToken: spec.rawToken,
+                    shell,
+                    normalizeBackslashes: spec.normalizeBackslashes,
+                });
+                let traversesSymlink = false;
+                for (const ep of expandedPaths) {
+                    if (findIntermediateSymlinkUnderBase(ep, spec.cwd)) {
+                        traversesSymlink = true;
+                        break;
+                    }
+                    try {
+                        if (fs.lstatSync(ep).isSymbolicLink()) {
+                            traversesSymlink = true;
+                            break;
+                        }
+                    } catch {
+                        // Handled if included
+                    }
+                }
+                if (traversesSymlink) {
+                    results.push(spec);
+                }
+            }
+        }
+        return results;
+    }
+
+    if (firstBin === 'git') {
+        let i = 1;
+        let effectiveCwd = effectiveBaseCwd;
+        while (i < tokens.length) {
+            const tok = tokens[i];
+            const val = tok.value;
+            if (val === '-C' && i + 1 < tokens.length) {
+                effectiveCwd = resolveShellDirChange(
+                    tokens[i + 1].value,
+                    tokens[i + 1].raw,
+                    effectiveCwd,
+                    pwsh,
+                    tokens[i + 1].singleQuoted
+                );
+                i += 2;
+                continue;
+            }
+            if (val.startsWith('-C') && !val.startsWith('--') && val.length > 2) {
+                effectiveCwd = resolveShellDirChange(
+                    val.slice(2),
+                    sliceRawTokenAfterPrefix(tok, '-C'),
+                    effectiveCwd,
+                    pwsh,
+                    tok.singleQuoted
+                );
+                i += 1;
+                continue;
+            }
+            if (val === '-c' || val === '--git-dir' || val === '--work-tree' || val === '--namespace') {
+                i += 2;
+                continue;
+            }
+            if (val.startsWith('-')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i + 1 < tokens.length && tokens[i].value === 'worktree' && tokens[i + 1].value === 'remove') {
+            let endOfFlags = false;
+            for (let j = i + 2; j < tokens.length; j += 1) {
+                const tok = tokens[j];
+                if (!endOfFlags && !tok.quoted && tok.value === '--') {
+                    endOfFlags = true;
+                    continue;
+                }
+                if (!endOfFlags && tok.value.startsWith('-')) {
+                    continue;
+                }
+                results.push({
+                    rawTarget: tok.value,
+                    rawToken: tok.raw,
+                    cwd: effectiveCwd,
+                    isLiteralPath: tok.singleQuoted,
+                    normalizeBackslashes: pwsh,
+                });
+            }
+        }
+        return results;
+    }
+
+    if (
+        firstBin === 'remove-item'
+        || firstBin === 'ri'
+        || firstBin === 'rd'
+        || firstBin === 'rmdir'
+        || firstBin === 'del'
+        || firstBin === 'erase'
+    ) {
+        let isRecursive = false;
+        let slashFlagUsed = false;
+        const candidateTokens = [];
+
+        for (let i = 1; i < tokens.length; i += 1) {
+            const tok = tokens[i];
+            const val = tok.value;
+            const lower = val.toLowerCase();
+            const flagBase = lower.includes(':') ? lower.slice(0, lower.indexOf(':')) : lower;
+
+            if (/^\/(?:s\/q|q\/s|s)$/i.test(val)) {
+                isRecursive = true;
+                slashFlagUsed = true;
+                continue;
+            }
+            if (
+                flagBase === '-recurse'
+                || lower === '-r'
+                || lower === '-rec'
+            ) {
+                isRecursive = !lower.endsWith(':$false');
+                continue;
+            }
+            if (lower === '/q') {
+                slashFlagUsed = true;
+                continue;
+            }
+            if (PWSH_NON_RECURSIVE_LONG_FLAGS.has(flagBase) || lower === '-f') {
+                continue;
+            }
+            if (pwshPathFlags.has(flagBase)) {
+                if (!lower.includes(':') && i + 1 < tokens.length) {
+                    candidateTokens.push(tokens[i + 1]);
+                    i += 1;
+                }
+                continue;
+            }
+            if (pwshValueFlags.has(flagBase)) {
+                if (!lower.includes(':')) i += 1;
+                continue;
+            }
+            if (val.startsWith('-') || (val.startsWith('/') && /^\/[a-z](?:\/[a-z])*$/i.test(val))) {
+                continue;
+            }
+            candidateTokens.push(tok);
+        }
+
+        if (isRecursive) {
+            for (const ct of candidateTokens) {
+                const winRawTarget = (!pwsh && slashFlagUsed && !ct.singleQuoted)
+                    ? (ct.quoted && ct.raw.length >= 2 ? ct.raw.slice(1, -1) : ct.raw)
+                    : ct.value;
+                results.push({
+                    rawTarget: winRawTarget,
+                    rawToken: (!pwsh && slashFlagUsed) ? null : ct.raw,
+                    cwd: effectiveBaseCwd,
+                    isLiteralPath: ct.singleQuoted,
+                    normalizeBackslashes: pwsh || slashFlagUsed,
+                });
+            }
+        }
+        return results;
+    }
+
+    return results;
+}
+
+function tryExtractDirectoryChangeFromSegment(tokens, currentCwd, dirStack, prevCwd, pwsh) {
+    if (tokens.length === 0) return null;
+    if (!tokens[0].quoted && SHELL_ENV_ASSIGN_RE.test(tokens[0].value)) {
+        return null;
+    }
+    const firstBin = normalizeBinaryName(tokens[0].value);
+    if (firstBin === 'popd' || firstBin === 'pop-location') {
+        const popped = dirStack.length > 0 ? dirStack.pop() : currentCwd;
+        return { nextCwd: popped, prevCwd: currentCwd };
+    }
+    const isPushd = firstBin === 'pushd' || firstBin === 'push-location';
+    if (
+        !isPushd
+        && firstBin !== 'cd'
+        && firstBin !== 'chdir'
+        && firstBin !== 'set-location'
+        && firstBin !== 'sl'
+    ) {
+        return null;
+    }
+
+    let dirTok = null;
+    let endFlags = false;
+    for (let i = 1; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        const v = tok.value;
+        const lower = v.toLowerCase();
+        if (!endFlags) {
+            if (!tok.quoted && v === '--') {
+                endFlags = true;
+                continue;
+            }
+            if (lower === '-path' || lower === '-literalpath' || lower === '-lp') {
+                if (i + 1 < tokens.length) {
+                    dirTok = tokens[i + 1];
+                }
+                break;
+            }
+            if (lower.startsWith('-path:') || lower.startsWith('-literalpath:') || lower.startsWith('-lp:')) {
+                const colonIdx = v.indexOf(':');
+                const pref = v.slice(0, colonIdx + 1);
+                dirTok = {
+                    value: v.slice(colonIdx + 1),
+                    raw: sliceRawTokenAfterPrefix(tok, pref),
+                    quoted: tok.quoted,
+                    singleQuoted: tok.singleQuoted,
+                };
+                break;
+            }
+            if (lower === '-stackname') {
+                i += 1;
+                continue;
+            }
+            if (lower.startsWith('-stackname:') || lower === '-passthru' || /^-[LPpe@]+$/.test(v)) {
+                continue;
+            }
+            if (v === '-') {
+                dirTok = tok;
+                break;
+            }
+            if (v.startsWith('-')) {
+                continue;
+            }
+        }
+        dirTok = tok;
+        break;
+    }
+
+    if (!dirTok) {
+        if (firstBin === 'cd') {
+            return { nextCwd: os.homedir(), prevCwd: currentCwd };
+        }
+        if (isPushd) {
+            if (pwsh || firstBin === 'push-location') {
+                dirStack.push(currentCwd);
+                return { nextCwd: currentCwd, prevCwd: currentCwd };
+            }
+            if (dirStack.length > 0) {
+                const swapped = dirStack.pop();
+                dirStack.push(currentCwd);
+                return { nextCwd: swapped, prevCwd: currentCwd };
+            }
+        }
+        return { nextCwd: currentCwd, prevCwd };
+    }
+    if (dirTok.value === '-' && !dirTok.quoted) {
+        const target = prevCwd || currentCwd;
+        if (isPushd) dirStack.push(currentCwd);
+        return { nextCwd: target, prevCwd: currentCwd };
+    }
+
+    const nextCwd = resolveShellDirChange(
+        dirTok.value,
+        dirTok.raw,
+        currentCwd,
+        pwsh,
+        dirTok.singleQuoted
+    );
+    if (isPushd) {
+        dirStack.push(currentCwd);
+    }
+    return { nextCwd, prevCwd: currentCwd };
+}
+
+function collectCommandDeleteTargets(command, baseCwd, shell, depth = 0, initialState = null, scanState = null) {
+    if (typeof command !== 'string' || !command.trim() || depth > 6) return [];
+    const pwsh = isPowerShellDialect(shell);
+    const stripped = stripShellHeredocsAndComments(command, shell);
+    const items = parseShellCommandItems(stripped, shell);
+    const collected = [];
+    let currentCwd = initialState ? initialState.cwd : baseCwd;
+    let prevCwd = initialState ? initialState.prevCwd : null;
+    let dirStack = initialState ? [...initialState.dirStack] : [];
+    const scopeStack = [];
+
+    for (const item of items) {
+        if (item.type === 'enter_subshell') {
+            scopeStack.push({
+                cwd: currentCwd,
+                prevCwd,
+                dirStack: [...dirStack],
+            });
+            continue;
+        }
+        if (item.type === 'exit_subshell') {
+            if (scopeStack.length > 0) {
+                const saved = scopeStack.pop();
+                currentCwd = saved.cwd;
+                prevCwd = saved.prevCwd;
+                dirStack = saved.dirStack;
+            }
+            continue;
+        }
+        if (item.type === 'subst') {
+            collected.push(
+                ...collectCommandDeleteTargets(
+                    item.script,
+                    currentCwd,
+                    shell,
+                    depth + 1,
+                    { cwd: currentCwd, prevCwd, dirStack: [...dirStack] },
+                    scanState
+                )
+            );
+            continue;
+        }
+
+        const tokens = tokenizeShellSegment(item.segment, shell);
+        if (tokens.length === 0) continue;
+
+        const cdResult = tryExtractDirectoryChangeFromSegment(tokens, currentCwd, dirStack, prevCwd, pwsh);
+        if (cdResult !== null) {
+            prevCwd = cdResult.prevCwd;
+            currentCwd = cdResult.nextCwd;
+            continue;
+        }
+
+        const { tokens: unwrapped, cwd: cmdCwd } = unwrapLeadingCommandWrappers(tokens, currentCwd, pwsh);
+        if (unwrapped.length === 0) continue;
+
+        const nested = extractNestedShellEvalCommand(unwrapped, shell);
+        if (nested) {
+            collected.push(
+                ...collectCommandDeleteTargets(nested.command, cmdCwd, nested.shell, depth + 1, null, scanState)
+            );
+            continue;
+        }
+
+        const specs = extractRecursiveDeleteTargetsFromTokens(tokens, currentCwd, shell);
+        for (const spec of specs) {
+            const paths = expandTargetSpecAgainstCwd(spec.rawTarget, spec.cwd, {
+                isLiteralPath: spec.isLiteralPath,
+                rawToken: spec.rawToken,
+                shell,
+                normalizeBackslashes: spec.normalizeBackslashes,
+                scanState,
+            });
+            collected.push(...paths);
+        }
+    }
+    return collected;
+}
+
+function findIntermediateSymlinkUnderBase(targetPath, baseCwd, scanState = null) {
+    const absBase = path.resolve(baseCwd);
+    const absTarget = path.resolve(targetPath);
+    const baseParsed = path.parse(absBase);
+    const targetParsed = path.parse(absTarget);
+
+    const targetParts = absTarget
+        .slice(targetParsed.root.length)
+        .split(path.sep)
+        .filter(Boolean);
+    if (targetParts.length <= 1) {
+        return null;
+    }
+
+    let commonLen = 0;
+    if (baseParsed.root.toLowerCase() === targetParsed.root.toLowerCase()) {
+        const baseParts = absBase
+            .slice(baseParsed.root.length)
+            .split(path.sep)
+            .filter(Boolean);
+        while (
+            commonLen < baseParts.length
+            && commonLen < targetParts.length
+            && baseParts[commonLen] === targetParts[commonLen]
+        ) {
+            commonLen += 1;
+        }
+    }
+
+    // If anchor is filesystem root (`commonLen === 0`), skip depth-1 top/mount dir (e.g. `/tmp` on macOS)
+    const startIdx = commonLen > 0 ? commonLen : 1;
+    if (startIdx > targetParts.length - 2) {
+        return null;
+    }
+
+    let cursor = targetParsed.root;
+    for (let i = 0; i < startIdx; i += 1) {
+        cursor = path.join(cursor, targetParts[i]);
+    }
+
+    for (let i = startIdx; i < targetParts.length - 1; i += 1) {
+        cursor = path.join(cursor, targetParts[i]);
+        try {
+            const st = fs.lstatSync(cursor);
+            if (st.isSymbolicLink()) {
+                return cursor;
+            }
+        } catch (err) {
+            if (err && (err.code === 'EACCES' || err.code === 'EPERM') && scanState) {
+                scanState.truncatedScan = true;
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+/**
+ * Inspect recursive delete commands (`rm -rf`, `find ... -delete`, `git worktree remove`, PowerShell `Remove-Item -Recurse`)
+ * or explicit target path lists via a bounded breadth-first `lstat` scan that never follows symlinks/junctions.
+ *
+ * @param {string | Iterable<string>} commandOrPaths - Shell command string or iterable of target paths.
+ * @param {object|null} [options={}] - Scan options (`cwd`, `shell`, `maxDepth`, `maxEntries`).
+ * @returns {{
+ *   safe: boolean,
+ *   code: 'RECURSIVE_DELETE_THROUGH_SYMLINK' | null,
+ *   targetsChecked: string[],
+ *   linksFound: string[],
+ *   truncatedScan: boolean,
+ *   reason: string | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function inspectRecursiveDeleteSymlinks(commandOrPaths, options = {}) {
+    const safeOpts = normalizeArchlangOptions(options, 'inspectRecursiveDeleteSymlinks');
+    const maxDepth = safeOpts.maxDepth !== undefined
+        ? safeOpts.maxDepth
+        : (safeOpts.max_depth !== undefined ? safeOpts.max_depth : 6);
+    const maxEntries = safeOpts.maxEntries !== undefined
+        ? safeOpts.maxEntries
+        : (safeOpts.max_entries !== undefined ? safeOpts.max_entries : 5000);
+
+    if (typeof maxDepth === 'boolean' || typeof maxDepth !== 'number' || !Number.isInteger(maxDepth) || maxDepth < 0) {
+        throw new RangeError('[inspectRecursiveDeleteSymlinks] "maxDepth" must be a non-negative integer.');
+    }
+    if (typeof maxEntries === 'boolean' || typeof maxEntries !== 'number' || !Number.isInteger(maxEntries) || maxEntries < 1) {
+        throw new RangeError('[inspectRecursiveDeleteSymlinks] "maxEntries" must be an integer >= 1.');
+    }
+    if (safeOpts.cwd !== undefined && safeOpts.cwd !== null && typeof safeOpts.cwd !== 'string') {
+        throw new TypeError('[inspectRecursiveDeleteSymlinks] "options.cwd" must be a string.');
+    }
+    if (safeOpts.shell !== undefined && safeOpts.shell !== null && typeof safeOpts.shell !== 'string') {
+        throw new TypeError('[inspectRecursiveDeleteSymlinks] "options.shell" must be a string.');
+    }
+
+    const baseCwd = typeof safeOpts.cwd === 'string' && safeOpts.cwd.trim()
+        ? path.resolve(safeOpts.cwd)
+        : process.cwd();
+    const shell = typeof safeOpts.shell === 'string' && safeOpts.shell.trim()
+        ? safeOpts.shell.trim()
+        : 'bash';
+
+    const scanState = { truncatedScan: false };
+    let candidatePaths = [];
+    if (typeof commandOrPaths === 'string') {
+        candidatePaths = collectCommandDeleteTargets(commandOrPaths, baseCwd, shell, 0, null, scanState);
+    } else if (
+        Array.isArray(commandOrPaths)
+        || (
+            commandOrPaths !== null
+            && typeof commandOrPaths === 'object'
+            && typeof commandOrPaths[Symbol.iterator] === 'function'
+            && !(commandOrPaths instanceof Map)
+            && !(commandOrPaths instanceof String)
+            && !ArrayBuffer.isView(commandOrPaths)
+        )
+    ) {
+        const rawItems = Array.from(commandOrPaths);
+        for (const item of rawItems) {
+            if (typeof item !== 'string') {
+                throw new TypeError('[inspectRecursiveDeleteSymlinks] "commandOrPaths" iterable elements must be strings.');
+            }
+        }
+        const items = commandOrPaths instanceof Set ? rawItems.sort() : rawItems;
+        for (const item of items) {
+            candidatePaths.push(...expandTargetSpecAgainstCwd(item, baseCwd, {
+                isLiteralPath: true,
+                shell,
+                scanState,
+            }));
+        }
+    } else {
+        throw new TypeError(
+            '[inspectRecursiveDeleteSymlinks] "commandOrPaths" must be a string or an Iterable of strings.'
+        );
+    }
+
+    const seenTargets = new Set();
+    const targetsChecked = [];
+    for (const p of candidatePaths) {
+        if (!seenTargets.has(p)) {
+            seenTargets.add(p);
+            targetsChecked.push(p);
+        }
+    }
+
+    const linksFound = [];
+    const seenLinks = new Set();
+    const recordLink = (linkPath) => {
+        if (!seenLinks.has(linkPath)) {
+            seenLinks.add(linkPath);
+            linksFound.push(linkPath);
+        }
+    };
+
+    const queue = [];
+    let head = 0;
+    let entriesScanned = 0;
+    let truncatedScan = scanState.truncatedScan;
+
+    for (const targetPath of targetsChecked) {
+        const intermediateLink = findIntermediateSymlinkUnderBase(targetPath, baseCwd, scanState);
+        if (scanState.truncatedScan) {
+            truncatedScan = true;
+        }
+        if (intermediateLink) {
+            recordLink(intermediateLink);
+            continue;
+        }
+        if (entriesScanned + (queue.length - head) >= maxEntries) {
+            truncatedScan = true;
+            continue;
+        }
+        queue.push({ currentPath: targetPath, depth: 0 });
+    }
+
+    while (head < queue.length) {
+        if (entriesScanned >= maxEntries) {
+            truncatedScan = true;
+            break;
+        }
+
+        const { currentPath, depth } = queue[head];
+        head += 1;
+
+        let st;
+        try {
+            st = fs.lstatSync(currentPath);
+        } catch (err) {
+            if (err && err.code === 'ENOENT') {
+                continue;
+            }
+            if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+                truncatedScan = true;
+                continue;
+            }
+            continue;
+        }
+
+        entriesScanned += 1;
+
+        if (st.isSymbolicLink()) {
+            recordLink(currentPath);
+            continue;
+        }
+
+        if (st.isDirectory()) {
+            if (depth >= maxDepth) {
+                let dirHandle;
+                try {
+                    dirHandle = fs.opendirSync(currentPath);
+                    if (dirHandle.readSync() !== null) {
+                        truncatedScan = true;
+                    }
+                } catch (err) {
+                    if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+                        truncatedScan = true;
+                    }
+                } finally {
+                    if (dirHandle) {
+                        try {
+                            dirHandle.closeSync();
+                        } catch {
+                            // Ignore close errors
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let children;
+            try {
+                children = fs.readdirSync(currentPath).sort();
+            } catch (err) {
+                if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+                    truncatedScan = true;
+                }
+                continue;
+            }
+
+            if (children.length === 0) {
+                continue;
+            }
+
+            for (const name of children) {
+                if (entriesScanned + (queue.length - head) >= maxEntries) {
+                    truncatedScan = true;
+                    break;
+                }
+                queue.push({
+                    currentPath: path.join(currentPath, name),
+                    depth: depth + 1,
+                });
+            }
+        }
+    }
+
+    const safe = linksFound.length === 0;
+    if (safe) {
+        return {
+            safe: true,
+            code: null,
+            targetsChecked,
+            linksFound: [],
+            truncatedScan,
+            reason: null,
+            correctivePrompt: null,
+        };
+    }
+
+    const previewLinks = linksFound.slice(0, 3).join(', ');
+    const reason = `Detected ${linksFound.length} symlink(s)/junction(s) within recursive delete target(s): ${previewLinks}.`;
+    const correctivePrompt = `Refusing recursive deletion because symlink(s) or junctions were found (${previewLinks}), which can traverse into and destroy external target directories (especially on Windows junctions or trailing-slash paths). Unlink symlinks individually (` + '`unlink`' + ` / ` + '`fs.unlinkSync`' + `) before deleting directories.`;
+
+    return {
+        safe: false,
+        code: 'RECURSIVE_DELETE_THROUGH_SYMLINK',
+        targetsChecked,
+        linksFound,
+        truncatedScan,
+        reason,
+        correctivePrompt,
+    };
+}
+
+/**
+ * Create a deterministic, wall-clock-free pre-allocation step, output, and coordinate meter.
+ * Charges step and output budgets strictly BEFORE allocating work and latches the first budget breach.
+ *
+ * @param {object|null} [options={}] - Meter budget options (`stepLimit`, `outputLimit`, `coordinateLimit`).
+ * @returns {{
+ *   chargeSteps: (count?: number, context?: unknown) => {
+ *     ok: boolean,
+ *     diagnostic: { code: 'E_STEP_LIMIT', limit: number, attempted: number, context: unknown, message: string } | null,
+ *     remainingSteps?: number
+ *   },
+ *   chargeOutput: (cost?: number, context?: unknown) => {
+ *     ok: boolean,
+ *     diagnostic: { code: 'E_DRAWING_LIMIT', limit: number, attempted: number, context: unknown, message: string } | null,
+ *     remainingOutput?: number
+ *   },
+ *   checkCoordinate: (value: unknown, context?: unknown) => {
+ *     ok: boolean,
+ *     diagnostic: { code: 'E_OUT_OF_RANGE', limit: number, value: unknown, context: unknown, message: string } | null
+ *   },
+ *   snapshot: () => {
+ *     ok: boolean,
+ *     stepsUsed: number,
+ *     stepLimit: number,
+ *     outputUsed: number,
+ *     outputLimit: number,
+ *     coordinateLimit: number,
+ *     diagnostics: Array<Record<string, unknown>>
+ *   }
+ * }}
+ */
+export function createDeterministicStepMeter(options = {}) {
+    const safeOpts = normalizeArchlangOptions(options, 'createDeterministicStepMeter');
+
+    const rawStepLimit = safeOpts.stepLimit !== undefined
+        ? safeOpts.stepLimit
+        : (safeOpts.step_limit !== undefined ? safeOpts.step_limit : 1_000_000);
+    const rawOutputLimit = safeOpts.outputLimit !== undefined
+        ? safeOpts.outputLimit
+        : (safeOpts.output_limit !== undefined ? safeOpts.output_limit : 100_000);
+    const rawCoordinateLimit = safeOpts.coordinateLimit !== undefined
+        ? safeOpts.coordinateLimit
+        : (safeOpts.coordinate_limit !== undefined ? safeOpts.coordinate_limit : 33_554_432);
+
+    if (
+        typeof rawStepLimit !== 'number'
+        || !Number.isSafeInteger(rawStepLimit)
+        || rawStepLimit < 1
+        || rawStepLimit > Number.MAX_SAFE_INTEGER
+    ) {
+        throw new RangeError('[createDeterministicStepMeter] "stepLimit" must be a positive safe integer.');
+    }
+    if (
+        typeof rawOutputLimit !== 'number'
+        || !Number.isSafeInteger(rawOutputLimit)
+        || rawOutputLimit < 1
+        || rawOutputLimit > Number.MAX_SAFE_INTEGER
+    ) {
+        throw new RangeError('[createDeterministicStepMeter] "outputLimit" must be a positive safe integer.');
+    }
+    if (typeof rawCoordinateLimit !== 'number' || !Number.isFinite(rawCoordinateLimit) || rawCoordinateLimit <= 0) {
+        throw new RangeError('[createDeterministicStepMeter] "coordinateLimit" must be a positive finite number.');
+    }
+
+    const stepLimit = rawStepLimit;
+    const outputLimit = rawOutputLimit;
+    const coordinateLimit = rawCoordinateLimit;
+
+    let stepsUsed = 0;
+    let outputUsed = 0;
+    let latchedStepDiagnostic = null;
+    let latchedOutputDiagnostic = null;
+    const diagnostics = [];
+    const maxCoordinateDiagnostics = 64;
+    let coordinateDiagnosticsCount = 0;
+
+    const ulpScratchBuf = new ArrayBuffer(8);
+    const ulpF64 = new Float64Array(ulpScratchBuf);
+    const ulpU64 = new BigUint64Array(ulpScratchBuf);
+
+    function nextUpFloat64(x) {
+        if (x === 0) return Number.MIN_VALUE;
+        if (!Number.isFinite(x) || x < 0) return x + Number.EPSILON;
+        ulpF64[0] = x;
+        ulpU64[0] += 1n;
+        return ulpF64[0];
+    }
+
+    function evaluateTwoSumCharge(used, delta, limit) {
+        const usedF = Number(used);
+        const deltaF = Number(delta);
+        const limitF = Number(limit);
+        const s = usedF + deltaF;
+        let err = 0;
+        if (Number.isFinite(s)) {
+            const v = s - usedF;
+            err = (usedF - (s - v)) + (deltaF - v);
+        }
+        const exceeded = s > limitF || (s === limitF && err > 0);
+        if (exceeded) {
+            const attempted = s > limitF ? s : nextUpFloat64(limitF);
+            return { exceeded: true, nextUsed: usedF, remaining: 0, attempted };
+        }
+        let nextUsed = s;
+        if (deltaF > 0 && nextUsed === usedF) {
+            nextUsed = nextUpFloat64(usedF);
+        }
+        const remaining = Math.max(0, limitF - nextUsed);
+        return { exceeded: false, nextUsed, remaining, attempted: nextUsed };
+    }
+
+    function chargeSteps(count = 1, context = null) {
+        if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+            throw new RangeError('[DeterministicStepMeter.chargeSteps] "count" must be a finite number >= 0.');
+        }
+        if (latchedStepDiagnostic !== null) {
+            return { ok: false, diagnostic: { ...latchedStepDiagnostic } };
+        }
+        const check = evaluateTwoSumCharge(stepsUsed, count, stepLimit);
+        if (check.exceeded) {
+            const attempted = check.attempted;
+            const ctxSuffix = context !== null && context !== undefined ? ` (${String(context)})` : '';
+            latchedStepDiagnostic = {
+                code: 'E_STEP_LIMIT',
+                limit: stepLimit,
+                attempted,
+                context,
+                message: `Deterministic step budget exceeded${ctxSuffix}: attempted ${attempted} > limit ${stepLimit}.`,
+            };
+            diagnostics.push({ ...latchedStepDiagnostic });
+            return { ok: false, diagnostic: { ...latchedStepDiagnostic } };
+        }
+        stepsUsed = check.nextUsed;
+        return {
+            ok: true,
+            diagnostic: null,
+            remainingSteps: check.remaining,
+        };
+    }
+
+    function chargeOutput(cost = 1, context = null) {
+        if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) {
+            throw new RangeError('[DeterministicStepMeter.chargeOutput] "cost" must be a finite number >= 0.');
+        }
+        if (latchedOutputDiagnostic !== null) {
+            return { ok: false, diagnostic: { ...latchedOutputDiagnostic } };
+        }
+        const check = evaluateTwoSumCharge(outputUsed, cost, outputLimit);
+        if (check.exceeded) {
+            const attempted = check.attempted;
+            const ctxSuffix = context !== null && context !== undefined ? ` (${String(context)})` : '';
+            latchedOutputDiagnostic = {
+                code: 'E_DRAWING_LIMIT',
+                limit: outputLimit,
+                attempted,
+                context,
+                message: `Deterministic output budget exceeded${ctxSuffix}: attempted ${attempted} > limit ${outputLimit}.`,
+            };
+            diagnostics.push({ ...latchedOutputDiagnostic });
+            return { ok: false, diagnostic: { ...latchedOutputDiagnostic } };
+        }
+        outputUsed = check.nextUsed;
+        return {
+            ok: true,
+            diagnostic: null,
+            remainingOutput: check.remaining,
+        };
+    }
+
+    function checkCoordinate(value, context = null) {
+        if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > coordinateLimit) {
+            const ctxSuffix = context !== null && context !== undefined ? ` (${String(context)})` : '';
+            const diagnostic = {
+                code: 'E_OUT_OF_RANGE',
+                limit: coordinateLimit,
+                value,
+                context,
+                message: `Coordinate value ${String(value)} is non-finite or exceeds ±${coordinateLimit}${ctxSuffix}.`,
+            };
+            if (coordinateDiagnosticsCount < maxCoordinateDiagnostics) {
+                diagnostics.push({ ...diagnostic });
+                coordinateDiagnosticsCount += 1;
+            }
+            return { ok: false, diagnostic };
+        }
+        return { ok: true, diagnostic: null };
+    }
+
+    function snapshot() {
+        return {
+            ok: diagnostics.length === 0,
+            stepsUsed,
+            stepLimit,
+            outputUsed,
+            outputLimit,
+            coordinateLimit,
+            diagnostics: diagnostics.map((d) => ({ ...d })),
+        };
+    }
+
+    return {
+        chargeSteps,
+        chargeOutput,
+        checkCoordinate,
+        snapshot,
+    };
+}

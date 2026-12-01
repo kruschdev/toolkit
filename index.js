@@ -96,8 +96,19 @@ export {
     summarizeHackingRates
 } from './spec-verifier.js';
 
-// Knowledge Invalidation & Artifact-Anchored Verification EA-Graph (MobileMem 2608.13606 / EA-Graph 2608.04278)
-export { MemoryInvalidationEngine, filterActiveMemories, supersedeMemoryRecord, buildMemoryLineage, ArtifactVerificationGraph, anchorVerificationClaim, checkArtifactDrift, computeArtifactHash } from './memory-invalidation.js';
+// Knowledge Invalidation, Shape-Aware 3-Way KG Merge & Artifact-Anchored Verification EA-Graph (MobileMem 2608.13606 / EA-Graph 2608.04278 / arXiv:2611.34870)
+export {
+    MemoryInvalidationEngine,
+    filterActiveMemories,
+    supersedeMemoryRecord,
+    buildMemoryLineage,
+    ArtifactVerificationGraph,
+    anchorVerificationClaim,
+    checkArtifactDrift,
+    computeArtifactHash,
+    MERGE_CONFLICT_REASONS,
+    shapeAwareThreeWayMerge
+} from './memory-invalidation.js';
 
 // SKILLER & Executable Code Knowledge (arXiv: 2608.10538 / arXiv: 2608.16295 / arXiv: 2609.05824)
 export { extractSkillFromTrajectory, evaluateSkillTransfer, stageSkillForMonorepo, createExecutableSkillContract, routeDiverseSkills } from './skiller.js';
@@ -167,11 +178,15 @@ export {
     localizeTrajectorySplicePoint,
     computeContinuationTaskCorrelation,
     scoreSpliceOptionContinuations,
+    evaluateTrajectoryDetourMetrics,
+    summarizeDetourCohort,
+    evaluateKnowledgeChainCoverage,
     RSI_MODULES,
     DEFAULT_HARNESS_SPECS,
     SIM_TRANSFER_MODES,
     SIM_CONTEXT_MODES,
     SPLICE_TRIGGER_REASONS,
+    DETOUR_EFFICIENCY_CLASSES,
     SIM_GUIDANCE_RULES,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS
@@ -508,7 +523,23 @@ export {
     combinePerfRuns,
     detectNoisyPerfHost,
     evaluatePerfRegression,
-    evaluatePerfBudgetGate
+    evaluatePerfBudgetGate,
+    TOOL_OUTPUT_DEFECT_CODES,
+    validateToolOutputContract,
+    evaluateSnapshotUpdateCommand,
+    inspectRecursiveDeleteSymlinks,
+    createDeterministicStepMeter,
+    SPATIAL_GROUNDING_DEFAULTS,
+    compileSpatialRoomModel,
+    projectPlanPointToSvg,
+    auditSpatialLayoutContainment,
+    compileSpatialCameraPrompt,
+    DEFAULT_STRUCTURAL_DESIGN_AXES,
+    evaluateStructuralAxesDiversity,
+    BATCH_RENDER_GATE_CODES,
+    VALID_BATCH_RENDER_GATES,
+    validateRenderBatchDryRun,
+    createPilotSpendBatchGate
 } from './grounded-harness.js';
 
 // Shrink-Only Import-Layer & Runtime Cycle Ratchet (@krusch/toolkit/ast)

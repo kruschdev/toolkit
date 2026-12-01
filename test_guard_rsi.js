@@ -5,6 +5,7 @@ import {
     SIM_TRANSFER_MODES,
     SIM_CONTEXT_MODES,
     SPLICE_TRIGGER_REASONS,
+    DETOUR_EFFICIENCY_CLASSES,
     SOFT_HURT_DECISIONS,
     GUARD_DEFAULTS,
     computePairedCriterionRegret,
@@ -15,7 +16,9 @@ import {
     tagAllFailRolloutGroups,
     localizeTrajectorySplicePoint,
     computeContinuationTaskCorrelation,
-    scoreSpliceOptionContinuations
+    scoreSpliceOptionContinuations,
+    evaluateTrajectoryDetourMetrics,
+    summarizeDetourCohort
 } from './index.js';
 
 test('computePairedCriterionRegret separates Regressed, Unsolved Gap, and Mastered Pinned (Proposition 1 binary)', () => {
@@ -591,4 +594,66 @@ test('SPLICE trajectory failure localization, all-fail rollout grouping, and bou
     ]);
     assert.equal(sparseScored.options[0].continuationTotal, 1);
     assert.equal(sparseScored.options[0].continuationValue, 1);
+});
+
+test('DetourBench minimum-action-bound & residual-work trajectory evaluation (arXiv:2611.20844)', () => {
+    const opt = evaluateTrajectoryDetourMetrics({
+        taskId: 'LH01',
+        minActionBound: 7,
+        actualSteps: 8,
+        criteriaPassed: 4,
+        criteriaTotal: 4,
+        turnsExecuted: 6,
+        maxTurns: 18
+    });
+    assert.equal(opt.efficiencyClass, DETOUR_EFFICIENCY_CLASSES.OPTIMAL);
+    assert.equal(opt.residualWork, 0);
+    assert.equal(opt.detourSteps, 1);
+
+    const detour = evaluateTrajectoryDetourMetrics({
+        taskId: 'LH02',
+        minActionBound: 8,
+        actualSteps: 14,
+        criteriaPassed: 4,
+        criteriaTotal: 4,
+        turnsExecuted: 14,
+        maxTurns: 18
+    });
+    assert.equal(detour.efficiencyClass, DETOUR_EFFICIENCY_CLASSES.BOUNDED_DETOUR);
+    assert.equal(detour.detourRatio, 1.75);
+
+    const stoppedShort = evaluateTrajectoryDetourMetrics({
+        taskId: 'LH05',
+        minActionBound: 7,
+        actualSteps: 14,
+        criteriaPassed: 3,
+        criteriaTotal: 4,
+        turnsExecuted: 9,
+        maxTurns: 18
+    });
+    assert.equal(stoppedShort.efficiencyClass, DETOUR_EFFICIENCY_CLASSES.STOPPED_SHORT);
+    assert.equal(stoppedShort.residualWork, 1);
+
+    const wandering = evaluateTrajectoryDetourMetrics({
+        taskId: 'LH03',
+        minActionBound: 8,
+        actualSteps: 26,
+        failedSteps: 4,
+        criteriaPassed: 0,
+        criteriaTotal: 4,
+        turnsExecuted: 15,
+        maxTurns: 18,
+        aborted: true
+    });
+    assert.equal(wandering.efficiencyClass, DETOUR_EFFICIENCY_CLASSES.WANDERING_EXHAUSTED);
+    assert.equal(wandering.residualWork, 4);
+
+    const cohort = summarizeDetourCohort([opt, detour, stoppedShort, wandering]);
+    assert.equal(cohort.totalTasks, 4);
+    assert.equal(cohort.solvedCount, 2);
+    assert.equal(cohort.totalResidualWork, 5);
+    assert.equal(cohort.classBreakdown[DETOUR_EFFICIENCY_CLASSES.OPTIMAL], 1);
+    assert.equal(cohort.classBreakdown[DETOUR_EFFICIENCY_CLASSES.BOUNDED_DETOUR], 1);
+    assert.equal(cohort.classBreakdown[DETOUR_EFFICIENCY_CLASSES.STOPPED_SHORT], 1);
+    assert.equal(cohort.classBreakdown[DETOUR_EFFICIENCY_CLASSES.WANDERING_EXHAUSTED], 1);
 });

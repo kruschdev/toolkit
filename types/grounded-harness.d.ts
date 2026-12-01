@@ -1532,3 +1532,817 @@ export declare function evaluatePerfRegression(
 export declare function evaluatePerfBudgetGate(
     input: EvaluatePerfBudgetGateInput
 ): PerfBudgetGateReport;
+
+export type ToolOutputDefectCode =
+    | 'OUT_OF_SCOPE_QUERY'
+    | 'MALFORMED_JSON_OUTPUT'
+    | 'MISSING_REQUIRED_OBJECT'
+    | 'MISSING_REQUIRED_FIELD'
+    | 'MISSING_NUMERIC_FIELD'
+    | 'NON_FINITE_NUMBER'
+    | 'NON_INTEGER_NUMBER'
+    | 'NUMERIC_OUT_OF_RANGE'
+    | 'UNIT_MISMATCH'
+    | 'INVALID_CONTRACT_REGEX'
+    | 'MISSING_EVIDENCE_CITATION'
+    | 'FORMULA_CONSISTENCY_MISMATCH';
+
+export interface ToolOutputContractDefect {
+    code: ToolOutputDefectCode;
+    field: string | null;
+    message: string;
+}
+
+export interface ToolOutputNumericRangeSpec {
+    min?: number;
+    max?: number;
+    integer?: boolean;
+    optional?: boolean;
+}
+
+export interface ToolOutputCitationSpec {
+    field?: string;
+    pattern?: string;
+    minCount?: number;
+}
+
+export interface ToolOutputSumConsistencyRule {
+    parts: ReadonlyArray<string>;
+    total: string;
+    tolerance?: number;
+    optional?: boolean;
+}
+
+export interface ToolOutputContractSpec {
+    parseJson?: boolean;
+    requireJsonObject?: boolean;
+    allowEmptyStrings?: boolean;
+    coerceNumericStrings?: boolean;
+    caseInsensitiveUnits?: boolean;
+    outOfScope?: boolean;
+    outOfScopeField?: string;
+    refusalMessage?: string;
+    requiredFields?: ReadonlyArray<string>;
+    numericRanges?: Record<string, ToolOutputNumericRangeSpec>;
+    expectedUnits?: Record<string, string | ReadonlyArray<string>>;
+    requireCitations?: boolean | ToolOutputCitationSpec;
+    sumConsistency?: ReadonlyArray<ToolOutputSumConsistencyRule>;
+}
+
+export interface ToolOutputContractValidationResult {
+    valid: boolean;
+    status: 'VALID' | 'OUTPUT_CONTRACT_DEFECT' | 'OUT_OF_SCOPE_REFUSED';
+    defects: ToolOutputContractDefect[];
+    correctivePrompt: string | null;
+    refusalMessage: string | null;
+}
+
+export declare const TOOL_OUTPUT_DEFECT_CODES: {
+    readonly OUT_OF_SCOPE_QUERY: 'OUT_OF_SCOPE_QUERY';
+    readonly MALFORMED_JSON_OUTPUT: 'MALFORMED_JSON_OUTPUT';
+    readonly MISSING_REQUIRED_OBJECT: 'MISSING_REQUIRED_OBJECT';
+    readonly MISSING_REQUIRED_FIELD: 'MISSING_REQUIRED_FIELD';
+    readonly MISSING_NUMERIC_FIELD: 'MISSING_NUMERIC_FIELD';
+    readonly NON_FINITE_NUMBER: 'NON_FINITE_NUMBER';
+    readonly NON_INTEGER_NUMBER: 'NON_INTEGER_NUMBER';
+    readonly NUMERIC_OUT_OF_RANGE: 'NUMERIC_OUT_OF_RANGE';
+    readonly UNIT_MISMATCH: 'UNIT_MISMATCH';
+    readonly INVALID_CONTRACT_REGEX: 'INVALID_CONTRACT_REGEX';
+    readonly MISSING_EVIDENCE_CITATION: 'MISSING_EVIDENCE_CITATION';
+    readonly FORMULA_CONSISTENCY_MISMATCH: 'FORMULA_CONSISTENCY_MISMATCH';
+};
+
+export declare function validateToolOutputContract(
+    payload: unknown,
+    contract?: ToolOutputContractSpec
+): ToolOutputContractValidationResult;
+
+// ============================================================================
+// Roomsmith Harvested Architectural Grounding, Diversity & Batch Gate Bricks
+// ============================================================================
+
+export type Point2DTuple = [number, number];
+
+export declare const SPATIAL_GROUNDING_DEFAULTS: Readonly<{
+    minWallRun: 0.05;
+    wallProximityTol: 0.12;
+    tightRoomThreshold: 4.0;
+    boundaryTol: 0.01;
+    collisionTol: 0.02;
+}>;
+
+export interface SpatialWallInput {
+    id: string;
+    name?: string;
+    role?: string;
+    from?: Point2DTuple;
+    to?: Point2DTuple;
+    p0?: Point2DTuple;
+    p1?: Point2DTuple;
+}
+
+export interface SpatialRoomShapeInput {
+    type: 'rectangle' | 'rectangle_with_alcove' | 'polygon';
+    width?: number;
+    depth?: number;
+    length?: number;
+    w?: number;
+    d?: number;
+    origin?: Point2DTuple;
+    points?: ReadonlyArray<Point2DTuple>;
+    vertices?: ReadonlyArray<Point2DTuple>;
+    wallIds?: ReadonlyArray<string>;
+    wall_ids?: ReadonlyArray<string>;
+    alcoveWall?: 'north' | 'south' | 'east' | 'west' | string;
+    alcove_wall?: 'north' | 'south' | 'east' | 'west' | string;
+    wall?: string;
+    alcoveWidth?: number;
+    alcove_width?: number;
+    alcoveDepth?: number;
+    alcove_depth?: number;
+    alcoveOffset?: number;
+    alcove_offset?: number;
+    offset?: number;
+    alcove?: {
+        wall?: string;
+        start?: number;
+        end?: number;
+        width?: number;
+        depth?: number;
+        offset?: number;
+    };
+}
+
+export interface SpatialOpeningInput {
+    tag: string;
+    type: string;
+    wall: string;
+    pos: number;
+    width: number;
+    sill?: number;
+    head?: number;
+    desc?: string;
+}
+
+export interface SpatialFeatureInput {
+    tag: string;
+    kind?: string;
+    type?: string;
+    wall: string;
+    pos: number;
+    width?: number;
+    height?: number;
+    z?: number;
+    sill?: number;
+    desc?: string;
+}
+
+export interface SpatialRoomConfigInput {
+    name?: string;
+    units?: string;
+    ceilingHeight?: number;
+    ceiling_height?: number;
+    points?: ReadonlyArray<Point2DTuple>;
+    vertices?: ReadonlyArray<Point2DTuple>;
+    wallIds?: ReadonlyArray<string>;
+    wall_ids?: ReadonlyArray<string>;
+    shape?: SpatialRoomShapeInput;
+    walls?: ReadonlyArray<SpatialWallInput>;
+    wallNames?: Record<string, string | { name?: string; role?: string }>;
+    wall_names?: Record<string, string | { name?: string; role?: string }>;
+    openings?: ReadonlyArray<SpatialOpeningInput>;
+    features?: ReadonlyArray<SpatialFeatureInput>;
+    keyDimensions?: { across?: number; along?: number };
+    key_dimensions?: { across?: number; along?: number };
+    confirmed?: boolean;
+    mustAppear?: ReadonlyArray<string>;
+    must_appear?: ReadonlyArray<string>;
+    shellNotes?: ReadonlyArray<string>;
+    shell_notes?: ReadonlyArray<string>;
+}
+
+export interface CompiledSpatialWall {
+    id: string;
+    name: string;
+    role: string;
+    p0: Point2DTuple;
+    p1: Point2DTuple;
+    length: number;
+    tangent: Point2DTuple;
+    inward: Point2DTuple;
+}
+
+export interface CompiledSpatialOpening {
+    tag: string;
+    type: string;
+    wall: string;
+    pos: number;
+    width: number;
+    sill: number;
+    head: number;
+    desc: string;
+}
+
+export interface CompiledSpatialFeature {
+    tag: string;
+    kind: string;
+    wall: string;
+    pos: number;
+    width: number;
+    height: number;
+    z: number;
+    desc: string;
+}
+
+export interface SpatialRoomModel {
+    name: string;
+    units: string;
+    ceilingHeight: number;
+    winding: 'ccw' | 'cw';
+    area: number;
+    bbox: {
+        minX: number;
+        minY: number;
+        maxX: number;
+        maxY: number;
+    };
+    narrowDim: number;
+    longDim: number;
+    confirmed: boolean;
+    mustAppear: string[];
+    shellNotes: string[];
+    walls: CompiledSpatialWall[];
+    openings: CompiledSpatialOpening[];
+    features: CompiledSpatialFeature[];
+    solidWallIds: string[];
+}
+
+export interface ProjectPlanPointToSvgOptions {
+    scale?: number;
+    marginLeft?: number;
+    marginTop?: number;
+}
+
+export interface SvgProjectedPoint {
+    x: number;
+    y: number;
+}
+
+export type SpatialContainmentDefectCode =
+    | 'OUTSIDE_ROOM_POLYGON'
+    | 'ITEM_COLLISION'
+    | 'OPENING_BLOCKED';
+
+export interface SpatialLayoutItemInput {
+    label: string;
+    id?: string;
+    x: number;
+    y: number;
+    w: number;
+    d: number;
+    z?: number;
+    h?: number;
+    rotationDeg?: number;
+    rotation_deg?: number;
+    inside?: boolean;
+    allowFloorOverlay?: boolean;
+    allow_floor_overlay?: boolean;
+    kind?: string;
+}
+
+export interface AuditSpatialLayoutContainmentOptions {
+    minWallRun?: number;
+    min_wall_run?: number;
+    wallProximityTol?: number;
+    wall_proximity_tol?: number;
+    boundaryTol?: number;
+    boundary_tol?: number;
+    collisionTol?: number;
+    collision_tol?: number;
+}
+
+export interface SpatialContainmentDefect {
+    code: SpatialContainmentDefectCode;
+    item: string;
+    detail: string;
+}
+
+export interface SpatialWallAttribution {
+    label: string;
+    wallId: string;
+    wallUStart: number;
+    run: number;
+    interiorLeftOffset: number;
+    interiorRightOffset: number;
+    z: number;
+    h: number;
+}
+
+export interface SpatialLayoutContainmentAuditResult {
+    valid: boolean;
+    defects: SpatialContainmentDefect[];
+    wallAttributions: SpatialWallAttribution[];
+}
+
+export type SpatialContainmentAuditResult = SpatialLayoutContainmentAuditResult;
+
+export interface SpatialCameraViewConfig {
+    id: string;
+    from: Point2DTuple;
+    lookAt?: Point2DTuple;
+    look_at?: Point2DTuple;
+    camera?: string;
+    scene?: string;
+}
+
+export interface CompileSpatialCameraPromptOptions {
+    tightRoomThreshold?: number;
+    tight_room_threshold?: number;
+}
+
+export interface SpatialCameraPromptResult {
+    viewId: string;
+    prompt: string;
+    shellBlock: string;
+    solidClause: string;
+    scaleBlock: string;
+    orientationBlock: string;
+    mustAppearBlock: string;
+    sides: {
+        LEFT: string[];
+        AHEAD: string[];
+        RIGHT: string[];
+        BEHIND: string[];
+    };
+    visibleWindowTags: string[];
+    isTightRoom: boolean;
+    sceneConflicts: string[];
+}
+
+export declare const DEFAULT_STRUCTURAL_DESIGN_AXES: readonly [
+    'plan',
+    'ceiling',
+    'floor',
+    'seating',
+    'storage',
+    'lighting',
+    'programme'
+];
+
+export interface StructuralDesignCandidateInput {
+    id: string;
+    name?: string;
+    budgetTier?: string;
+    budget_tier?: string;
+    axes?: Record<string, string>;
+}
+
+export interface EvaluateStructuralAxesDiversityOptions {
+    axes?: ReadonlyArray<string>;
+    minDifferingAxes?: number;
+    min_differing_axes?: number;
+    similarityThreshold?: number;
+    similarity_threshold?: number;
+    requiredBudgetTiers?: ReadonlyArray<string>;
+    required_budget_tiers?: ReadonlyArray<string>;
+}
+
+export interface StructuralAxesPairResult {
+    a: string;
+    b: string;
+    differingAxes: string[];
+    sharedAxes: string[];
+    diffCount: number;
+    distinct: boolean;
+}
+
+export interface StructuralAxesNearDuplicate {
+    a: string;
+    b: string;
+    diffCount: number;
+    sharedAxes: string[];
+}
+
+export interface StructuralMissingAxisEntry {
+    id: string;
+    axis: string;
+}
+
+export interface StructuralAxesDiversityResult {
+    valid: boolean;
+    axes: string[];
+    minDifferingAxes: number;
+    candidateCount: number;
+    pairResults: StructuralAxesPairResult[];
+    nearDuplicates: StructuralAxesNearDuplicate[];
+    missingAxes: StructuralMissingAxisEntry[];
+    missingBudgetTiers: string[];
+    summary: string;
+}
+
+export type BatchRenderGateCode =
+    | 'ROOM_MODEL_UNAPPROVED'
+    | 'PILOT_UNAPPROVED'
+    | 'SPEND_GATE_UNAPPROVED'
+    | 'SPEND_CEILING_EXCEEDED'
+    | 'CONSECUTIVE_FAILURES_ABORT'
+    | 'MISSING_VIEW_CAMERA'
+    | 'MISSING_ORIENTATION_VECTORS'
+    | 'MISSING_REFERENCE_DRAWING'
+    | 'SHELL_DRAWING_FALLBACK'
+    | 'MISSING_REFERENCE_PHOTO'
+    | 'UNCONFIRMED_DIMENSIONS';
+
+export type BatchRenderApprovalGateName =
+    | 'brief'
+    | 'room-model'
+    | 'direction-set'
+    | 'pilot'
+    | 'spend'
+    | 'report';
+
+export declare const BATCH_RENDER_GATE_CODES: Readonly<{
+    ROOM_MODEL_UNAPPROVED: 'ROOM_MODEL_UNAPPROVED';
+    PILOT_UNAPPROVED: 'PILOT_UNAPPROVED';
+    SPEND_GATE_UNAPPROVED: 'SPEND_GATE_UNAPPROVED';
+    SPEND_CEILING_EXCEEDED: 'SPEND_CEILING_EXCEEDED';
+    CONSECUTIVE_FAILURES_ABORT: 'CONSECUTIVE_FAILURES_ABORT';
+    MISSING_VIEW_CAMERA: 'MISSING_VIEW_CAMERA';
+    MISSING_ORIENTATION_VECTORS: 'MISSING_ORIENTATION_VECTORS';
+    MISSING_REFERENCE_DRAWING: 'MISSING_REFERENCE_DRAWING';
+    SHELL_DRAWING_FALLBACK: 'SHELL_DRAWING_FALLBACK';
+    MISSING_REFERENCE_PHOTO: 'MISSING_REFERENCE_PHOTO';
+    UNCONFIRMED_DIMENSIONS: 'UNCONFIRMED_DIMENSIONS';
+}>;
+
+export declare const VALID_BATCH_RENDER_GATES: readonly [
+    'brief',
+    'room-model',
+    'direction-set',
+    'pilot',
+    'spend',
+    'report'
+];
+
+export interface RenderBatchDirectionSpec {
+    id: string;
+    thesis?: string;
+    render?: Record<string, string>;
+}
+
+export interface RenderBatchViewSpec {
+    id: string;
+    camera?: string;
+    from?: Point2DTuple | null;
+    lookAt?: Point2DTuple | null;
+    look_at?: Point2DTuple | null;
+    drawings?: ReadonlyArray<string>;
+    photos?: ReadonlyArray<string>;
+}
+
+export interface RenderBatchDryRunSpec {
+    directions: ReadonlyArray<RenderBatchDirectionSpec>;
+    views: ReadonlyArray<RenderBatchViewSpec>;
+    availableDrawings?: ReadonlyArray<string>;
+    available_drawings?: ReadonlyArray<string>;
+    availablePhotos?: ReadonlyArray<string>;
+    available_photos?: ReadonlyArray<string>;
+    roomConfirmed?: boolean;
+    room_confirmed?: boolean;
+    backend?: string;
+    freeBackendIds?: ReadonlyArray<string>;
+    free_backend_ids?: ReadonlyArray<string>;
+    freeQuotaPerWindow?: number;
+    free_quota_per_window?: number;
+    paidUsdPerImage?: number;
+    paid_usd_per_image?: number;
+    maxSpendUsd?: number | null;
+    max_spend_usd?: number | null;
+    spentUsd?: number;
+    spent_usd?: number;
+}
+
+export interface RenderBatchDiagnosticItem {
+    code: BatchRenderGateCode;
+    message: string;
+}
+
+export interface RenderBatchViewReport {
+    directionId: string;
+    viewId: string;
+    ready: boolean;
+    errors: RenderBatchDiagnosticItem[];
+    warnings: RenderBatchDiagnosticItem[];
+    resolvedRefs: string[];
+}
+
+export interface RenderBatchForecast {
+    backend: string;
+    isFree: boolean;
+    totalImages: number;
+    windowsNeeded: number;
+    quotaPauses: number;
+    estimatedCostUsd: number;
+    exceedsCeiling: boolean;
+}
+
+export interface RenderBatchDryRunResult {
+    valid: boolean;
+    totalViews: number;
+    readyViews: number;
+    errorCount: number;
+    warningCount: number;
+    viewReports: RenderBatchViewReport[];
+    forecast: RenderBatchForecast;
+}
+
+export interface GateApprovalMetadata {
+    approved?: boolean;
+    by?: string;
+    note?: string;
+}
+
+export interface PilotSpendBatchGateOptions {
+    defaultBackend?: string;
+    default_backend?: string;
+    fallbackBackend?: string | null;
+    fallback_backend?: string | null;
+    freeBackends?: ReadonlyArray<string>;
+    free_backends?: ReadonlyArray<string>;
+    maxSpendUsd?: number | null;
+    max_spend_usd?: number | null;
+    initialSpentUsd?: number;
+    initial_spent_usd?: number;
+    maxConsecutiveFailures?: number;
+    max_consecutive_failures?: number;
+    pilotDirectionId?: string | null;
+    pilot_direction_id?: string | null;
+    initialApprovals?: Record<string, boolean | GateApprovalMetadata>;
+    initial_approvals?: Record<string, boolean | GateApprovalMetadata>;
+}
+
+export interface BatchTodoTaskInput {
+    directionId?: string;
+    direction_id?: string;
+    viewId?: string;
+    view_id?: string;
+    completed?: boolean;
+}
+
+export interface NormalizedBatchTodoTask {
+    directionId: string;
+    viewId: string;
+    completed: boolean;
+}
+
+export interface BatchOutcomeInput {
+    directionId?: string;
+    direction_id?: string;
+    viewId?: string;
+    view_id?: string;
+    ok: boolean;
+    costUsd?: number;
+    cost_usd?: number;
+    backend?: string;
+}
+
+export interface PilotSpendBatchGateState {
+    approvals: Record<string, { approved: true; by: string; note: string }>;
+    spentUsd: number;
+    maxSpendUsd: number | null;
+    remainingBudgetUsd: number | null;
+    consecutiveFailures: number;
+    maxConsecutiveFailures: number;
+    defaultBackend: string;
+    fallbackBackend: string | null;
+    freeBackends: string[];
+    pilotDirectionId: string | null;
+    ledger: Array<{
+        directionId: string;
+        viewId: string;
+        ok: boolean;
+        costUsd: number;
+        backend: string;
+    }>;
+    auditLog: Array<
+        | { action: 'approve'; gate: BatchRenderApprovalGateName; by: string; note: string }
+        | { action: 'revoke'; gate: BatchRenderApprovalGateName; reason: string }
+    >;
+}
+
+export interface PilotSpendBatchGate {
+    approveGate: (
+        gate: BatchRenderApprovalGateName | string,
+        meta?: GateApprovalMetadata | string
+    ) => { ok: true; gate: BatchRenderApprovalGateName; approved: true; by: string; note: string };
+    revokeGate: (
+        gate: BatchRenderApprovalGateName | string,
+        reason?: string | { reason?: string }
+    ) => { ok: true; gate: BatchRenderApprovalGateName; approved: false; reason: string };
+    isApproved: (gate: BatchRenderApprovalGateName | string) => boolean;
+    resolveBackend: (requested?: string | null) => {
+        ok: boolean;
+        backend: string | null;
+        source: 'requested' | 'default';
+        code: BatchRenderGateCode | null;
+        reason: string | null;
+    };
+    resolveFallback: (currentBackend?: string | null) => {
+        ok: boolean;
+        backend: string | null;
+        code: BatchRenderGateCode | null;
+        reason: string | null;
+    };
+    planBatchTodo: (tasks: ReadonlyArray<BatchTodoTaskInput>) => {
+        ok: boolean;
+        code: BatchRenderGateCode | null;
+        allowedTasks: NormalizedBatchTodoTask[];
+        blockedReason: string | null;
+        pilotRestricted: boolean;
+    };
+    recordOutcome: (outcome: BatchOutcomeInput) => {
+        ok: boolean;
+        spentUsd: number;
+        remainingBudgetUsd: number | null;
+        consecutiveFailures: number;
+        haltedCode: BatchRenderGateCode | null;
+    };
+    getState: () => PilotSpendBatchGateState;
+}
+
+export declare function compileSpatialRoomModel(config: SpatialRoomConfigInput): SpatialRoomModel;
+
+export declare function projectPlanPointToSvg(
+    roomModel: SpatialRoomModel | { bbox: { minX: number; minY: number; maxX: number; maxY: number } },
+    point: Point2DTuple,
+    options?: ProjectPlanPointToSvgOptions
+): SvgProjectedPoint;
+
+export declare function auditSpatialLayoutContainment(
+    roomModel: SpatialRoomModel,
+    items: ReadonlyArray<SpatialLayoutItemInput>,
+    options?: AuditSpatialLayoutContainmentOptions
+): SpatialLayoutContainmentAuditResult;
+
+export declare function compileSpatialCameraPrompt(
+    roomModel: SpatialRoomModel,
+    viewConfig: SpatialCameraViewConfig,
+    options?: CompileSpatialCameraPromptOptions
+): SpatialCameraPromptResult;
+
+export declare function evaluateStructuralAxesDiversity(
+    candidates: ReadonlyArray<StructuralDesignCandidateInput>,
+    options?: EvaluateStructuralAxesDiversityOptions
+): StructuralAxesDiversityResult;
+
+export declare function validateRenderBatchDryRun(
+    spec: RenderBatchDryRunSpec
+): RenderBatchDryRunResult;
+
+export declare function createPilotSpendBatchGate(
+    options?: PilotSpendBatchGateOptions
+): PilotSpendBatchGate;
+
+export type SnapshotUpdateRunner = 'vitest' | 'jest' | 'pytest' | 'bun';
+
+export interface AllowedScopedSnapshotUpdate {
+    fileSubstring?: string;
+    file_substring?: string;
+    filter: string;
+}
+
+export interface EvaluateSnapshotUpdateOptions {
+    shell?: string | null;
+    allowedScopedUpdates?: ReadonlyArray<AllowedScopedSnapshotUpdate> | null;
+    allowed_scoped_updates?: ReadonlyArray<AllowedScopedSnapshotUpdate> | null;
+}
+
+export interface SnapshotUpdateEvaluationResult {
+    allowed: boolean;
+    code: 'SNAPSHOT_FILTERED_UPDATE' | null;
+    runner: SnapshotUpdateRunner | null;
+    filter: string | null;
+    files: string[];
+    reason: string | null;
+    correctivePrompt: string | null;
+}
+
+export declare function evaluateSnapshotUpdateCommand(
+    command: string,
+    options?: EvaluateSnapshotUpdateOptions | null
+): SnapshotUpdateEvaluationResult;
+
+export interface InspectRecursiveDeleteSymlinksOptions {
+    cwd?: string | null;
+    shell?: string | null;
+    maxDepth?: number;
+    max_depth?: number;
+    maxEntries?: number;
+    max_entries?: number;
+}
+
+export interface RecursiveDeleteSymlinkInspectionResult {
+    safe: boolean;
+    code: 'RECURSIVE_DELETE_THROUGH_SYMLINK' | null;
+    targetsChecked: string[];
+    linksFound: string[];
+    truncatedScan: boolean;
+    reason: string | null;
+    correctivePrompt: string | null;
+}
+
+export declare function inspectRecursiveDeleteSymlinks(
+    commandOrPaths: string | Iterable<string>,
+    options?: InspectRecursiveDeleteSymlinksOptions | null
+): RecursiveDeleteSymlinkInspectionResult;
+
+export interface DeterministicStepMeterOptions {
+    stepLimit?: number;
+    step_limit?: number;
+    outputLimit?: number;
+    output_limit?: number;
+    coordinateLimit?: number;
+    coordinate_limit?: number;
+}
+
+export interface StepLimitDiagnostic {
+    code: 'E_STEP_LIMIT';
+    limit: number;
+    attempted: number;
+    context: unknown;
+    message: string;
+}
+
+export interface DrawingLimitDiagnostic {
+    code: 'E_DRAWING_LIMIT';
+    limit: number;
+    attempted: number;
+    context: unknown;
+    message: string;
+}
+
+export interface OutOfRangeCoordinateDiagnostic {
+    code: 'E_OUT_OF_RANGE';
+    limit: number;
+    value: unknown;
+    context: unknown;
+    message: string;
+}
+
+export type DeterministicStepMeterDiagnostic =
+    | StepLimitDiagnostic
+    | DrawingLimitDiagnostic
+    | OutOfRangeCoordinateDiagnostic;
+
+export type ChargeStepsResult =
+    | {
+        ok: true;
+        diagnostic: null;
+        remainingSteps: number;
+    }
+    | {
+        ok: false;
+        diagnostic: StepLimitDiagnostic;
+    };
+
+export type ChargeOutputResult =
+    | {
+        ok: true;
+        diagnostic: null;
+        remainingOutput: number;
+    }
+    | {
+        ok: false;
+        diagnostic: DrawingLimitDiagnostic;
+    };
+
+export type CheckCoordinateResult =
+    | {
+        ok: true;
+        diagnostic: null;
+    }
+    | {
+        ok: false;
+        diagnostic: OutOfRangeCoordinateDiagnostic;
+    };
+
+export interface DeterministicStepMeterSnapshot {
+    ok: boolean;
+    stepsUsed: number;
+    stepLimit: number;
+    outputUsed: number;
+    outputLimit: number;
+    coordinateLimit: number;
+    diagnostics: DeterministicStepMeterDiagnostic[];
+}
+
+export interface DeterministicStepMeter {
+    chargeSteps: (count?: number, context?: unknown) => ChargeStepsResult;
+    chargeOutput: (cost?: number, context?: unknown) => ChargeOutputResult;
+    checkCoordinate: (value: unknown, context?: unknown) => CheckCoordinateResult;
+    snapshot: () => DeterministicStepMeterSnapshot;
+}
+
+export declare function createDeterministicStepMeter(
+    options?: DeterministicStepMeterOptions | null
+): DeterministicStepMeter;
