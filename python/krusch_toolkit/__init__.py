@@ -124,6 +124,19 @@ from krusch_toolkit.quality_gates import (
     summarize_perf_samples,
     validate_render_batch_dry_run,
     validate_tool_output_contract,
+    INPUT_SUITABILITY_ISSUE_CODES,
+    SPATIAL_CAPTURE_DEFAULTS,
+    ContinuousScanSampler,
+    TrackingSettleGate,
+    arkit_world_from_camera_to_opencv,
+    create_continuous_scan_sampler,
+    create_tracking_settle_gate,
+    estimate_motion_blur_pixels,
+    evaluate_input_suitability_gate,
+    opencv_camera_from_world_to_y_up_viewer,
+    opencv_point_to_y_up_world,
+    project_world_point_to_pixel,
+    validate_camera_trajectory,
 )
 from krusch_toolkit.raw_rag import (
     KITE_CANONICAL_REFUSAL,
@@ -194,6 +207,10 @@ from krusch_toolkit.security import (
     verify_capability_token,
     verify_webhook_hmac,
     with_model_request_context,
+    RateLimiter,
+    TieredRateLimiter,
+    create_rate_limiter,
+    create_tiered_rate_limiter,
 )
 from krusch_toolkit.streamlit_ui import (
     AIRGAPPED_THEME_PRESETS,
@@ -213,7 +230,11 @@ from krusch_toolkit.system import (
     wrap_command_with_load_probe,
 )
 from krusch_toolkit.upload import (
+    CAPTURE_EXIF_HEAD_BYTES,
+    DEFAULT_SAFE_ZIP_LIMITS,
+    inspect_safe_zip_archive,
     read_bounded_upload,
+    read_jpeg_capture_exif,
     sanitize_upload_filename,
     sniff_mime_magic,
     verify_upload_mime,
@@ -460,6 +481,28 @@ __all__ = [
     "validate_render_batch_dry_run",
     "PilotSpendBatchGate",
     "create_pilot_spend_batch_gate",
+    # Spatial capture, zero-extract ZIP/EXIF & tiered 4xx-refund rate limiter bricks
+    "DEFAULT_SAFE_ZIP_LIMITS",
+    "CAPTURE_EXIF_HEAD_BYTES",
+    "inspect_safe_zip_archive",
+    "read_jpeg_capture_exif",
+    "RateLimiter",
+    "create_rate_limiter",
+    "TieredRateLimiter",
+    "create_tiered_rate_limiter",
+    "SPATIAL_CAPTURE_DEFAULTS",
+    "INPUT_SUITABILITY_ISSUE_CODES",
+    "arkit_world_from_camera_to_opencv",
+    "opencv_point_to_y_up_world",
+    "opencv_camera_from_world_to_y_up_viewer",
+    "project_world_point_to_pixel",
+    "validate_camera_trajectory",
+    "estimate_motion_blur_pixels",
+    "TrackingSettleGate",
+    "create_tracking_settle_gate",
+    "ContinuousScanSampler",
+    "create_continuous_scan_sampler",
+    "evaluate_input_suitability_gate",
 ]
 
 

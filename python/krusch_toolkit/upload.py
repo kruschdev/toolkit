@@ -7,9 +7,14 @@ async `UploadFile`, sync file-like streams, async byte iterables, and raw `bytes
 
 from __future__ import annotations
 
+import calendar
 import inspect
+import math
 import re
-from collections.abc import AsyncIterable, Sequence
+import struct
+import unicodedata
+from collections.abc import AsyncIterable, Iterable, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from krusch_toolkit.fastapi_app import error_envelope, ok_envelope
@@ -19,6 +24,10 @@ __all__ = [
     "sniff_mime_magic",
     "verify_upload_mime",
     "read_bounded_upload",
+    "DEFAULT_SAFE_ZIP_LIMITS",
+    "CAPTURE_EXIF_HEAD_BYTES",
+    "inspect_safe_zip_archive",
+    "read_jpeg_capture_exif",
 ]
 
 _DEFAULT_FALLBACK_FILENAME = "upload.bin"
@@ -624,3 +633,820 @@ async def read_bounded_upload(
             "data": final_bytes,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Zero-Extract ZIP Central-Directory Inspector & JPEG Capture EXIF Reader
+# ---------------------------------------------------------------------------
+
+DEFAULT_SAFE_ZIP_LIMITS: MappingProxyType[str, Any] = MappingProxyType(
+    {
+        "max_entries": 10_064,
+        "max_entry_uncompressed_bytes": 64 * 1024 * 1024,
+        "max_total_uncompressed_bytes": 8 * 1024 * 1024 * 1024,
+        "max_compression_ratio": 100.0,
+        "compression_ratio_min_bytes": 1024 * 1024,
+        "allowed_compression_methods": (0, 8),
+    }
+)
+
+CAPTURE_EXIF_HEAD_BYTES = 64 * 1024
+
+_ZIP_EOCD_SIG = 0x06054B50
+_ZIP64_LOCATOR_SIG = 0x07064B50
+_ZIP64_EOCD_SIG = 0x06064B50
+_ZIP_CD_SIG = 0x02014B50
+_ZIP_LFH_SIG = 0x04034B50
+_ZIP_EXTRA_INFOZIP_UNICODE_PATH = 0x7075
+_ZIP_MAX_EOCD_SEARCH = 65_557
+_ZIP_MAX_SAFE_INT = (1 << 53) - 1
+_ZIP_UNIX_SYMLINK_MODE = 0o120000
+_ZIP_UNIX_FILE_TYPE_MASK = 0o170000
+_ZIP_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_ZIP_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_EXIF_TAG_ORIENTATION = 0x0112
+_EXIF_TAG_IFD_POINTER = 0x8769
+_EXIF_TAG_DATE_TIME_ORIGINAL = 0x9003
+_EXIF_TAG_OFFSET_TIME_ORIGINAL = 0x9011
+_EXIF_TAG_SUB_SEC_TIME_ORIGINAL = 0x9291
+_EXIF_TYPE_ASCII = 2
+_EXIF_TYPE_SHORT = 3
+_EXIF_TYPE_LONG = 4
+_EXIF_TYPE_IFD = 13
+_EXIF_MAX_IFD_ENTRIES = 512
+_EXIF_DATE_TIME_RE = re.compile(r"^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})\Z")
+_EXIF_SUB_SEC_RE = re.compile(r"^\d+\Z")
+_EXIF_OFFSET_RE = re.compile(r"^([+-])(\d{2}):(\d{2})\Z")
+
+
+def _is_ignored_archive_metadata(name: str) -> bool:
+    for seg in name.split("/"):
+        if not seg:
+            continue
+        low = seg.lower()
+        if low in {"__macosx", ".ds_store", "thumbs.db"} or seg.startswith("._"):
+            return True
+    return False
+
+
+def _check_unsafe_archive_path(raw_name: str) -> str | None:
+    if not raw_name or not isinstance(raw_name, str):
+        return "Archive entry has an empty name"
+    if _ZIP_CONTROL_CHAR_RE.search(raw_name):
+        return f'Archive entry "{raw_name}" contains control or NUL characters'
+    if "\\" in raw_name:
+        return f'Archive entry "{raw_name}" contains Windows backslash separators'
+    if raw_name.startswith("/"):
+        return f'Archive entry "{raw_name}" uses an absolute path'
+    if _ZIP_WINDOWS_DRIVE_RE.match(raw_name):
+        return f'Archive entry "{raw_name}" contains a drive prefix'
+    stripped = raw_name[:-1] if raw_name.endswith("/") else raw_name
+    if not stripped:
+        return "Archive entry resolves to an empty path"
+    for part in stripped.split("/"):
+        if part in {"", ".", ".."}:
+            return f'Archive entry "{raw_name}" contains unsafe path traversal segment'
+    return None
+
+
+def _inspect_extra_infozip_unicode_paths(
+    buf: memoryview, extra_start: int, extra_len: int, expected_name: str
+) -> dict[str, Any] | None:
+    ex = extra_start
+    extra_end = extra_start + extra_len
+    while ex + 4 <= extra_end:
+        header_id, data_size = struct.unpack_from("<HH", buf, ex)
+        data_pos = ex + 4
+        if data_pos + data_size > extra_end:
+            return {"code": "ZIP_INVALID", "message": "Truncated extra field block"}
+        if header_id == _ZIP_EXTRA_INFOZIP_UNICODE_PATH:
+            if data_size < 5:
+                return {"code": "ZIP_INVALID", "message": "Truncated Info-ZIP Unicode Path extra field"}
+            uni_path = bytes(buf[data_pos + 5 : data_pos + data_size]).decode("utf-8", errors="replace")
+            uni_err = _check_unsafe_archive_path(uni_path)
+            if uni_err or uni_path != expected_name:
+                return {
+                    "code": "ZIP_UNSAFE_PATH",
+                    "message": uni_err or f'Info-ZIP Unicode Path extra field ("{uni_path}") disagrees with entry name ("{expected_name}")',
+                    "unicode_path": uni_path,
+                }
+        ex = data_pos + data_size
+    if ex != extra_end:
+        return {"code": "ZIP_INVALID", "message": "Trailing unparsed bytes in ZIP extra field"}
+    return None
+
+
+def _detect_single_wrapper_folder(names: list[str], known_root_dirs: set[str] | None) -> str | None:
+    if not names:
+        return None
+    candidate: str | None = None
+    for name in names:
+        slash = name.find("/")
+        if slash <= 0:
+            return None
+        top = name[:slash]
+        if known_root_dirs and top in known_root_dirs:
+            return None
+        if candidate is None:
+            candidate = top
+        elif candidate != top:
+            return None
+    return candidate
+
+
+def inspect_safe_zip_archive(
+    data: bytes | bytearray | memoryview,
+    *,
+    max_entries: int | None = None,
+    max_entry_uncompressed_bytes: int | None = None,
+    max_total_uncompressed_bytes: int | None = None,
+    max_compression_ratio: float | None = None,
+    compression_ratio_min_bytes: int | None = None,
+    allowed_compression_methods: Iterable[int] | None = None,
+    ignore_metadata_files: bool = True,
+    strip_wrapper_folder: bool = True,
+    known_root_dirs: Iterable[str] | None = None,
+    tool: str = "upload.zip",
+) -> dict[str, Any]:
+    """
+    Inspect a ZIP archive purely from its End-of-Central-Directory and Central Directory
+    headers without inflating any payload (`INV-LEGO-18`, `INV-LEGO-20`).
+    """
+    safe_tool = tool.strip() if isinstance(tool, str) and tool.strip() else "upload.zip"
+    def _finite_nonneg_int(val: Any, default: int) -> int:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+            return int(val)
+        return default
+
+    eff_max_entries = (
+        max_entries
+        if isinstance(max_entries, int) and not isinstance(max_entries, bool) and max_entries >= 0
+        else int(DEFAULT_SAFE_ZIP_LIMITS["max_entries"])
+    )
+    eff_max_entry_bytes = _finite_nonneg_int(
+        max_entry_uncompressed_bytes, int(DEFAULT_SAFE_ZIP_LIMITS["max_entry_uncompressed_bytes"])
+    )
+    eff_max_total_bytes = _finite_nonneg_int(
+        max_total_uncompressed_bytes, int(DEFAULT_SAFE_ZIP_LIMITS["max_total_uncompressed_bytes"])
+    )
+    eff_max_ratio = (
+        float(max_compression_ratio)
+        if isinstance(max_compression_ratio, (int, float))
+        and not isinstance(max_compression_ratio, bool)
+        and math.isfinite(max_compression_ratio)
+        and max_compression_ratio > 0
+        else float(DEFAULT_SAFE_ZIP_LIMITS["max_compression_ratio"])
+    )
+    eff_ratio_min_bytes = _finite_nonneg_int(
+        compression_ratio_min_bytes, int(DEFAULT_SAFE_ZIP_LIMITS["compression_ratio_min_bytes"])
+    )
+    allowed_methods = (
+        {m for m in allowed_compression_methods if isinstance(m, int) and not isinstance(m, bool) and m >= 0}
+        if allowed_compression_methods is not None
+        else set(DEFAULT_SAFE_ZIP_LIMITS["allowed_compression_methods"])
+    )
+    ignore_meta = ignore_metadata_files is not False
+    strip_wrapper = strip_wrapper_folder is not False
+    root_dir_set = {str(d) for d in known_root_dirs} if known_root_dirs is not None else None
+
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 22:
+        return error_envelope(
+            "ZIP_INVALID",
+            "Buffer is too small to contain a valid ZIP End-of-Central-Directory record",
+            {"issues": [{"code": "ZIP_INVALID", "message": "Buffer is smaller than 22 bytes"}]},
+            safe_tool,
+        )
+
+    buf = memoryview(data)
+    length = len(buf)
+    min_search = max(0, length - _ZIP_MAX_EOCD_SEARCH)
+    eocd_offset = -1
+    for pos in range(length - 22, min_search - 1, -1):
+        if struct.unpack_from("<I", buf, pos)[0] == _ZIP_EOCD_SIG:
+            comment_len = struct.unpack_from("<H", buf, pos + 20)[0]
+            if pos + 22 + comment_len == length:
+                eocd_offset = pos
+                break
+
+    if eocd_offset < 0:
+        return error_envelope(
+            "ZIP_INVALID",
+            "Could not locate ZIP End-of-Central-Directory signature",
+            {"issues": [{"code": "ZIP_INVALID", "message": "Missing ZIP EOCD signature"}]},
+            safe_tool,
+        )
+
+    total_entries = struct.unpack_from("<H", buf, eocd_offset + 10)[0]
+    cd_size = struct.unpack_from("<I", buf, eocd_offset + 12)[0]
+    cd_offset = struct.unpack_from("<I", buf, eocd_offset + 16)[0]
+    is_zip64 = False
+    cd_ceiling = eocd_offset
+
+    if total_entries == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+        locator_offset = eocd_offset - 20
+        if locator_offset < 0 or struct.unpack_from("<I", buf, locator_offset)[0] != _ZIP64_LOCATOR_SIG:
+            return error_envelope(
+                "ZIP_INVALID",
+                "Zip64 archive is missing Zip64 EOCD locator",
+                {"issues": [{"code": "ZIP_INVALID", "message": "Missing Zip64 EOCD locator"}]},
+                safe_tool,
+            )
+        z64_eocd_offset = struct.unpack_from("<Q", buf, locator_offset + 8)[0]
+        if z64_eocd_offset + 56 > locator_offset or struct.unpack_from("<I", buf, z64_eocd_offset)[0] != _ZIP64_EOCD_SIG:
+            return error_envelope(
+                "ZIP_INVALID",
+                "Zip64 EOCD record is truncated or has invalid signature",
+                {"issues": [{"code": "ZIP_INVALID", "message": "Invalid Zip64 EOCD record"}]},
+                safe_tool,
+            )
+        z64_entries = struct.unpack_from("<Q", buf, z64_eocd_offset + 32)[0]
+        z64_size = struct.unpack_from("<Q", buf, z64_eocd_offset + 40)[0]
+        z64_offset = struct.unpack_from("<Q", buf, z64_eocd_offset + 48)[0]
+        if z64_entries > _ZIP_MAX_SAFE_INT or z64_size > _ZIP_MAX_SAFE_INT or z64_offset > _ZIP_MAX_SAFE_INT:
+            return error_envelope(
+                "ZIP_INVALID",
+                "Zip64 header fields exceed safe integer bounds",
+                {"issues": [{"code": "ZIP_INVALID", "message": "Zip64 field overflow"}]},
+                safe_tool,
+            )
+        total_entries = z64_entries
+        cd_size = z64_size
+        cd_offset = z64_offset
+        is_zip64 = True
+        cd_ceiling = min(z64_eocd_offset, locator_offset)
+
+    if cd_offset + cd_size > cd_ceiling:
+        return error_envelope(
+            "ZIP_INVALID",
+            "ZIP Central Directory extends past End-of-Central-Directory record",
+            {"issues": [{"code": "ZIP_INVALID", "message": "Central Directory bounds out of range"}]},
+            safe_tool,
+        )
+
+    issues: list[dict[str, Any]] = []
+    if total_entries > eff_max_entries:
+        issues.append(
+            {
+                "code": "ZIP_TOO_MANY_ENTRIES",
+                "message": f"Archive declares {total_entries} entries, exceeding ceiling of {eff_max_entries}",
+                "details": {"total_entries": total_entries, "max_entries": eff_max_entries},
+            }
+        )
+        return error_envelope(
+            "ZIP_VALIDATION_FAILED",
+            f"ZIP archive failed safety inspection ({len(issues)} issue(s))",
+            {
+                "issues": issues,
+                "entries": [],
+                "skipped": [],
+                "wrapper_folder": None,
+                "is_zip64": is_zip64,
+                "total_entries": total_entries,
+                "total_compressed_bytes": 0,
+                "total_uncompressed_bytes": 0,
+            },
+            safe_tool,
+        )
+
+    raw_entries: list[dict[str, Any]] = []
+    cursor = cd_offset
+    cd_end = cd_offset + cd_size
+    total_compressed = 0
+    total_uncompressed = 0
+
+    for idx in range(total_entries):
+        if cursor + 46 > cd_end or struct.unpack_from("<I", buf, cursor)[0] != _ZIP_CD_SIG:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f"Corrupt or truncated Central Directory header at entry index {idx}",
+                    "details": {"entry_index": idx},
+                }
+            )
+            break
+
+        gp_flag = struct.unpack_from("<H", buf, cursor + 8)[0]
+        comp_method = struct.unpack_from("<H", buf, cursor + 10)[0]
+        comp_size = struct.unpack_from("<I", buf, cursor + 20)[0]
+        uncomp_size = struct.unpack_from("<I", buf, cursor + 24)[0]
+        fname_len = struct.unpack_from("<H", buf, cursor + 28)[0]
+        extra_len = struct.unpack_from("<H", buf, cursor + 30)[0]
+        comment_len = struct.unpack_from("<H", buf, cursor + 32)[0]
+        external_attr = struct.unpack_from("<I", buf, cursor + 38)[0]
+        local_offset = struct.unpack_from("<I", buf, cursor + 42)[0]
+
+        name_start = cursor + 46
+        extra_start = name_start + fname_len
+        next_cursor = extra_start + extra_len + comment_len
+        if next_cursor > cd_end:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f"Central Directory entry {idx} length exceeds directory bounds",
+                    "details": {"entry_index": idx},
+                }
+            )
+            break
+
+        cd_name_bytes = bytes(buf[name_start:extra_start])
+        name = cd_name_bytes.decode("utf-8", errors="replace")
+
+        need_z64 = uncomp_size == 0xFFFFFFFF or comp_size == 0xFFFFFFFF or local_offset == 0xFFFFFFFF
+        z64_seen = False
+        z64_resolved = not need_z64
+        unicode_issue: dict[str, Any] | None = None
+        extra_corrupt = False
+        ex = extra_start
+        extra_end = extra_start + extra_len
+        while ex + 4 <= extra_end:
+            header_id, data_size = struct.unpack_from("<HH", buf, ex)
+            data_pos = ex + 4
+            if data_pos + data_size > extra_end:
+                extra_corrupt = True
+                break
+            if header_id == 0x0001 and need_z64:
+                if z64_seen:
+                    extra_corrupt = True
+                    break
+                z64_seen = True
+                fpos = data_pos
+                ok_z64 = True
+                if uncomp_size == 0xFFFFFFFF:
+                    if fpos + 8 <= data_pos + data_size:
+                        v = struct.unpack_from("<Q", buf, fpos)[0]
+                        if v > _ZIP_MAX_SAFE_INT:
+                            ok_z64 = False
+                        else:
+                            uncomp_size = v
+                            fpos += 8
+                    else:
+                        ok_z64 = False
+                if ok_z64 and comp_size == 0xFFFFFFFF:
+                    if fpos + 8 <= data_pos + data_size:
+                        v = struct.unpack_from("<Q", buf, fpos)[0]
+                        if v > _ZIP_MAX_SAFE_INT:
+                            ok_z64 = False
+                        else:
+                            comp_size = v
+                            fpos += 8
+                    else:
+                        ok_z64 = False
+                if ok_z64 and local_offset == 0xFFFFFFFF:
+                    if fpos + 8 <= data_pos + data_size:
+                        v = struct.unpack_from("<Q", buf, fpos)[0]
+                        if v > _ZIP_MAX_SAFE_INT:
+                            ok_z64 = False
+                        else:
+                            local_offset = v
+                    else:
+                        ok_z64 = False
+                z64_resolved = ok_z64
+            elif header_id == _ZIP_EXTRA_INFOZIP_UNICODE_PATH:
+                if data_size < 5:
+                    extra_corrupt = True
+                    break
+                uni_path = bytes(buf[data_pos + 5 : data_pos + data_size]).decode("utf-8", errors="replace")
+                uni_err = _check_unsafe_archive_path(uni_path)
+                if unicode_issue is None and (uni_err or uni_path != name):
+                    unicode_issue = {
+                        "code": "ZIP_UNSAFE_PATH",
+                        "message": uni_err
+                        or f'Info-ZIP Unicode Path extra field ("{uni_path}") disagrees with Central Directory name ("{name}")',
+                        "details": {"entry": name, "unicode_path": uni_path},
+                    }
+            ex = data_pos + data_size
+        if ex != extra_end:
+            extra_corrupt = True
+
+        if extra_corrupt or not z64_resolved:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f"Invalid or unresolved Zip64/extra field at entry index {idx}",
+                    "details": {"entry_index": idx, "entry": name},
+                }
+            )
+            break
+
+        if unicode_issue is not None:
+            issues.append(unicode_issue)
+            cursor = next_cursor
+            continue
+
+        if local_offset < 0 or local_offset + 30 > cd_offset:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f'Local File Header offset ({local_offset}) out of bounds for "{name}"',
+                    "details": {"entry_index": idx, "entry": name, "local_header_offset": local_offset, "cd_offset": cd_offset},
+                }
+            )
+            cursor = next_cursor
+            continue
+
+        lfh_encrypted = False
+        if struct.unpack_from("<I", buf, local_offset)[0] != _ZIP_LFH_SIG:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f'Missing Local File Header signature at offset {local_offset} for "{name}"',
+                    "details": {"entry_index": idx, "entry": name, "local_header_offset": local_offset},
+                }
+            )
+            cursor = next_cursor
+            continue
+        lfh_gp_flag = struct.unpack_from("<H", buf, local_offset + 6)[0]
+        lfh_method = struct.unpack_from("<H", buf, local_offset + 8)[0]
+        lfh_comp_size = struct.unpack_from("<I", buf, local_offset + 18)[0]
+        lfh_uncomp_size = struct.unpack_from("<I", buf, local_offset + 22)[0]
+        lfh_name_len = struct.unpack_from("<H", buf, local_offset + 26)[0]
+        lfh_extra_len = struct.unpack_from("<H", buf, local_offset + 28)[0]
+        if local_offset + 30 + lfh_name_len + lfh_extra_len > cd_offset:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f'Local File Header extends past Central Directory for "{name}"',
+                    "details": {"entry_index": idx, "entry": name, "local_header_offset": local_offset},
+                }
+            )
+            cursor = next_cursor
+            continue
+        lfh_encrypted = (lfh_gp_flag & 0x01) != 0 or (lfh_gp_flag & 0x40) != 0
+        lfh_name_bytes = bytes(buf[local_offset + 30 : local_offset + 30 + lfh_name_len])
+        if lfh_name_bytes != cd_name_bytes:
+            lfh_name = lfh_name_bytes.decode("utf-8", errors="replace")
+            issues.append(
+                {
+                    "code": "ZIP_UNSAFE_PATH",
+                    "message": f'Local File Header name ("{lfh_name}") disagrees with Central Directory name ("{name}")',
+                    "details": {"entry": name, "lfh_name": lfh_name},
+                }
+            )
+            cursor = next_cursor
+            continue
+        if lfh_method != comp_method:
+            issues.append(
+                {
+                    "code": "ZIP_INVALID",
+                    "message": f'Local File Header compression method ({lfh_method}) disagrees with Central Directory ({comp_method}) for "{name}"',
+                    "details": {"entry": name, "lfh_method": lfh_method, "compression_method": comp_method},
+                }
+            )
+            cursor = next_cursor
+            continue
+        if (lfh_gp_flag & 0x08) == 0 and not need_z64:
+            if lfh_comp_size != comp_size or lfh_uncomp_size != uncomp_size:
+                issues.append(
+                    {
+                        "code": "ZIP_INVALID",
+                        "message": f'Local File Header sizes disagree with Central Directory for "{name}"',
+                        "details": {"entry": name, "lfh_comp_size": lfh_comp_size, "lfh_uncomp_size": lfh_uncomp_size},
+                    }
+                )
+                cursor = next_cursor
+                continue
+        lfh_extra_err = _inspect_extra_infozip_unicode_paths(
+            buf, local_offset + 30 + lfh_name_len, lfh_extra_len, name
+        )
+        if lfh_extra_err is not None:
+            issues.append(
+                {
+                    "code": lfh_extra_err["code"],
+                    "message": lfh_extra_err["message"],
+                    "details": {
+                        "entry": name,
+                        **({"unicode_path": lfh_extra_err["unicode_path"]} if "unicode_path" in lfh_extra_err else {}),
+                    },
+                }
+            )
+            cursor = next_cursor
+            continue
+
+        unix_mode = external_attr >> 16
+        is_symlink = (unix_mode & _ZIP_UNIX_FILE_TYPE_MASK) == _ZIP_UNIX_SYMLINK_MODE
+        is_directory = name.endswith("/")
+        is_encrypted = (gp_flag & 0x01) != 0 or (gp_flag & 0x40) != 0 or lfh_encrypted
+
+        raw_entries.append(
+            {
+                "name": name,
+                "compressed_size": comp_size,
+                "uncompressed_size": uncomp_size,
+                "compression_method": comp_method,
+                "local_header_offset": local_offset,
+                "is_directory": is_directory,
+                "is_symlink": is_symlink,
+                "is_encrypted": is_encrypted,
+            }
+        )
+        total_compressed += comp_size
+        total_uncompressed += uncomp_size
+        cursor = next_cursor
+
+    if total_uncompressed > eff_max_total_bytes:
+        issues.append(
+            {
+                "code": "ZIP_TOO_LARGE",
+                "message": f"Archive uncompressed total ({total_uncompressed} bytes) exceeds limit ({eff_max_total_bytes} bytes)",
+                "details": {
+                    "total_uncompressed_bytes": total_uncompressed,
+                    "max_total_uncompressed_bytes": eff_max_total_bytes,
+                },
+            }
+        )
+
+    if total_uncompressed >= eff_ratio_min_bytes and length > 0:
+        archive_ratio = total_uncompressed / length
+        if archive_ratio > eff_max_ratio:
+            issues.append(
+                {
+                    "code": "ZIP_COMPRESSION_RATIO",
+                    "message": f"Archive overall compression ratio ({archive_ratio:.1f}x > {eff_max_ratio:g}x) exceeds safety ceiling",
+                    "details": {
+                        "archive_bytes": length,
+                        "total_uncompressed_bytes": total_uncompressed,
+                        "ratio": round(archive_ratio, 2),
+                        "max_compression_ratio": eff_max_ratio,
+                    },
+                }
+            )
+
+    valid_files: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for entry in raw_entries:
+        name = entry["name"]
+        if entry["is_directory"]:
+            dir_err = _check_unsafe_archive_path(name)
+            if dir_err:
+                issues.append({"code": "ZIP_UNSAFE_PATH", "message": dir_err, "details": {"entry": name}})
+            continue
+
+        if entry["is_encrypted"]:
+            issues.append({"code": "ZIP_ENCRYPTED", "message": f'Archive entry "{name}" is encrypted', "details": {"entry": name}})
+            continue
+
+        if entry["is_symlink"]:
+            issues.append({"code": "ZIP_SYMLINK", "message": f'Archive entry "{name}" is a symbolic link', "details": {"entry": name}})
+            continue
+
+        path_err = _check_unsafe_archive_path(name)
+        if path_err:
+            issues.append({"code": "ZIP_UNSAFE_PATH", "message": path_err, "details": {"entry": name}})
+            continue
+
+        if entry["compression_method"] not in allowed_methods:
+            issues.append(
+                {
+                    "code": "ZIP_UNSUPPORTED_COMPRESSION",
+                    "message": f'Archive entry "{name}" uses unsupported compression method {entry["compression_method"]}',
+                    "details": {"entry": name, "compression_method": entry["compression_method"]},
+                }
+            )
+            continue
+
+        if entry["uncompressed_size"] > eff_max_entry_bytes:
+            issues.append(
+                {
+                    "code": "ZIP_ENTRY_TOO_LARGE",
+                    "message": f'Archive entry "{name}" ({entry["uncompressed_size"]} bytes) exceeds max entry size ({eff_max_entry_bytes} bytes)',
+                    "details": {
+                        "entry": name,
+                        "uncompressed_size": entry["uncompressed_size"],
+                        "max_entry_uncompressed_bytes": eff_max_entry_bytes,
+                    },
+                }
+            )
+            continue
+
+        if entry["uncompressed_size"] >= eff_ratio_min_bytes:
+            ratio = float("inf") if entry["compressed_size"] == 0 else entry["uncompressed_size"] / entry["compressed_size"]
+            if ratio > eff_max_ratio:
+                ratio_str = "Infinity" if ratio == float("inf") else f"{ratio:.1f}"
+                issues.append(
+                    {
+                        "code": "ZIP_COMPRESSION_RATIO",
+                        "message": f'Archive entry "{name}" exceeds max compression ratio ({ratio_str}x > {eff_max_ratio:g}x)',
+                        "details": {
+                            "entry": name,
+                            "compressed_size": entry["compressed_size"],
+                            "uncompressed_size": entry["uncompressed_size"],
+                            "ratio": round(ratio, 2) if ratio != float("inf") else None,
+                            "max_compression_ratio": eff_max_ratio,
+                        },
+                    }
+                )
+                continue
+
+        if ignore_meta and _is_ignored_archive_metadata(name):
+            skipped.append({"name": name, "reason": "ignored_metadata"})
+            continue
+
+        valid_files.append(entry)
+
+    wrapper_folder = (
+        _detect_single_wrapper_folder([e["name"] for e in valid_files], root_dir_set)
+        if strip_wrapper
+        else None
+    )
+    prefix = f"{wrapper_folder}/" if wrapper_folder else ""
+    seen_folded: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    for entry in valid_files:
+        norm_path = entry["name"][len(prefix) :] if prefix and entry["name"].startswith(prefix) else entry["name"]
+        folded = unicodedata.normalize("NFC", norm_path).lower()
+        if folded in seen_folded:
+            issues.append(
+                {
+                    "code": "ZIP_DUPLICATE_ENTRY",
+                    "message": f'Duplicate archive entry path "{norm_path}" (case-insensitive collision)',
+                    "details": {"entry": entry["name"], "normalized_path": norm_path},
+                }
+            )
+            continue
+        seen_folded.add(folded)
+        entries.append({**entry, "normalized_path": norm_path})
+
+    payload = {
+        "issues": issues,
+        "entries": entries,
+        "skipped": skipped,
+        "wrapper_folder": wrapper_folder,
+        "is_zip64": is_zip64,
+        "total_entries": total_entries,
+        "total_compressed_bytes": total_compressed,
+        "total_uncompressed_bytes": total_uncompressed,
+    }
+    if issues:
+        return error_envelope(
+            "ZIP_VALIDATION_FAILED",
+            f"ZIP archive failed safety inspection ({len(issues)} issue(s))",
+            payload,
+            safe_tool,
+        )
+    return ok_envelope(
+        safe_tool,
+        f"Verified safe ZIP archive with {len(entries)} file(s)",
+        payload,
+    )
+
+
+def _parse_exif_ifd_entries(
+    buf: memoryview, tiff_start: int, tiff_end: int, ifd_offset: int, endian: str
+) -> list[tuple[int, int, int, int]]:
+    abs_ifd = tiff_start + ifd_offset
+    if abs_ifd < tiff_start or abs_ifd + 2 > tiff_end:
+        return []
+    count = min(struct.unpack_from(f"{endian}H", buf, abs_ifd)[0], _EXIF_MAX_IFD_ENTRIES)
+    entries: list[tuple[int, int, int, int]] = []
+    for i in range(count):
+        pos = abs_ifd + 2 + i * 12
+        if pos + 12 > tiff_end:
+            break
+        tag, ftype, val_count = struct.unpack_from(f"{endian}HHI", buf, pos)
+        entries.append((tag, ftype, val_count, pos + 8))
+    return entries
+
+
+def _read_exif_ifd_ascii(
+    buf: memoryview, tiff_start: int, tiff_end: int, ftype: int, val_count: int, val_field_offset: int, endian: str
+) -> str | None:
+    if ftype != _EXIF_TYPE_ASCII or val_count <= 0 or val_count > 256:
+        return None
+    if val_count <= 4:
+        start = val_field_offset
+    else:
+        rel_off = struct.unpack_from(f"{endian}I", buf, val_field_offset)[0]
+        start = tiff_start + rel_off
+    if start < tiff_start or start + val_count > tiff_end:
+        return None
+    raw = bytes(buf[start : start + val_count]).rstrip(b"\x00")
+    return raw.decode("utf-8", errors="replace").strip()
+
+
+def _compute_capture_exif_timestamp(
+    dt_orig: str | None, sub_sec: str | None, off_orig: str | None
+) -> float | None:
+    dt_m = _EXIF_DATE_TIME_RE.match(dt_orig or "")
+    sub = (sub_sec or "").strip()
+    off_m = _EXIF_OFFSET_RE.match(off_orig or "")
+    if not dt_m or not _EXIF_SUB_SEC_RE.match(sub) or not off_m:
+        return None
+    year, month, day, hour, minute, second = (int(dt_m.group(i)) for i in range(1, 7))
+    if not (100 <= year <= 9999 and 1 <= month <= 12 and 1 <= day <= 31 and hour <= 23 and minute <= 59 and second <= 59):
+        return None
+    if day > calendar.monthrange(year, month)[1]:
+        return None
+    offset_hours = int(off_m.group(2))
+    offset_mins = int(off_m.group(3))
+    if offset_hours > 14 or offset_mins > 59:
+        return None
+    offset_sign = -1 if off_m.group(1) == "-" else 1
+    total_offset_secs = offset_sign * (offset_hours * 60 + offset_mins) * 60
+    epoch_secs = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+    return float(epoch_secs - total_offset_secs) + float(f"0.{sub}")
+
+
+def read_jpeg_capture_exif(
+    data: bytes | bytearray | memoryview,
+    *,
+    max_head_bytes: int | None = CAPTURE_EXIF_HEAD_BYTES,
+) -> dict[str, Any]:
+    """
+    Pure stdlib binary JPEG APP1/TIFF EXIF reader for capture-time tags (`DateTimeOriginal`,
+    `SubSecTimeOriginal`, `OffsetTimeOriginal`) and `Orientation` within the first `64 KiB`.
+    """
+    empty: dict[str, Any] = {
+        "has_exif": False,
+        "orientation": None,
+        "date_time_original": None,
+        "sub_sec_time_original": None,
+        "offset_time_original": None,
+        "capture_timestamp_seconds": None,
+    }
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 4:
+        return empty
+    eff_head = (
+        max_head_bytes
+        if isinstance(max_head_bytes, int) and not isinstance(max_head_bytes, bool) and max_head_bytes > 0
+        else CAPTURE_EXIF_HEAD_BYTES
+    )
+    head_len = min(len(data), eff_head)
+    buf = memoryview(data)[:head_len]
+    if buf[0] != 0xFF or buf[1] != 0xD8:
+        return empty
+
+    pos = 2
+    while pos + 4 <= head_len:
+        if buf[pos] != 0xFF:
+            break
+        while pos < head_len and buf[pos] == 0xFF:
+            pos += 1
+        if pos >= head_len:
+            break
+        marker = buf[pos]
+        pos += 1
+        if marker in (0x00, 0xDA, 0xD9):
+            break
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > head_len:
+            break
+        seg_len = struct.unpack_from(">H", buf, pos)[0]
+        if seg_len < 2 or pos + seg_len > head_len:
+            break
+
+        if marker == 0xE1 and seg_len >= 16:
+            payload_start = pos + 2
+            payload_end = pos + seg_len
+            if bytes(buf[payload_start : payload_start + 6]) == b"Exif\x00\x00":
+                tiff_start = payload_start + 6
+                bo = bytes(buf[tiff_start : tiff_start + 2])
+                if bo == b"II":
+                    endian = "<"
+                elif bo == b"MM":
+                    endian = ">"
+                else:
+                    pos += seg_len
+                    continue
+                if struct.unpack_from(f"{endian}H", buf, tiff_start + 2)[0] != 42:
+                    pos += seg_len
+                    continue
+                ifd0_off = struct.unpack_from(f"{endian}I", buf, tiff_start + 4)[0]
+                ifd0 = _parse_exif_ifd_entries(buf, tiff_start, payload_end, ifd0_off, endian)
+
+                orientation: int | None = None
+                exif_ifd_off: int | None = None
+                for tag, ftype, vcount, voff in ifd0:
+                    if tag == _EXIF_TAG_ORIENTATION and ftype == _EXIF_TYPE_SHORT and vcount == 1:
+                        orientation = struct.unpack_from(f"{endian}H", buf, voff)[0]
+                    elif tag == _EXIF_TAG_IFD_POINTER and ftype in (_EXIF_TYPE_LONG, _EXIF_TYPE_IFD) and vcount == 1:
+                        exif_ifd_off = struct.unpack_from(f"{endian}I", buf, voff)[0]
+
+                dt_orig: str | None = None
+                sub_sec: str | None = None
+                off_orig: str | None = None
+                if exif_ifd_off is not None:
+                    exif_ifd = _parse_exif_ifd_entries(buf, tiff_start, payload_end, exif_ifd_off, endian)
+                    for tag, ftype, vcount, voff in exif_ifd:
+                        if tag == _EXIF_TAG_DATE_TIME_ORIGINAL:
+                            dt_orig = _read_exif_ifd_ascii(buf, tiff_start, payload_end, ftype, vcount, voff, endian)
+                        elif tag == _EXIF_TAG_SUB_SEC_TIME_ORIGINAL:
+                            sub_sec = _read_exif_ifd_ascii(buf, tiff_start, payload_end, ftype, vcount, voff, endian)
+                        elif tag == _EXIF_TAG_OFFSET_TIME_ORIGINAL:
+                            off_orig = _read_exif_ifd_ascii(buf, tiff_start, payload_end, ftype, vcount, voff, endian)
+
+                return {
+                    "has_exif": True,
+                    "orientation": orientation,
+                    "date_time_original": dt_orig,
+                    "sub_sec_time_original": sub_sec,
+                    "offset_time_original": off_orig,
+                    "capture_timestamp_seconds": _compute_capture_exif_timestamp(dt_orig, sub_sec, off_orig),
+                }
+
+        pos += seg_len
+
+    return empty

@@ -2346,3 +2346,282 @@ export interface DeterministicStepMeter {
 export declare function createDeterministicStepMeter(
     options?: DeterministicStepMeterOptions | null
 ): DeterministicStepMeter;
+
+export type Matrix4x4RowMajor = readonly [
+    readonly [number, number, number, number],
+    readonly [number, number, number, number],
+    readonly [number, number, number, number],
+    readonly [number, number, number, number]
+];
+
+export type Vec3Tuple = readonly [number, number, number];
+
+export interface SpatialCaptureDefaults {
+    readonly settleSeconds: number;
+    readonly maxFrameGapSeconds: number;
+    readonly maxLinearSpeedMps: number;
+    readonly maxAngularSpeedDps: number;
+    readonly minSampleIntervalSeconds: number;
+    readonly minTranslationDeltaM: number;
+    readonly minRotationDeltaDeg: number;
+    readonly heartbeatIntervalSeconds: number;
+    readonly heartbeatMinTranslationDeltaM: number;
+    readonly heartbeatMinRotationDeltaDeg: number;
+    readonly maxFrames: number;
+    readonly nominalSceneDepthM: number;
+    readonly coachBlurPx: number;
+    readonly dropBlurPx: number;
+    readonly orthonormalTolerance: number;
+    readonly finalRowTolerance: number;
+}
+
+export declare const SPATIAL_CAPTURE_DEFAULTS: SpatialCaptureDefaults;
+
+export type InputSuitabilityIssueCode =
+    | 'extreme_viewpoint'
+    | 'watermark_or_label'
+    | 'tight_space'
+    | 'low_quality'
+    | 'non_scene'
+    | 'people_present'
+    | 'other';
+
+export declare const INPUT_SUITABILITY_ISSUE_CODES: readonly InputSuitabilityIssueCode[];
+
+export interface PinholeIntrinsics {
+    fxPx?: number;
+    fyPx?: number;
+    cxPx?: number;
+    cyPx?: number;
+    fx_px?: number;
+    fy_px?: number;
+    cx_px?: number;
+    cy_px?: number;
+}
+
+export interface ProjectedWorldPixelResult {
+    inFront: boolean;
+    cameraPoint: [number, number, number];
+    pixel: [number, number] | null;
+}
+
+export interface CameraTrajectoryIssue {
+    code: string;
+    message: string;
+    frameIndex: number;
+}
+
+export interface ValidateCameraTrajectoryOptions {
+    expectedCount?: number;
+    timestampsSeconds?: readonly number[];
+    orthonormalTolerance?: number;
+    finalRowTolerance?: number;
+    maxIssuesPerCode?: number;
+    maxLinearSpeedMps?: number;
+    maxAngularSpeedDps?: number;
+    poseConvention?: 'camera_from_world' | 'world_from_camera';
+}
+
+export interface ValidateCameraTrajectoryResult {
+    ok: boolean;
+    frameCount: number;
+    issues: CameraTrajectoryIssue[];
+}
+
+export interface MotionBlurEstimateParams {
+    fxPx?: number;
+    fx_px?: number;
+    angularSpeedRadS?: number;
+    angular_speed_rad_s?: number;
+    lateralSpeedMS?: number;
+    lateral_speed_m_s?: number;
+    exposureSeconds?: number;
+    exposure_s?: number;
+    sceneDepthM?: number;
+    scene_depth_m?: number;
+    coachThresholdPx?: number;
+    dropThresholdPx?: number;
+}
+
+export interface MotionBlurEstimateResult {
+    blurPx: number;
+    rotationalBlurPx: number;
+    translationalBlurPx: number;
+    shouldCoach: boolean;
+    shouldDrop: boolean;
+}
+
+export interface TrackingSettleGatePolicy {
+    settleSeconds?: number;
+    maxFrameGapSeconds?: number;
+    maxLinearSpeedMps?: number;
+    maxAngularSpeedDps?: number;
+}
+
+export interface TrackingSettleFrameInput {
+    timestampS?: number;
+    timestamp?: number;
+    trackingNormal: boolean;
+    position?: Vec3Tuple | null;
+    rotationMatrix?: readonly (readonly number[])[] | null;
+}
+
+export interface TrackingSettleObservation {
+    settled: boolean;
+    reason: string;
+    continuousNormalSeconds: number;
+    linearSpeedMps: number;
+    angularSpeedDps: number;
+}
+
+export interface TrackingSettleGate {
+    observe: (frame: TrackingSettleFrameInput) => TrackingSettleObservation;
+    reset: () => void;
+    snapshot: () => {
+        normalStartTs: number | null;
+        lastTs: number | null;
+        discontinuityCount: number;
+        settleSeconds: number;
+        maxFrameGapSeconds: number;
+        maxLinearSpeedMps: number;
+        maxAngularSpeedDps: number;
+    };
+}
+
+export interface ContinuousScanSamplerPolicy {
+    minSampleIntervalSeconds?: number;
+    minTranslationDeltaM?: number;
+    minRotationDeltaDeg?: number;
+    heartbeatIntervalSeconds?: number;
+    heartbeatMinTranslationDeltaM?: number;
+    heartbeatMinRotationDeltaDeg?: number;
+    maxFrames?: number;
+}
+
+export interface ContinuousScanCandidate {
+    timestampS?: number;
+    timestamp?: number;
+    trackingNormal?: boolean;
+    position: Vec3Tuple;
+    forwardVector?: Vec3Tuple;
+    rotationMatrix?: readonly (readonly number[])[] | null;
+}
+
+export interface ContinuousScanDecision {
+    accept: boolean;
+    reason: string;
+    poseDeltaM: number;
+    poseDeltaDeg: number;
+    frameCount: number;
+    totalFrames: number;
+    atLimit: boolean;
+    approachingLimit: boolean;
+}
+
+export interface ContinuousScanSamplerStats {
+    frameCount: number;
+    priorFrameCount: number;
+    totalFrames: number;
+    maxFrames: number;
+    pathLengthM: number;
+    durationSeconds: number;
+}
+
+export interface ContinuousScanSampler {
+    evaluate: (candidate: ContinuousScanCandidate) => ContinuousScanDecision;
+    reset: (priorCount?: number) => void;
+    getStats: () => ContinuousScanSamplerStats;
+}
+
+export interface InputSuitabilityIssue {
+    code: InputSuitabilityIssueCode;
+    severity: 'error' | 'warning';
+    message: string;
+}
+
+export interface InputSuitabilityFixOption {
+    id: string;
+    issueCode: InputSuitabilityIssueCode;
+    label: string;
+    description: string;
+}
+
+export interface InputSuitabilitySignals {
+    inputKind?: 'image' | 'panorama' | 'text' | string;
+    input_kind?: string;
+    extremeViewpoint?: boolean;
+    hasWatermarkOrLabel?: boolean;
+    isTightSpace?: boolean;
+    lowQuality?: boolean;
+    blurPx?: number;
+    isNonScene?: boolean;
+    peoplePresent?: boolean;
+    extraIssues?: ReadonlyArray<{ code?: string; severity?: 'error' | 'warning'; message?: string }>;
+}
+
+export interface InputSuitabilityPolicy {
+    skip?: boolean;
+    errorOnFail?: boolean;
+    error_on_fail?: boolean;
+    maxBlurPx?: number;
+}
+
+export interface InputSuitabilityResult {
+    ok: boolean;
+    statusCode: 200 | 422;
+    code: 'VALIDATION_FAILED' | null;
+    skipped: boolean;
+    mode: 'skip' | 'advisory' | 'strict';
+    passed: boolean;
+    issues: InputSuitabilityIssue[];
+    warnings: InputSuitabilityIssue[];
+    fixOptions: InputSuitabilityFixOption[];
+}
+
+export declare function arkitWorldFromCameraToOpenCv(
+    arkitWorldFromCamera: Matrix4x4RowMajor
+): [
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number]
+];
+
+export declare function openCvPointToYUpWorld(point3: Vec3Tuple): [number, number, number];
+
+export declare function openCvCameraFromWorldToYUpViewer(
+    cameraFromSplat: Matrix4x4RowMajor
+): [
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number]
+];
+
+export declare function projectWorldPointToPixel(
+    pointWorld: Vec3Tuple,
+    cameraFromWorld: Matrix4x4RowMajor,
+    intrinsics: PinholeIntrinsics
+): ProjectedWorldPixelResult;
+
+export declare function validateCameraTrajectory(
+    matrices: ReadonlyArray<Matrix4x4RowMajor>,
+    options?: ValidateCameraTrajectoryOptions | null
+): ValidateCameraTrajectoryResult;
+
+export declare function estimateMotionBlurPixels(
+    params: MotionBlurEstimateParams
+): MotionBlurEstimateResult;
+
+export declare function createTrackingSettleGate(
+    policy?: TrackingSettleGatePolicy | null
+): TrackingSettleGate;
+
+export declare function createContinuousScanSampler(
+    policy?: ContinuousScanSamplerPolicy | null
+): ContinuousScanSampler;
+
+export declare function evaluateInputSuitabilityGate(
+    signals?: InputSuitabilitySignals | null,
+    policy?: InputSuitabilityPolicy | null
+): InputSuitabilityResult;

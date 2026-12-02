@@ -404,6 +404,7 @@ export {
     validateOutboundUrl,
     safeFetch,
     createRateLimiter,
+    createTieredRateLimiter,
     DEFAULT_SCRUB_MARKERS,
     scrubSensitiveText,
     scrubSensitiveData,
@@ -447,7 +448,11 @@ export {
     sanitizeUploadFilename,
     sniffMimeMagic,
     verifyUploadMime,
-    parseBoundedMultipart
+    parseBoundedMultipart,
+    DEFAULT_SAFE_ZIP_LIMITS,
+    CAPTURE_EXIF_HEAD_BYTES,
+    inspectSafeZipArchive,
+    readJpegCaptureExif
 } from './upload.js';
 
 // Lego Multi-Tier LLM Cascade, Single-Flight Circuit Breaker & Burst Probe (@krusch/toolkit/cascade)
@@ -539,7 +544,18 @@ export {
     BATCH_RENDER_GATE_CODES,
     VALID_BATCH_RENDER_GATES,
     validateRenderBatchDryRun,
-    createPilotSpendBatchGate
+    createPilotSpendBatchGate,
+    SPATIAL_CAPTURE_DEFAULTS,
+    INPUT_SUITABILITY_ISSUE_CODES,
+    arkitWorldFromCameraToOpenCv,
+    openCvPointToYUpWorld,
+    openCvCameraFromWorldToYUpViewer,
+    projectWorldPointToPixel,
+    validateCameraTrajectory,
+    estimateMotionBlurPixels,
+    createTrackingSettleGate,
+    createContinuousScanSampler,
+    evaluateInputSuitabilityGate
 } from './grounded-harness.js';
 
 // Shrink-Only Import-Layer & Runtime Cycle Ratchet (@krusch/toolkit/ast)

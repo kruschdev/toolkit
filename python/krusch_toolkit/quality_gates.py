@@ -70,6 +70,20 @@ __all__ = [
     "validate_render_batch_dry_run",
     "PilotSpendBatchGate",
     "create_pilot_spend_batch_gate",
+    # Spatial capture geometry, settle gate, motion blur, sampler & suitability gate
+    "SPATIAL_CAPTURE_DEFAULTS",
+    "INPUT_SUITABILITY_ISSUE_CODES",
+    "arkit_world_from_camera_to_opencv",
+    "opencv_point_to_y_up_world",
+    "opencv_camera_from_world_to_y_up_viewer",
+    "project_world_point_to_pixel",
+    "validate_camera_trajectory",
+    "estimate_motion_blur_pixels",
+    "TrackingSettleGate",
+    "create_tracking_settle_gate",
+    "ContinuousScanSampler",
+    "create_continuous_scan_sampler",
+    "evaluate_input_suitability_gate",
 ]
 
 _REGEX_PREFIX_KEYWORDS = frozenset(
@@ -7879,3 +7893,896 @@ def create_pilot_spend_batch_gate(
 ) -> PilotSpendBatchGate:
     """Factory creating a validated `PilotSpendBatchGate` instance."""
     return PilotSpendBatchGate(options)
+
+
+# ---------------------------------------------------------------------------
+# Spatial Capture Geometry, Settle Gate, Motion-Blur, Keyframe Sampler &
+# Tri-State Input Suitability Gate
+# ---------------------------------------------------------------------------
+
+SPATIAL_CAPTURE_DEFAULTS: MappingProxyType[str, float | int] = MappingProxyType(
+    {
+        "settle_seconds": 0.5,
+        "max_frame_gap_seconds": 0.5,
+        "max_linear_speed_mps": 5.0,
+        "max_angular_speed_dps": 720.0,
+        "min_sample_interval_seconds": 0.12,
+        "min_translation_delta_m": 0.07,
+        "min_rotation_delta_deg": 10.0,
+        "heartbeat_interval_seconds": 0.35,
+        "heartbeat_min_translation_delta_m": 0.01,
+        "heartbeat_min_rotation_delta_deg": 1.5,
+        "max_frames": 5000,
+        "nominal_scene_depth_m": 2.0,
+        "coach_blur_px": 24.0,
+        "drop_blur_px": 64.0,
+        "orthonormal_tolerance": 1e-4,
+        "final_row_tolerance": 1e-6,
+    }
+)
+
+INPUT_SUITABILITY_ISSUE_CODES: tuple[str, ...] = (
+    "extreme_viewpoint",
+    "watermark_or_label",
+    "tight_space",
+    "low_quality",
+    "non_scene",
+    "people_present",
+    "other",
+)
+
+_SUITABILITY_FIX_CATALOG: MappingProxyType[str, MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "extreme_viewpoint": MappingProxyType(
+            {
+                "id": "enable_panorama_mode",
+                "issue_code": "extreme_viewpoint",
+                "label": "Level camera or mark as 360 panorama",
+                "description": "Re-capture with a level horizon or submit as a 2:1 equirectangular panorama.",
+            }
+        ),
+        "watermark_or_label": MappingProxyType(
+            {
+                "id": "remove_text_overlays",
+                "issue_code": "watermark_or_label",
+                "label": "Remove watermarks and overlays",
+                "description": "Crop or inpaint logos, timestamps, captions, or UI chrome before reconstruction.",
+            }
+        ),
+        "tight_space": MappingProxyType(
+            {
+                "id": "reframe_wider_angle",
+                "issue_code": "tight_space",
+                "label": "Step back for wider room context",
+                "description": "Include surrounding floor, walls, and ceiling boundaries for reliable spatial scale.",
+            }
+        ),
+        "low_quality": MappingProxyType(
+            {
+                "id": "reshoot_steady_lighting",
+                "issue_code": "low_quality",
+                "label": "Re-capture sharp, well-lit frame",
+                "description": "Reduce motion blur, noise, compression artifacts, or extreme exposure clipping.",
+            }
+        ),
+        "non_scene": MappingProxyType(
+            {
+                "id": "supply_3d_space_photo",
+                "issue_code": "non_scene",
+                "label": "Provide an interior or exterior space photo",
+                "description": "Replace isolated cutouts, documents, charts, or 2D screenshots with a 3D environment view.",
+            }
+        ),
+        "people_present": MappingProxyType(
+            {
+                "id": "remove_people_or_inpaint",
+                "issue_code": "people_present",
+                "label": "Capture unoccupied space or mask subjects",
+                "description": "Static 3D reconstructions avoid ghosting artifacts when people are absent from frames.",
+            }
+        ),
+        "other": MappingProxyType(
+            {
+                "id": "review_framing_and_geometry",
+                "issue_code": "other",
+                "label": "Review framing and geometry cues",
+                "description": "Adjust camera framing to expose clear structural depth cues.",
+            }
+        ),
+    }
+)
+
+
+def _det3x3(m: Sequence[Sequence[float]]) -> float:
+    return (
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    )
+
+
+def _inspect_rigid_matrix4x4(
+    mat: Any,
+    orthonormal_tolerance: float = float(SPATIAL_CAPTURE_DEFAULTS["orthonormal_tolerance"]),
+    final_row_tolerance: float = float(SPATIAL_CAPTURE_DEFAULTS["final_row_tolerance"]),
+) -> tuple[bool, str | None, str | None]:
+    if not isinstance(mat, Sequence) or isinstance(mat, (str, bytes)) or len(mat) != 4:
+        return False, "MATRIX_DIMENSIONS", "Expected a 4x4 row-major matrix"
+    for r in range(4):
+        row = mat[r]
+        if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) != 4:
+            return False, "MATRIX_DIMENSIONS", "Expected a 4x4 row-major matrix"
+        for c in range(4):
+            if not _is_finite_number(row[c]):
+                return False, "MATRIX_NON_FINITE", f"Non-finite value at [{r}][{c}]"
+    if (
+        abs(float(mat[3][0])) > final_row_tolerance
+        or abs(float(mat[3][1])) > final_row_tolerance
+        or abs(float(mat[3][2])) > final_row_tolerance
+        or abs(float(mat[3][3]) - 1.0) > final_row_tolerance
+    ):
+        return False, "MATRIX_FINAL_ROW", "Bottom row must be [0, 0, 0, 1]"
+    for i in range(3):
+        for j in range(3):
+            dot = (
+                float(mat[0][i]) * float(mat[0][j])
+                + float(mat[1][i]) * float(mat[1][j])
+                + float(mat[2][i]) * float(mat[2][j])
+            )
+            target = 1.0 if i == j else 0.0
+            if abs(dot - target) > orthonormal_tolerance:
+                return False, "ROTATION_NOT_ORTHONORMAL", f"Upper 3x3 rotation violates R^T R = I at ({i},{j})"
+    det = _det3x3(mat)
+    if abs(det - 1.0) > orthonormal_tolerance:
+        return False, "ROTATION_IMPROPER_DET", f"Upper 3x3 determinant must be +1 (got {det:.6f})"
+    return True, None, None
+
+
+def _rotation_delta_deg(r_prev: Sequence[Sequence[float]], r_curr: Sequence[Sequence[float]]) -> float:
+    trace = sum(float(r_prev[i][j]) * float(r_curr[i][j]) for i in range(3) for j in range(3))
+    cos_ang = max(-1.0, min(1.0, (trace - 1.0) * 0.5))
+    return math.degrees(math.acos(cos_ang))
+
+
+def _vector_angle_deg(a: Sequence[float], b: Sequence[float]) -> float:
+    la = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    lb = math.sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2])
+    if la <= 1e-9 or lb <= 1e-9:
+        return 0.0
+    dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb)
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+
+
+def arkit_world_from_camera_to_opencv(arkit_world_from_camera: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Convert row-major 4x4 `arkit_world_from_camera` to OpenCV `camera_from_world` via `diag(1,-1,-1,1) * inverse(M)`."""
+    ok, code, msg = _inspect_rigid_matrix4x4(arkit_world_from_camera)
+    if not ok:
+        raise ValueError(f"Invalid rigid pose matrix ({code}): {msg}")
+    m = [[float(arkit_world_from_camera[r][c]) for c in range(4)] for r in range(4)]
+    r00, r01, r02 = m[0][0], m[1][0], m[2][0]
+    r10, r11, r12 = m[0][1], m[1][1], m[2][1]
+    r20, r21, r22 = m[0][2], m[1][2], m[2][2]
+    tx, ty, tz = m[0][3], m[1][3], m[2][3]
+    inv_tx = -(r00 * tx + r01 * ty + r02 * tz)
+    inv_ty = -(r10 * tx + r11 * ty + r12 * tz)
+    inv_tz = -(r20 * tx + r21 * ty + r22 * tz)
+    return [
+        [r00, r01, r02, inv_tx],
+        [-r10, -r11, -r12, -inv_ty],
+        [-r20, -r21, -r22, -inv_tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def opencv_point_to_y_up_world(point3: Sequence[float]) -> list[float]:
+    """Convert an OpenCV RDF point `[x, y, z]` to a `+Y` up world point `[x, -y, -z]`."""
+    if not isinstance(point3, Sequence) or isinstance(point3, (str, bytes)) or len(point3) != 3 or not all(_is_finite_number(v) for v in point3):
+        raise ValueError("opencv_point_to_y_up_world expects a finite 3-element vector [x, y, z]")
+    return [float(point3[0]), -float(point3[1]), -float(point3[2])]
+
+
+def opencv_camera_from_world_to_y_up_viewer(camera_from_splat: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Convert OpenCV `camera_from_splat` into `camera_from_viewer` via `camera_from_splat * diag(1, -1, -1, 1)`."""
+    ok, code, msg = _inspect_rigid_matrix4x4(camera_from_splat)
+    if not ok:
+        raise ValueError(f"Invalid camera matrix ({code}): {msg}")
+    m = [[float(camera_from_splat[r][c]) for c in range(4)] for r in range(4)]
+    return [
+        [m[0][0], -m[0][1], -m[0][2], m[0][3]],
+        [m[1][0], -m[1][1], -m[1][2], m[1][3]],
+        [m[2][0], -m[2][1], -m[2][2], m[2][3]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _is_valid_vec3_finite(v: Any) -> bool:
+    return (
+        isinstance(v, Sequence)
+        and not isinstance(v, (str, bytes))
+        and len(v) == 3
+        and all(_is_finite_number(x) for x in v)
+    )
+
+
+def _is_valid_nonzero_vec3(v: Any) -> bool:
+    if not _is_valid_vec3_finite(v):
+        return False
+    return math.sqrt(float(v[0]) ** 2 + float(v[1]) ** 2 + float(v[2]) ** 2) > 1e-9
+
+
+def _is_valid_rot3(
+    m: Any,
+    tol: float = float(SPATIAL_CAPTURE_DEFAULTS["orthonormal_tolerance"]),
+) -> bool:
+    if not isinstance(m, Sequence) or isinstance(m, (str, bytes)) or len(m) != 3:
+        return False
+    for r in range(3):
+        row = m[r]
+        if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) != 3:
+            return False
+        for c in range(3):
+            if not _is_finite_number(row[c]):
+                return False
+    for i in range(3):
+        for j in range(3):
+            dot = float(m[0][i]) * float(m[0][j]) + float(m[1][i]) * float(m[1][j]) + float(m[2][i]) * float(m[2][j])
+            if abs(dot - (1.0 if i == j else 0.0)) > tol:
+                return False
+    return abs(_det3x3(m) - 1.0) <= tol
+
+
+def _is_valid_mat4_finite(m: Any) -> bool:
+    if not isinstance(m, Sequence) or isinstance(m, (str, bytes)) or len(m) != 4:
+        return False
+    for r in range(4):
+        row = m[r]
+        if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) != 4:
+            return False
+        for c in range(4):
+            if not _is_finite_number(row[c]):
+                return False
+    return True
+
+
+def project_world_point_to_pixel(
+    point_world: Sequence[float],
+    camera_from_world: Sequence[Sequence[float]],
+    intrinsics: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Project a 3D world point through OpenCV `camera_from_world` + pinhole intrinsics into `[u, v]` pixels."""
+    if not _is_valid_vec3_finite(point_world):
+        raise ValueError("point_world must be a finite [x, y, z] tuple")
+    if not _is_valid_mat4_finite(camera_from_world):
+        raise ValueError("camera_from_world must be a finite 4x4 row-major matrix")
+    fx = intrinsics.get("fx_px", intrinsics.get("fxPx"))
+    fy = intrinsics.get("fy_px", intrinsics.get("fyPx"))
+    cx = intrinsics.get("cx_px", intrinsics.get("cxPx"))
+    cy = intrinsics.get("cy_px", intrinsics.get("cyPx"))
+    if not all(_is_finite_number(v) for v in (fx, fy, cx, cy)) or float(fx) <= 0 or float(fy) <= 0:
+        raise ValueError("intrinsics must provide finite positive fx_px, fy_px and finite cx_px, cy_px")
+
+    wx, wy, wz = float(point_world[0]), float(point_world[1]), float(point_world[2])
+    m = camera_from_world
+    xc = float(m[0][0]) * wx + float(m[0][1]) * wy + float(m[0][2]) * wz + float(m[0][3])
+    yc = float(m[1][0]) * wx + float(m[1][1]) * wy + float(m[1][2]) * wz + float(m[1][3])
+    zc = float(m[2][0]) * wx + float(m[2][1]) * wy + float(m[2][2]) * wz + float(m[2][3])
+    in_front = zc > 1e-9
+    return {
+        "in_front": in_front,
+        "camera_point": [xc, yc, zc],
+        "pixel": [float(fx) * (xc / zc) + float(cx), float(fy) * (yc / zc) + float(cy)] if in_front else None,
+    }
+
+
+def validate_camera_trajectory(
+    matrices: Sequence[Sequence[Sequence[float]]],
+    *,
+    expected_count: int | None = None,
+    timestamps_seconds: Sequence[float] | None = None,
+    orthonormal_tolerance: float = float(SPATIAL_CAPTURE_DEFAULTS["orthonormal_tolerance"]),
+    final_row_tolerance: float = float(SPATIAL_CAPTURE_DEFAULTS["final_row_tolerance"]),
+    max_issues_per_code: int = 5,
+    max_linear_speed_mps: float = float(SPATIAL_CAPTURE_DEFAULTS["max_linear_speed_mps"]),
+    max_angular_speed_dps: float = float(SPATIAL_CAPTURE_DEFAULTS["max_angular_speed_dps"]),
+    pose_convention: str = "camera_from_world",
+) -> dict[str, Any]:
+    """Validate row-major 4x4 camera poses for orthonormality, proper det (+1), final row, and optional discontinuities."""
+    eff_ortho_tol = (
+        float(orthonormal_tolerance)
+        if _is_finite_number(orthonormal_tolerance) and float(orthonormal_tolerance) > 0
+        else float(SPATIAL_CAPTURE_DEFAULTS["orthonormal_tolerance"])
+    )
+    eff_final_tol = (
+        float(final_row_tolerance)
+        if _is_finite_number(final_row_tolerance) and float(final_row_tolerance) > 0
+        else float(SPATIAL_CAPTURE_DEFAULTS["final_row_tolerance"])
+    )
+    eff_max_issues = max_issues_per_code if isinstance(max_issues_per_code, int) and not isinstance(max_issues_per_code, bool) and max_issues_per_code > 0 else 5
+    eff_max_lin = (
+        float(max_linear_speed_mps)
+        if _is_finite_number(max_linear_speed_mps) and float(max_linear_speed_mps) > 0
+        else float(SPATIAL_CAPTURE_DEFAULTS["max_linear_speed_mps"])
+    )
+    eff_max_ang = (
+        float(max_angular_speed_dps)
+        if _is_finite_number(max_angular_speed_dps) and float(max_angular_speed_dps) > 0
+        else float(SPATIAL_CAPTURE_DEFAULTS["max_angular_speed_dps"])
+    )
+    conv = "world_from_camera" if pose_convention == "world_from_camera" else "camera_from_world"
+
+    issues: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+
+    def push(code: str, message: str, frame_index: int) -> None:
+        if counts.get(code, 0) >= eff_max_issues:
+            return
+        counts[code] = counts.get(code, 0) + 1
+        issues.append({"code": code, "message": message, "frame_index": frame_index})
+
+    if not isinstance(matrices, Sequence) or isinstance(matrices, (str, bytes)) or len(matrices) == 0:
+        push("TRAJECTORY_EMPTY", "Trajectory must be a non-empty sequence of 4x4 pose matrices", -1)
+        return {"ok": False, "frame_count": 0, "issues": issues}
+
+    if isinstance(expected_count, int) and not isinstance(expected_count, bool) and expected_count >= 0 and len(matrices) != expected_count:
+        push("TRAJECTORY_COUNT_MISMATCH", f"Expected {expected_count} trajectory matrices, received {len(matrices)}", -1)
+
+    if timestamps_seconds is not None and len(timestamps_seconds) != len(matrices):
+        push(
+            "TIMESTAMP_COUNT_MISMATCH",
+            f"Expected {len(matrices)} timestamps to match trajectory length, received {len(timestamps_seconds)}",
+            -1,
+        )
+
+    prev_mat: Sequence[Sequence[float]] | None = None
+    prev_ts: float | None = None
+    prev_pos: tuple[float, float, float] | None = None
+
+    for idx, mat in enumerate(matrices):
+        ok, code, msg = _inspect_rigid_matrix4x4(mat, eff_ortho_tol, eff_final_tol)
+        if not ok:
+            push(code or "MATRIX_INVALID", f"Frame {idx}: {msg}", idx)
+            prev_mat = None
+            prev_ts = None
+            prev_pos = None
+            continue
+
+        if conv == "world_from_camera":
+            cam_pos = (float(mat[0][3]), float(mat[1][3]), float(mat[2][3]))
+        else:
+            cx = -(float(mat[0][0]) * float(mat[0][3]) + float(mat[1][0]) * float(mat[1][3]) + float(mat[2][0]) * float(mat[2][3]))
+            cy = -(float(mat[0][1]) * float(mat[0][3]) + float(mat[1][1]) * float(mat[1][3]) + float(mat[2][1]) * float(mat[2][3]))
+            cz = -(float(mat[0][2]) * float(mat[0][3]) + float(mat[1][2]) * float(mat[1][3]) + float(mat[2][2]) * float(mat[2][3]))
+            cam_pos = (cx, cy, cz)
+
+        if timestamps_seconds is not None and idx < len(timestamps_seconds):
+            ts = timestamps_seconds[idx]
+            if not _is_finite_number(ts):
+                push("TIMESTAMP_INVALID", f"Frame {idx}: non-finite timestamp", idx)
+                prev_ts = None
+            else:
+                ts_f = float(ts)
+                if prev_ts is not None and prev_mat is not None and prev_pos is not None:
+                    dt = ts_f - prev_ts
+                    if dt <= 0:
+                        push("TIMESTAMPS_NOT_INCREASING", f"Frame {idx}: timestamp {ts_f} <= previous {prev_ts}", idx)
+                        continue
+                    dist = math.sqrt(
+                        (cam_pos[0] - prev_pos[0]) ** 2
+                        + (cam_pos[1] - prev_pos[1]) ** 2
+                        + (cam_pos[2] - prev_pos[2]) ** 2
+                    )
+                    lin_speed = dist / dt
+                    ang_speed = _rotation_delta_deg(prev_mat, mat) / dt
+                    if lin_speed > eff_max_lin or ang_speed > eff_max_ang:
+                        push(
+                            "POSE_DISCONTINUITY",
+                            f"Frame {idx}: pose discontinuity ({lin_speed:.2f} m/s, {ang_speed:.1f} deg/s)",
+                            idx,
+                        )
+                prev_ts = ts_f
+
+        prev_mat = mat
+        prev_pos = cam_pos
+
+    return {"ok": len(issues) == 0, "frame_count": len(matrices), "issues": issues}
+
+
+def estimate_motion_blur_pixels(
+    *,
+    fx_px: float,
+    angular_speed_rad_s: float = 0.0,
+    lateral_speed_m_s: float = 0.0,
+    exposure_seconds: float = 0.0,
+    scene_depth_m: float = float(SPATIAL_CAPTURE_DEFAULTS["nominal_scene_depth_m"]),
+    coach_threshold_px: float = float(SPATIAL_CAPTURE_DEFAULTS["coach_blur_px"]),
+    drop_threshold_px: float = float(SPATIAL_CAPTURE_DEFAULTS["drop_blur_px"]),
+) -> dict[str, Any]:
+    """Predict pixel motion blur during handheld capture and flag coach/drop thresholds."""
+    if not _is_finite_number(fx_px) or float(fx_px) <= 0:
+        raise ValueError("fx_px must be a positive finite number")
+    if not all(_is_finite_number(v) for v in (angular_speed_rad_s, lateral_speed_m_s, exposure_seconds)) or float(exposure_seconds) < 0:
+        raise ValueError("angular_speed_rad_s, lateral_speed_m_s, and non-negative exposure_seconds must be finite")
+    if not _is_finite_number(scene_depth_m) or float(scene_depth_m) <= 0:
+        raise ValueError("scene_depth_m must be a positive finite number")
+    if not _is_finite_number(coach_threshold_px) or float(coach_threshold_px) < 0 or not _is_finite_number(drop_threshold_px) or float(drop_threshold_px) < 0:
+        raise ValueError("coach_threshold_px and drop_threshold_px must be non-negative finite numbers")
+
+    rot_blur = float(fx_px) * abs(float(angular_speed_rad_s)) * float(exposure_seconds)
+    trans_blur = float(fx_px) * (abs(float(lateral_speed_m_s)) / float(scene_depth_m)) * float(exposure_seconds)
+    blur_px = rot_blur + trans_blur
+    return {
+        "blur_px": blur_px,
+        "rotational_blur_px": rot_blur,
+        "translational_blur_px": trans_blur,
+        "should_coach": blur_px >= float(coach_threshold_px),
+        "should_drop": blur_px > float(drop_threshold_px),
+    }
+
+
+class TrackingSettleGate:
+    """Pure value tracking settle gate rejecting silent relocalization world-shift jumps."""
+
+    def __init__(
+        self,
+        *,
+        settle_seconds: float = float(SPATIAL_CAPTURE_DEFAULTS["settle_seconds"]),
+        max_frame_gap_seconds: float = float(SPATIAL_CAPTURE_DEFAULTS["max_frame_gap_seconds"]),
+        max_linear_speed_mps: float = float(SPATIAL_CAPTURE_DEFAULTS["max_linear_speed_mps"]),
+        max_angular_speed_dps: float = float(SPATIAL_CAPTURE_DEFAULTS["max_angular_speed_dps"]),
+    ) -> None:
+        self._settle_seconds = (
+            float(settle_seconds)
+            if _is_finite_number(settle_seconds) and float(settle_seconds) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["settle_seconds"])
+        )
+        self._max_frame_gap_seconds = (
+            float(max_frame_gap_seconds)
+            if _is_finite_number(max_frame_gap_seconds) and float(max_frame_gap_seconds) > 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["max_frame_gap_seconds"])
+        )
+        self._max_linear_speed_mps = (
+            float(max_linear_speed_mps)
+            if _is_finite_number(max_linear_speed_mps) and float(max_linear_speed_mps) > 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["max_linear_speed_mps"])
+        )
+        self._max_angular_speed_dps = (
+            float(max_angular_speed_dps)
+            if _is_finite_number(max_angular_speed_dps) and float(max_angular_speed_dps) > 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["max_angular_speed_dps"])
+        )
+        self._normal_start_ts: float | None = None
+        self._last_ts: float | None = None
+        self._last_pos: tuple[float, float, float] | None = None
+        self._last_rot: list[list[float]] | None = None
+        self._discontinuity_count = 0
+
+    def _reset_window(self) -> None:
+        self._normal_start_ts = None
+        self._last_ts = None
+        self._last_pos = None
+        self._last_rot = None
+
+    def reset(self) -> None:
+        self._reset_window()
+        self._discontinuity_count = 0
+
+    def observe(
+        self,
+        *,
+        timestamp_s: float,
+        tracking_normal: bool,
+        position: Sequence[float] | None = None,
+        rotation_matrix: Sequence[Sequence[float]] | None = None,
+    ) -> dict[str, Any]:
+        if not _is_finite_number(timestamp_s) or tracking_normal is not True:
+            self._reset_window()
+            return {
+                "settled": False,
+                "reason": "invalid_timestamp" if not _is_finite_number(timestamp_s) else "tracking_not_normal",
+                "continuous_normal_seconds": 0.0,
+                "linear_speed_mps": 0.0,
+                "angular_speed_dps": 0.0,
+            }
+
+        if (position is not None and not _is_valid_vec3_finite(position)) or (
+            rotation_matrix is not None and not _is_valid_rot3(rotation_matrix)
+        ):
+            self._reset_window()
+            return {
+                "settled": False,
+                "reason": "invalid_pose",
+                "continuous_normal_seconds": 0.0,
+                "linear_speed_mps": 0.0,
+                "angular_speed_dps": 0.0,
+            }
+
+        ts = float(timestamp_s)
+        pos = (float(position[0]), float(position[1]), float(position[2])) if position is not None else None
+        rot = [[float(rotation_matrix[r][c]) for c in range(3)] for r in range(3)] if rotation_matrix is not None else None
+
+        lin_speed = 0.0
+        ang_speed = 0.0
+        if self._last_ts is not None:
+            dt = ts - self._last_ts
+            if dt <= 0:
+                return {
+                    "settled": False,
+                    "reason": "non_monotonic_timestamp",
+                    "continuous_normal_seconds": 0.0,
+                    "linear_speed_mps": 0.0,
+                    "angular_speed_dps": 0.0,
+                }
+            if dt > self._max_frame_gap_seconds:
+                self._normal_start_ts = ts
+                self._last_ts = ts
+                self._last_pos = pos
+                self._last_rot = rot
+                return {
+                    "settled": False,
+                    "reason": "frame_gap_reset",
+                    "continuous_normal_seconds": 0.0,
+                    "linear_speed_mps": 0.0,
+                    "angular_speed_dps": 0.0,
+                }
+            if pos is not None and self._last_pos is not None:
+                dist = math.sqrt(
+                    (pos[0] - self._last_pos[0]) ** 2
+                    + (pos[1] - self._last_pos[1]) ** 2
+                    + (pos[2] - self._last_pos[2]) ** 2
+                )
+                lin_speed = dist / dt
+            if rot is not None and self._last_rot is not None:
+                ang_speed = _rotation_delta_deg(self._last_rot, rot) / dt
+            if lin_speed > self._max_linear_speed_mps or ang_speed > self._max_angular_speed_dps:
+                self._discontinuity_count += 1
+                self._normal_start_ts = ts
+                self._last_ts = ts
+                self._last_pos = pos
+                self._last_rot = rot
+                return {
+                    "settled": False,
+                    "reason": "pose_discontinuity_reset",
+                    "continuous_normal_seconds": 0.0,
+                    "linear_speed_mps": lin_speed,
+                    "angular_speed_dps": ang_speed,
+                }
+        else:
+            self._normal_start_ts = ts
+
+        self._last_ts = ts
+        self._last_pos = pos
+        self._last_rot = rot
+        cont = max(0.0, ts - self._normal_start_ts) if self._normal_start_ts is not None else 0.0
+        settled = cont + 1e-9 >= self._settle_seconds
+        return {
+            "settled": settled,
+            "reason": "settled" if settled else "settling",
+            "continuous_normal_seconds": cont,
+            "linear_speed_mps": lin_speed,
+            "angular_speed_dps": ang_speed,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "normal_start_ts": self._normal_start_ts,
+            "last_ts": self._last_ts,
+            "discontinuity_count": self._discontinuity_count,
+            "settle_seconds": self._settle_seconds,
+            "max_frame_gap_seconds": self._max_frame_gap_seconds,
+            "max_linear_speed_mps": self._max_linear_speed_mps,
+            "max_angular_speed_dps": self._max_angular_speed_dps,
+        }
+
+
+def create_tracking_settle_gate(**kwargs: Any) -> TrackingSettleGate:
+    """Factory creating a `TrackingSettleGate`."""
+    return TrackingSettleGate(**kwargs)
+
+
+class ContinuousScanSampler:
+    """Pure pose-graph keyframe sampler emitting 0 frames while stationary."""
+
+    def __init__(
+        self,
+        *,
+        min_sample_interval_seconds: float = float(SPATIAL_CAPTURE_DEFAULTS["min_sample_interval_seconds"]),
+        min_translation_delta_m: float = float(SPATIAL_CAPTURE_DEFAULTS["min_translation_delta_m"]),
+        min_rotation_delta_deg: float = float(SPATIAL_CAPTURE_DEFAULTS["min_rotation_delta_deg"]),
+        heartbeat_interval_seconds: float = float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_interval_seconds"]),
+        heartbeat_min_translation_delta_m: float = float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_min_translation_delta_m"]),
+        heartbeat_min_rotation_delta_deg: float = float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_min_rotation_delta_deg"]),
+        max_frames: int = int(SPATIAL_CAPTURE_DEFAULTS["max_frames"]),
+    ) -> None:
+        self._min_interval = (
+            float(min_sample_interval_seconds)
+            if _is_finite_number(min_sample_interval_seconds) and float(min_sample_interval_seconds) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["min_sample_interval_seconds"])
+        )
+        self._min_trans = (
+            float(min_translation_delta_m)
+            if _is_finite_number(min_translation_delta_m) and float(min_translation_delta_m) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["min_translation_delta_m"])
+        )
+        self._min_rot = (
+            float(min_rotation_delta_deg)
+            if _is_finite_number(min_rotation_delta_deg) and float(min_rotation_delta_deg) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["min_rotation_delta_deg"])
+        )
+        self._hb_interval = (
+            float(heartbeat_interval_seconds)
+            if _is_finite_number(heartbeat_interval_seconds) and float(heartbeat_interval_seconds) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_interval_seconds"])
+        )
+        self._hb_trans = (
+            float(heartbeat_min_translation_delta_m)
+            if _is_finite_number(heartbeat_min_translation_delta_m) and float(heartbeat_min_translation_delta_m) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_min_translation_delta_m"])
+        )
+        self._hb_rot = (
+            float(heartbeat_min_rotation_delta_deg)
+            if _is_finite_number(heartbeat_min_rotation_delta_deg) and float(heartbeat_min_rotation_delta_deg) >= 0.0
+            else float(SPATIAL_CAPTURE_DEFAULTS["heartbeat_min_rotation_delta_deg"])
+        )
+        self._max_frames = max(1, int(max_frames)) if isinstance(max_frames, int) and not isinstance(max_frames, bool) and max_frames > 0 else int(SPATIAL_CAPTURE_DEFAULTS["max_frames"])
+        self.reset(0)
+
+    def reset(self, prior_count: int = 0) -> None:
+        self._prior_frame_count = max(0, int(prior_count)) if isinstance(prior_count, int) and not isinstance(prior_count, bool) else 0
+        self._frame_count = 0
+        self._start_ts: float | None = None
+        self._last_sample_ts: float | None = None
+        self._last_sample_pos: tuple[float, float, float] | None = None
+        self._last_sample_fwd: tuple[float, float, float] | None = None
+        self._last_sample_rot: list[list[float]] | None = None
+        self._path_length_m = 0.0
+
+    def evaluate(
+        self,
+        *,
+        timestamp_s: float,
+        position: Sequence[float],
+        forward_vector: Sequence[float] | None = (0.0, 0.0, 1.0),
+        rotation_matrix: Sequence[Sequence[float]] | None = None,
+        tracking_normal: bool = True,
+    ) -> dict[str, Any]:
+        total = self._prior_frame_count + self._frame_count
+        at_limit = total >= self._max_frames
+        approaching = (not at_limit) and (total * 5 >= self._max_frames * 4)
+
+        eff_fwd = (0.0, 0.0, 1.0) if forward_vector is None else forward_vector
+        if (
+            tracking_normal is not True
+            or not _is_finite_number(timestamp_s)
+            or not _is_valid_vec3_finite(position)
+            or not _is_valid_nonzero_vec3(eff_fwd)
+            or (rotation_matrix is not None and not _is_valid_rot3(rotation_matrix))
+        ):
+            return {
+                "accept": False,
+                "reason": "tracking_not_normal" if tracking_normal is not True else "invalid_pose",
+                "pose_delta_m": 0.0,
+                "pose_delta_deg": 0.0,
+                "frame_count": self._frame_count,
+                "total_frames": total,
+                "at_limit": at_limit,
+                "approaching_limit": approaching,
+            }
+        if at_limit:
+            return {
+                "accept": False,
+                "reason": "frame_limit_reached",
+                "pose_delta_m": 0.0,
+                "pose_delta_deg": 0.0,
+                "frame_count": self._frame_count,
+                "total_frames": total,
+                "at_limit": True,
+                "approaching_limit": False,
+            }
+
+        ts = float(timestamp_s)
+        pos = (float(position[0]), float(position[1]), float(position[2]))
+        fwd = (float(eff_fwd[0]), float(eff_fwd[1]), float(eff_fwd[2]))
+        rot = [[float(rotation_matrix[r][c]) for c in range(3)] for r in range(3)] if rotation_matrix is not None else None
+
+        if self._last_sample_ts is None or self._last_sample_pos is None or self._last_sample_fwd is None:
+            self._start_ts = ts
+            self._last_sample_ts = ts
+            self._last_sample_pos = pos
+            self._last_sample_fwd = fwd
+            self._last_sample_rot = rot
+            self._frame_count += 1
+            next_total = self._prior_frame_count + self._frame_count
+            return {
+                "accept": True,
+                "reason": "initial_frame",
+                "pose_delta_m": 0.0,
+                "pose_delta_deg": 0.0,
+                "frame_count": self._frame_count,
+                "total_frames": next_total,
+                "at_limit": next_total >= self._max_frames,
+                "approaching_limit": next_total < self._max_frames and next_total * 5 >= self._max_frames * 4,
+            }
+
+        dt = ts - self._last_sample_ts
+        if dt <= 0:
+            return {
+                "accept": False,
+                "reason": "non_monotonic_timestamp",
+                "pose_delta_m": 0.0,
+                "pose_delta_deg": 0.0,
+                "frame_count": self._frame_count,
+                "total_frames": total,
+                "at_limit": at_limit,
+                "approaching_limit": approaching,
+            }
+
+        delta_m = math.sqrt(
+            (pos[0] - self._last_sample_pos[0]) ** 2
+            + (pos[1] - self._last_sample_pos[1]) ** 2
+            + (pos[2] - self._last_sample_pos[2]) ** 2
+        )
+        delta_deg = (
+            _rotation_delta_deg(self._last_sample_rot, rot)
+            if rot is not None and self._last_sample_rot is not None
+            else _vector_angle_deg(self._last_sample_fwd, fwd)
+        )
+
+        if dt + 1e-9 < self._min_interval:
+            return {
+                "accept": False,
+                "reason": "min_interval",
+                "pose_delta_m": delta_m,
+                "pose_delta_deg": delta_deg,
+                "frame_count": self._frame_count,
+                "total_frames": total,
+                "at_limit": at_limit,
+                "approaching_limit": approaching,
+            }
+
+        reason: str | None = None
+        if delta_m >= self._min_trans:
+            reason = "translation_delta"
+        elif delta_deg >= self._min_rot:
+            reason = "rotation_delta"
+        elif dt + 1e-9 >= self._hb_interval and (delta_m >= self._hb_trans or delta_deg >= self._hb_rot):
+            reason = "heartbeat"
+
+        if reason is None:
+            return {
+                "accept": False,
+                "reason": "stationary",
+                "pose_delta_m": delta_m,
+                "pose_delta_deg": delta_deg,
+                "frame_count": self._frame_count,
+                "total_frames": total,
+                "at_limit": at_limit,
+                "approaching_limit": approaching,
+            }
+
+        self._path_length_m += delta_m
+        self._last_sample_ts = ts
+        self._last_sample_pos = pos
+        self._last_sample_fwd = fwd
+        self._last_sample_rot = rot
+        self._frame_count += 1
+        next_total = self._prior_frame_count + self._frame_count
+        return {
+            "accept": True,
+            "reason": reason,
+            "pose_delta_m": delta_m,
+            "pose_delta_deg": delta_deg,
+            "frame_count": self._frame_count,
+            "total_frames": next_total,
+            "at_limit": next_total >= self._max_frames,
+            "approaching_limit": next_total < self._max_frames and next_total * 5 >= self._max_frames * 4,
+        }
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "frame_count": self._frame_count,
+            "prior_frame_count": self._prior_frame_count,
+            "total_frames": self._prior_frame_count + self._frame_count,
+            "max_frames": self._max_frames,
+            "path_length_m": round(self._path_length_m, 4),
+            "duration_seconds": max(0.0, self._last_sample_ts - self._start_ts)
+            if self._start_ts is not None and self._last_sample_ts is not None
+            else 0.0,
+        }
+
+
+def create_continuous_scan_sampler(**kwargs: Any) -> ContinuousScanSampler:
+    """Factory creating a `ContinuousScanSampler`."""
+    return ContinuousScanSampler(**kwargs)
+
+
+def evaluate_input_suitability_gate(
+    signals: Mapping[str, Any] | None = None,
+    *,
+    skip: bool = True,
+    error_on_fail: bool = False,
+    max_blur_px: float = float(SPATIAL_CAPTURE_DEFAULTS["drop_blur_px"]),
+) -> dict[str, Any]:
+    """Tri-state (`skip` | `advisory` | `strict`) pre-flight input suitability gate with machine-actionable `fix_options`."""
+    sig = signals if isinstance(signals, Mapping) else {}
+    input_kind = str(sig.get("input_kind", sig.get("inputKind", "image"))).lower()
+    if skip or input_kind in {"panorama", "text"}:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "code": None,
+            "skipped": True,
+            "mode": "skip",
+            "passed": True,
+            "issues": [],
+            "warnings": [],
+            "fix_options": [],
+        }
+
+    issues: list[dict[str, str]] = []
+
+    def push(code: str, severity: str, message: str) -> None:
+        norm = code if code in INPUT_SUITABILITY_ISSUE_CODES else "other"
+        issues.append({"code": norm, "severity": severity, "message": message})
+
+    if sig.get("extreme_viewpoint") is True or sig.get("extremeViewpoint") is True:
+        push("extreme_viewpoint", "error", "Camera viewpoint is heavily tilted, extreme pitch, fisheye, or an unmarked 360 panorama.")
+    if sig.get("has_watermark_or_label") is True or sig.get("hasWatermarkOrLabel") is True:
+        push("watermark_or_label", "error", "Watermark, logo, timestamp, or text overlay detected in input image.")
+    if sig.get("is_tight_space") is True or sig.get("isTightSpace") is True:
+        push("tight_space", "warning", "Close-up framing lacks sufficient surrounding floor and wall context.")
+    eff_max_blur = (
+        float(max_blur_px)
+        if _is_finite_number(max_blur_px) and float(max_blur_px) >= 0.0
+        else float(SPATIAL_CAPTURE_DEFAULTS["drop_blur_px"])
+    )
+    blur_px = sig.get("blur_px", sig.get("blurPx"))
+    if sig.get("low_quality") is True or sig.get("lowQuality") is True or (_is_finite_number(blur_px) and float(blur_px) > eff_max_blur):
+        push("low_quality", "error", "Image exhibits heavy motion blur, noise, compression artifacts, or severe exposure loss.")
+    if sig.get("is_non_scene") is True or sig.get("isNonScene") is True:
+        push("non_scene", "error", "Input appears to be an isolated cutout, document, chart, or 2D screenshot rather than a 3D space.")
+    if sig.get("people_present") is True or sig.get("peoplePresent") is True:
+        push("people_present", "warning", "Visible people detected in frame; static 3D reconstruction works best on unoccupied spaces.")
+
+    extra = sig.get("extra_issues", sig.get("extraIssues"))
+    if isinstance(extra, Sequence) and not isinstance(extra, (str, bytes)):
+        for item in extra:
+            if isinstance(item, Mapping):
+                push(
+                    str(item.get("code", "other")),
+                    "warning" if item.get("severity") == "warning" else "error",
+                    str(item.get("message", "Input suitability issue detected.")),
+                )
+
+    seen_ids: set[str] = set()
+    fix_options: list[dict[str, str]] = []
+    for issue in issues:
+        fix = _SUITABILITY_FIX_CATALOG.get(issue["code"], _SUITABILITY_FIX_CATALOG["other"])
+        if fix["id"] not in seen_ids:
+            seen_ids.add(fix["id"])
+            fix_options.append(dict(fix))
+
+    has_blocking = any(i["severity"] == "error" for i in issues)
+    if error_on_fail and has_blocking:
+        return {
+            "ok": False,
+            "status_code": 422,
+            "code": "VALIDATION_FAILED",
+            "skipped": False,
+            "mode": "strict",
+            "passed": False,
+            "issues": issues,
+            "warnings": [],
+            "fix_options": fix_options,
+        }
+
+    return {
+        "ok": True,
+        "status_code": 200,
+        "code": None,
+        "skipped": False,
+        "mode": "strict" if error_on_fail else "advisory",
+        "passed": len(issues) == 0,
+        "issues": issues,
+        "warnings": [dict(i) for i in issues],
+        "fix_options": fix_options,
+    }

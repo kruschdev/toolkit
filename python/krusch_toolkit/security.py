@@ -46,6 +46,10 @@ __all__ = [
     "build_model_attribution_headers",
     "with_model_request_context",
     "get_model_request_context",
+    "RateLimiter",
+    "create_rate_limiter",
+    "TieredRateLimiter",
+    "create_tiered_rate_limiter",
 ]
 
 _MAX_HEADER_LENGTH = 4096
@@ -1233,3 +1237,326 @@ def with_model_request_context(context: Mapping[str, Any]) -> Iterator[Mapping[s
 def get_model_request_context() -> Mapping[str, Any]:
     """Return the currently active model request attribution context."""
     return _MODEL_REQUEST_CONTEXT.get()
+
+
+# ---------------------------------------------------------------------------
+# Bounded Rate Limiter with 4xx Quota Refund & Multi-Bucket Tier Composition
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_positive_int(value: Any, default: int, minimum: int = 1) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and int(value) >= minimum:
+        return int(value)
+    return default
+
+
+def _normalize_bucket_key(raw_key: Any) -> str:
+    if isinstance(raw_key, str) and raw_key.strip():
+        return raw_key.strip()[:256]
+    return "anonymous"
+
+
+class RateLimiter:
+    """Bounded in-memory fixed-window rate limiter supporting safe same-window `refund()`."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int = 60,
+        window_ms: int = 60_000,
+        max_keys: int = 10_000,
+        now_fn: Callable[[], float] | None = None,
+        tool: str = "security.rateLimit",
+    ) -> None:
+        self._max = _sanitize_positive_int(max_requests, 60, 1)
+        self._window_ms = _sanitize_positive_int(window_ms, 60_000, 100)
+        self._max_keys = _sanitize_positive_int(max_keys, 10_000, 1)
+        self._now_fn = now_fn if callable(now_fn) else (lambda: time.time() * 1000.0)
+        self._tool = tool.strip() if isinstance(tool, str) and tool.strip() else "security.rateLimit"
+        self._buckets: dict[str, dict[str, float]] = {}
+
+    def _safe_now(self) -> float:
+        try:
+            raw = float(self._now_fn())
+        except Exception:
+            return time.time() * 1000.0
+        return raw if math.isfinite(raw) else time.time() * 1000.0
+
+    def _sweep_expired(self, now: float) -> None:
+        expired = [k for k, entry in self._buckets.items() if now >= entry["reset_at"]]
+        for k in expired:
+            self._buckets.pop(k, None)
+
+    def consume(self, raw_key: str = "anonymous", cost: int = 1) -> dict[str, Any]:
+        key = _normalize_bucket_key(raw_key)
+        safe_cost = _sanitize_positive_int(cost, 1, 1)
+        now = self._safe_now()
+
+        entry = self._buckets.pop(key, None)
+        if entry is not None:
+            if now >= entry["reset_at"]:
+                entry = None
+            else:
+                if entry["reset_at"] - now > self._window_ms:
+                    entry["reset_at"] = now + self._window_ms
+                self._buckets[key] = entry
+
+        if entry is None:
+            if len(self._buckets) >= self._max_keys:
+                self._sweep_expired(now)
+                while len(self._buckets) >= self._max_keys:
+                    oldest = next(iter(self._buckets))
+                    self._buckets.pop(oldest, None)
+            entry = {"count": 0.0, "reset_at": now + self._window_ms}
+            self._buckets[key] = entry
+
+        allowed = int(entry["count"]) + safe_cost <= self._max
+        if allowed:
+            entry["count"] = float(int(entry["count"]) + safe_cost)
+
+        remaining = max(0, self._max - int(entry["count"]))
+        retry_after = 0 if allowed else max(1, math.ceil((entry["reset_at"] - now) / 1000.0))
+        headers: dict[str, str] = {
+            "X-RateLimit-Limit": str(self._max),
+            "X-RateLimit-Remaining": str(remaining),
+            "X-RateLimit-Reset": str(math.ceil(entry["reset_at"] / 1000.0)),
+        }
+        if not allowed:
+            headers["Retry-After"] = str(retry_after)
+
+        envelope = (
+            ok_envelope(
+                self._tool,
+                "Rate limit check passed",
+                {"key": key, "remaining": remaining, "limit": self._max},
+            )
+            if allowed
+            else error_envelope(
+                "RATE_LIMITED",
+                f"Rate limit exceeded; retry after {retry_after}s",
+                {"key": key, "limit": self._max, "retry_after_seconds": retry_after},
+                self._tool,
+            )
+        )
+        return {
+            "allowed": allowed,
+            "limit": self._max,
+            "remaining": remaining,
+            "reset_ms": entry["reset_at"],
+            "retry_after_seconds": retry_after,
+            "headers": headers,
+            "envelope": envelope,
+        }
+
+    def refund(
+        self,
+        raw_key: str = "anonymous",
+        cost: int = 1,
+        expected_reset_ms: float | None = None,
+    ) -> dict[str, Any]:
+        key = _normalize_bucket_key(raw_key)
+        safe_cost = _sanitize_positive_int(cost, 1, 1)
+        now = self._safe_now()
+        entry = self._buckets.get(key)
+        if entry is None or now >= entry["reset_at"]:
+            return {
+                "refunded": False,
+                "key": key,
+                "limit": self._max,
+                "remaining": self._max,
+                "reset_ms": entry["reset_at"] if entry is not None else 0.0,
+            }
+        if expected_reset_ms is not None and entry["reset_at"] != expected_reset_ms:
+            return {
+                "refunded": False,
+                "key": key,
+                "limit": self._max,
+                "remaining": max(0, self._max - int(entry["count"])),
+                "reset_ms": entry["reset_at"],
+            }
+        if int(entry["count"]) <= 0:
+            return {
+                "refunded": False,
+                "key": key,
+                "limit": self._max,
+                "remaining": self._max,
+                "reset_ms": entry["reset_at"],
+            }
+        entry["count"] = float(max(0, int(entry["count"]) - safe_cost))
+        return {
+            "refunded": True,
+            "key": key,
+            "limit": self._max,
+            "remaining": max(0, self._max - int(entry["count"])),
+            "reset_ms": entry["reset_at"],
+        }
+
+    def reset(self, raw_key: str) -> bool:
+        return self._buckets.pop(_normalize_bucket_key(raw_key), None) is not None
+
+    def clear(self) -> None:
+        self._buckets.clear()
+
+    def size(self) -> int:
+        return len(self._buckets)
+
+
+def create_rate_limiter(
+    *,
+    max_requests: int = 60,
+    window_ms: int = 60_000,
+    max_keys: int = 10_000,
+    now_fn: Callable[[], float] | None = None,
+    tool: str = "security.rateLimit",
+) -> RateLimiter:
+    """Factory creating a bounded `RateLimiter` with safe same-window `refund()`."""
+    return RateLimiter(
+        max_requests=max_requests,
+        window_ms=window_ms,
+        max_keys=max_keys,
+        now_fn=now_fn,
+        tool=tool,
+    )
+
+
+class TieredRateLimiter:
+    """Multi-bucket rate limiter isolating downloads and refunding 4xx only on configured mutation tiers."""
+
+    def __init__(
+        self,
+        *,
+        window_ms: int = 60_000,
+        now_fn: Callable[[], float] | None = None,
+        tiers: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        default_window = _sanitize_positive_int(window_ms, 60_000, 100)
+        clock = now_fn if callable(now_fn) else (lambda: time.time() * 1000.0)
+        raw_tiers: Mapping[str, Mapping[str, Any]] = (
+            tiers
+            if isinstance(tiers, Mapping)
+            else {
+                "general": {"max_requests": 60, "window_ms": default_window, "parent": None, "refund_on_client_error": False},
+                "create": {"max_requests": 10, "window_ms": default_window, "parent": "general", "refund_on_client_error": True},
+                "download": {"max_requests": 120, "window_ms": default_window, "parent": None, "refund_on_client_error": False},
+            }
+        )
+        self._tiers: dict[str, dict[str, Any]] = {}
+        for name, cfg in raw_tiers.items():
+            tcfg = cfg if isinstance(cfg, Mapping) else {}
+            raw_max = tcfg.get("max_requests")
+            if raw_max is None:
+                raw_max = tcfg.get("max")
+            if raw_max is None:
+                raw_max = 60
+            raw_win = tcfg.get("window_ms")
+            if raw_win is None:
+                raw_win = tcfg.get("windowMs", default_window)
+            raw_keys = tcfg.get("max_keys")
+            if raw_keys is None:
+                raw_keys = tcfg.get("maxKeys", 10_000)
+            limiter = create_rate_limiter(
+                max_requests=raw_max,
+                window_ms=raw_win,
+                max_keys=raw_keys,
+                now_fn=clock,
+                tool=str(tcfg.get("tool") or f"security.rateLimit.{name}"),
+            )
+            parent = tcfg.get("parent")
+            raw_refund = tcfg.get("refund_on_client_error")
+            if raw_refund is None:
+                raw_refund = tcfg.get("refundOnClientError")
+            self._tiers[name] = {
+                "name": name,
+                "limiter": limiter,
+                "parent": parent.strip() if isinstance(parent, str) and parent.strip() else None,
+                "refund_on_client_error": raw_refund is True,
+            }
+
+        # Fail closed at construction if any tier references a missing or cyclic parent
+        for name in list(self._tiers.keys()):
+            self._resolve_chain(name)
+
+    @property
+    def tiers(self) -> list[str]:
+        return list(self._tiers.keys())
+
+    def get_tier(self, tier_name: str) -> RateLimiter | None:
+        node = self._tiers.get(tier_name)
+        return node["limiter"] if node is not None else None
+
+    def clear(self) -> None:
+        for node in self._tiers.values():
+            node["limiter"].clear()
+
+    def _resolve_chain(self, tier_name: str) -> list[dict[str, Any]]:
+        if tier_name not in self._tiers:
+            raise ValueError(f'Unknown rate-limit tier: "{tier_name}"')
+        chain: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        curr: dict[str, Any] | None = self._tiers[tier_name]
+        while curr is not None:
+            if curr["name"] in visited:
+                raise ValueError(f'Cyclic rate-limit tier parent chain at "{curr["name"]}"')
+            visited.add(curr["name"])
+            chain.insert(0, curr)
+            parent_name = curr["parent"]
+            if parent_name:
+                if parent_name not in self._tiers:
+                    raise ValueError(f'Unknown parent rate-limit tier: "{parent_name}"')
+                curr = self._tiers[parent_name]
+            else:
+                curr = None
+        return chain
+
+    def consume(self, tier_name: str, raw_key: str = "anonymous", cost: int = 1) -> dict[str, Any]:
+        chain = self._resolve_chain(tier_name)
+        consumed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for node in chain:
+            res = node["limiter"].consume(raw_key, cost)
+            if not res["allowed"]:
+                for prev_node, prev_res in consumed:
+                    prev_node["limiter"].refund(raw_key, cost, prev_res["reset_ms"])
+                return {
+                    **res,
+                    "tier": tier_name,
+                    "binding_tier": node["name"],
+                    "refund_client_error": lambda _status_code=400: {"refunded_tiers": []},
+                }
+            consumed.append((node, res))
+
+        leaf_node, leaf_res = consumed[-1]
+        refunded_flag = False
+
+        def refund_client_error(status_code: int = 400) -> dict[str, list[str]]:
+            nonlocal refunded_flag
+            if refunded_flag:
+                return {"refunded_tiers": []}
+            if not isinstance(status_code, int) or isinstance(status_code, bool) or status_code < 400 or status_code >= 500 or status_code == 429:
+                return {"refunded_tiers": []}
+            refunded_flag = True
+            refunded_tiers: list[str] = []
+            for entry_node, entry_res in consumed:
+                if entry_node["refund_on_client_error"]:
+                    r = entry_node["limiter"].refund(raw_key, cost, entry_res["reset_ms"])
+                    if r["refunded"]:
+                        refunded_tiers.append(entry_node["name"])
+            return {"refunded_tiers": refunded_tiers}
+
+        return {
+            **leaf_res,
+            "tier": tier_name,
+            "binding_tier": leaf_node["name"],
+            "refund_client_error": refund_client_error,
+        }
+
+
+def create_tiered_rate_limiter(
+    *,
+    window_ms: int = 60_000,
+    now_fn: Callable[[], float] | None = None,
+    tiers: Mapping[str, Mapping[str, Any]] | None = None,
+) -> TieredRateLimiter:
+    """Factory creating a `TieredRateLimiter`."""
+    return TieredRateLimiter(window_ms=window_ms, now_fn=now_fn, tiers=tiers)

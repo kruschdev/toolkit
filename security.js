@@ -1238,15 +1238,28 @@ export function createRateLimiter(options = {}) {
         }
     };
 
+    const safeNow = () => {
+        const raw = Number(nowFn());
+        return Number.isFinite(raw) ? raw : Date.now();
+    };
+
     const consume = (rawKey = 'anonymous', cost = 1) => {
         const key = normalizeBucketKey(rawKey);
         const safeCost = sanitizePositiveInt(cost, 1, 1);
-        const now = Number(nowFn());
+        const now = safeNow();
 
         let entry = buckets.get(key);
-        if (entry && now >= entry.resetAt) {
+        if (entry) {
+            // Refresh LRU order on active key hit; expire stale entries immediately
             buckets.delete(key);
-            entry = undefined;
+            if (now >= entry.resetAt) {
+                entry = undefined;
+            } else {
+                if (entry.resetAt - now > safeWindowMs) {
+                    entry.resetAt = now + safeWindowMs;
+                }
+                buckets.set(key, entry);
+            }
         }
 
         if (!entry) {
@@ -1270,7 +1283,7 @@ export function createRateLimiter(options = {}) {
             entry.count += safeCost;
         }
 
-        const remaining = allowed ? Math.max(0, safeMax - entry.count) : 0;
+        const remaining = Math.max(0, safeMax - entry.count);
         const retryAfterSeconds = allowed
             ? 0
             : Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
@@ -1306,6 +1319,52 @@ export function createRateLimiter(options = {}) {
         };
     };
 
+    const refund = (rawKey = 'anonymous', cost = 1, expectedResetMs = null) => {
+        const key = normalizeBucketKey(rawKey);
+        const safeCost = sanitizePositiveInt(cost, 1, 1);
+        const now = safeNow();
+        const entry = buckets.get(key);
+
+        if (!entry || now >= entry.resetAt) {
+            return {
+                refunded: false,
+                key,
+                limit: safeMax,
+                remaining: safeMax,
+                resetMs: entry ? entry.resetAt : 0,
+            };
+        }
+
+        if (expectedResetMs !== null && expectedResetMs !== undefined && entry.resetAt !== expectedResetMs) {
+            return {
+                refunded: false,
+                key,
+                limit: safeMax,
+                remaining: Math.max(0, safeMax - entry.count),
+                resetMs: entry.resetAt,
+            };
+        }
+
+        if (entry.count <= 0) {
+            return {
+                refunded: false,
+                key,
+                limit: safeMax,
+                remaining: safeMax,
+                resetMs: entry.resetAt,
+            };
+        }
+
+        entry.count = Math.max(0, entry.count - safeCost);
+        return {
+            refunded: true,
+            key,
+            limit: safeMax,
+            remaining: Math.max(0, safeMax - entry.count),
+            resetMs: entry.resetAt,
+        };
+    };
+
     const reset = (rawKey) => buckets.delete(normalizeBucketKey(rawKey));
 
     const clear = () => {
@@ -1314,11 +1373,27 @@ export function createRateLimiter(options = {}) {
 
     const size = () => buckets.size;
 
+    const shouldRefundStatus = (statusCode, req, res, refundOnClientError, refundOnStatusCodes) => {
+        if (!Number.isInteger(statusCode)) return false;
+        if (typeof refundOnStatusCodes === 'function') {
+            return Boolean(refundOnStatusCodes(statusCode, req, res));
+        }
+        if (Array.isArray(refundOnStatusCodes) || refundOnStatusCodes instanceof Set) {
+            return Array.from(refundOnStatusCodes).includes(statusCode);
+        }
+        if (refundOnClientError) {
+            return statusCode >= 400 && statusCode < 500 && statusCode !== 429;
+        }
+        return false;
+    };
+
     const middleware = (mwOptions = {}) => {
         const mwOpts = mwOptions && typeof mwOptions === 'object' ? mwOptions : {};
         const keyGenerator = typeof mwOpts.keyGenerator === 'function' ? mwOpts.keyGenerator : null;
         const trustProxy = mwOpts.trustProxy === true;
         const cost = mwOpts.cost !== undefined ? mwOpts.cost : 1;
+        const refundOnClientError = mwOpts.refundOnClientError === true;
+        const refundOnStatusCodes = mwOpts.refundOnStatusCodes ?? null;
 
         return (req, res, next) => {
             const rawKey = keyGenerator
@@ -1345,6 +1420,17 @@ export function createRateLimiter(options = {}) {
                 return result;
             }
 
+            if ((refundOnClientError || refundOnStatusCodes) && typeof res?.once === 'function') {
+                let didRefund = false;
+                res.once('finish', () => {
+                    if (didRefund) return;
+                    if (shouldRefundStatus(res.statusCode, req, res, refundOnClientError, refundOnStatusCodes)) {
+                        didRefund = true;
+                        refund(rawKey, cost, result.resetMs);
+                    }
+                });
+            }
+
             if (typeof next === 'function') {
                 return next();
             }
@@ -1364,6 +1450,7 @@ export function createRateLimiter(options = {}) {
         const result = consume(normalizedKey, cost);
 
         if (result.allowed) {
+            let cachedRefund = null;
             return {
                 allowed: true,
                 headers: result.headers,
@@ -1372,6 +1459,13 @@ export function createRateLimiter(options = {}) {
                 resetMs: result.resetMs,
                 retryAfterSeconds: 0,
                 envelope: result.envelope,
+                refund: () => {
+                    if (cachedRefund) {
+                        return { ...cachedRefund, refunded: false };
+                    }
+                    cachedRefund = refund(normalizedKey, cost, result.resetMs);
+                    return cachedRefund;
+                },
             };
         }
 
@@ -1379,7 +1473,7 @@ export function createRateLimiter(options = {}) {
             allowed: false,
             headers: result.headers,
             limit: result.limit,
-            remaining: 0,
+            remaining: result.remaining,
             resetMs: result.resetMs,
             retryAfterSeconds: result.retryAfterSeconds,
             envelope: result.envelope,
@@ -1403,11 +1497,157 @@ export function createRateLimiter(options = {}) {
 
     return {
         consume,
+        refund,
         reset,
         clear,
         size,
         middleware,
         edgeCheck,
+    };
+}
+
+/**
+ * Compose isolated multi-bucket rate-limit tiers (`general`, `create`, `download`, etc.)
+ * so high-frequency download redirects never starve control-plane traffic and synchronous
+ * `4xx` pre-flight rejections refund only the mutation tier without relaxing the outer cap.
+ *
+ * @param {{
+ *   windowMs?: number,
+ *   nowFn?: () => number,
+ *   tiers?: Record<string, {
+ *     max?: number,
+ *     windowMs?: number,
+ *     maxKeys?: number,
+ *     parent?: string | null,
+ *     refundOnClientError?: boolean,
+ *     tool?: string
+ *   }>
+ * }} [options={}]
+ */
+export function createTieredRateLimiter(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const defaultWindowMs = sanitizePositiveInt(opts.windowMs, 60_000, 100);
+    const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : Date.now;
+    const rawTiers =
+        opts.tiers && typeof opts.tiers === 'object' && !Array.isArray(opts.tiers)
+            ? opts.tiers
+            : {
+                  general: { max: 60, windowMs: defaultWindowMs, parent: null, refundOnClientError: false },
+                  create: { max: 10, windowMs: defaultWindowMs, parent: 'general', refundOnClientError: true },
+                  download: { max: 120, windowMs: defaultWindowMs, parent: null, refundOnClientError: false },
+              };
+
+    const tierMap = new Map();
+    for (const [name, cfg] of Object.entries(rawTiers)) {
+        const tierCfg = cfg && typeof cfg === 'object' ? cfg : {};
+        const limiter = createRateLimiter({
+            max: tierCfg.max ?? tierCfg.maxRequests ?? tierCfg.max_requests,
+            windowMs: tierCfg.windowMs ?? tierCfg.window_ms ?? defaultWindowMs,
+            maxKeys: tierCfg.maxKeys ?? tierCfg.max_keys,
+            nowFn,
+            tool: tierCfg.tool || `security.rateLimit.${name}`,
+        });
+        tierMap.set(name, {
+            name,
+            limiter,
+            parent: typeof tierCfg.parent === 'string' && tierCfg.parent.trim() ? tierCfg.parent.trim() : null,
+            refundOnClientError: (tierCfg.refundOnClientError ?? tierCfg.refund_on_client_error) === true,
+        });
+    }
+
+    const resolveChain = (tierName) => {
+        const chain = [];
+        const visited = new Set();
+        let current = tierMap.get(tierName);
+        if (!current) {
+            throw new Error(`Unknown rate-limit tier: "${String(tierName)}"`);
+        }
+        while (current) {
+            if (visited.has(current.name)) {
+                throw new Error(`Cyclic rate-limit tier parent chain at "${current.name}"`);
+            }
+            visited.add(current.name);
+            chain.unshift(current);
+            if (current.parent) {
+                const next = tierMap.get(current.parent);
+                if (!next) {
+                    throw new Error(`Unknown parent rate-limit tier: "${current.parent}"`);
+                }
+                current = next;
+            } else {
+                current = null;
+            }
+        }
+        return chain;
+    };
+
+    // Fail closed at construction if any tier references a missing or cyclic parent
+    for (const name of tierMap.keys()) {
+        resolveChain(name);
+    }
+
+    const consume = (tierName, rawKey = 'anonymous', cost = 1) => {
+        const chain = resolveChain(tierName);
+        const consumed = [];
+
+        for (const node of chain) {
+            const res = node.limiter.consume(rawKey, cost);
+            if (!res.allowed) {
+                // Roll back already-consumed parent buckets so a 429 never leaks parent quota
+                for (const prev of consumed) {
+                    prev.node.limiter.refund(rawKey, cost, prev.res.resetMs);
+                }
+                return {
+                    ...res,
+                    tier: tierName,
+                    bindingTier: node.name,
+                    refundClientError: () => ({ refundedTiers: [] }),
+                };
+            }
+            consumed.push({ node, res });
+        }
+
+        // Report the most-specific (leaf) tier headers per standard API bucket convention
+        const leaf = consumed[consumed.length - 1];
+        let clientErrorRefunded = false;
+
+        const refundClientError = (statusCode = 400) => {
+            if (clientErrorRefunded) return { refundedTiers: [] };
+            if (!Number.isInteger(statusCode) || statusCode < 400 || statusCode >= 500 || statusCode === 429) {
+                return { refundedTiers: [] };
+            }
+            clientErrorRefunded = true;
+            const refundedTiers = [];
+            for (const entry of consumed) {
+                if (entry.node.refundOnClientError) {
+                    const r = entry.node.limiter.refund(rawKey, cost, entry.res.resetMs);
+                    if (r.refunded) refundedTiers.push(entry.node.name);
+                }
+            }
+            return { refundedTiers };
+        };
+
+        return {
+            ...leaf.res,
+            tier: tierName,
+            bindingTier: leaf.node.name,
+            refundClientError,
+        };
+    };
+
+    const getTier = (tierName) => tierMap.get(tierName)?.limiter ?? null;
+
+    const clear = () => {
+        for (const node of tierMap.values()) {
+            node.limiter.clear();
+        }
+    };
+
+    return {
+        consume,
+        getTier,
+        clear,
+        tiers: Array.from(tierMap.keys()),
     };
 }
 

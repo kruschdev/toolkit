@@ -483,6 +483,7 @@ const ranked = fuseRrfResults([ftsHits, vectorHits], { k: 60, idKey: 'id', limit
             'validateOutboundUrl',
             'safeFetch',
             'createRateLimiter',
+            'createTieredRateLimiter',
             'DEFAULT_SCRUB_MARKERS',
             'scrubSensitiveText',
             'scrubSensitiveData',
@@ -581,6 +582,10 @@ hits = pg_vector_search(conn, table="statutes", vector=query_vec, select_columns
             'verify_bearer_token',
             'is_private_or_reserved_ip',
             'validate_outbound_url',
+            'RateLimiter',
+            'create_rate_limiter',
+            'TieredRateLimiter',
+            'create_tiered_rate_limiter',
             'DEFAULT_NON_SECRET_ENV_KEYS',
             'extract_secret_env',
             'create_secret_value_masker',
@@ -630,7 +635,11 @@ const checked = validateSchema(CreateUser, reqBody);`,
             'sanitizeUploadFilename',
             'sniffMimeMagic',
             'verifyUploadMime',
-            'parseBoundedMultipart'
+            'parseBoundedMultipart',
+            'DEFAULT_SAFE_ZIP_LIMITS',
+            'CAPTURE_EXIF_HEAD_BYTES',
+            'inspectSafeZipArchive',
+            'readJpegCaptureExif'
         ],
         summary: 'Stream-draining O(N) multipart/form-data parser with pre-buffer byte ceilings, path-traversal filename sanitizer, and magic-byte MIME verification.',
         snippet: `import { parseBoundedMultipart } from '@krusch/toolkit/upload';
@@ -699,7 +708,11 @@ res = validate_payload({"type": "object", "required": ["count"], "properties": {
             'sanitize_upload_filename',
             'sniff_mime_magic',
             'verify_upload_mime',
-            'read_bounded_upload'
+            'read_bounded_upload',
+            'DEFAULT_SAFE_ZIP_LIMITS',
+            'CAPTURE_EXIF_HEAD_BYTES',
+            'inspect_safe_zip_archive',
+            'read_jpeg_capture_exif'
         ],
         summary: 'Stdlib Python upload filename sanitizer, binary magic-byte sniffer (blocking SVG XSS under image/*), and chunk-bounded async UploadFile reader.',
         snippet: `from krusch_toolkit.upload import read_bounded_upload

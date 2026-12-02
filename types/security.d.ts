@@ -103,10 +103,23 @@ export interface RateLimitConsumeResult {
 
 export type RateLimitNextFn = (err?: unknown) => unknown;
 
+export interface RateLimitRefundResult {
+    refunded: boolean;
+    key: string;
+    limit: number;
+    remaining: number;
+    resetMs: number;
+}
+
 export interface RateLimitMiddlewareOptions<TReq = IncomingMessage & Record<string, any>> {
     keyGenerator?: (req: TReq) => string;
     trustProxy?: boolean;
     cost?: number;
+    refundOnClientError?: boolean;
+    refundOnStatusCodes?:
+        | readonly number[]
+        | ReadonlySet<number>
+        | ((statusCode: number, req: TReq, res: ServerResponse & Record<string, any>) => boolean);
 }
 
 export type RateLimitMiddleware<
@@ -128,6 +141,7 @@ export interface RateLimitEdgeAllowedResult {
     resetMs: number;
     retryAfterSeconds: 0;
     envelope: OkEnvelope<RateLimitAllowedData>;
+    refund: () => RateLimitRefundResult;
     response?: undefined;
 }
 
@@ -135,7 +149,7 @@ export interface RateLimitEdgeBlockedResult {
     allowed: false;
     headers: RateLimitHeaders;
     limit: number;
-    remaining: 0;
+    remaining: number;
     resetMs: number;
     retryAfterSeconds: number;
     envelope: ErrorEnvelope<RateLimitErrorDetails>;
@@ -148,6 +162,7 @@ export type RateLimitEdgeCheckResult =
 
 export interface RateLimiter {
     consume(rawKey?: string, cost?: number): RateLimitConsumeResult;
+    refund(rawKey?: string, cost?: number, expectedResetMs?: number | null): RateLimitRefundResult;
     reset(rawKey: string): boolean;
     clear(): void;
     size(): number;
@@ -158,6 +173,34 @@ export interface RateLimiter {
         options?: RateLimitMiddlewareOptions<TReq>
     ): RateLimitMiddleware<TReq, TRes>;
     edgeCheck(request: Request, options?: RateLimitEdgeCheckOptions): RateLimitEdgeCheckResult;
+}
+
+export interface TieredRateLimitTierConfig {
+    max?: number;
+    windowMs?: number;
+    maxKeys?: number;
+    parent?: string | null;
+    refundOnClientError?: boolean;
+    tool?: string;
+}
+
+export interface CreateTieredRateLimiterOptions {
+    windowMs?: number;
+    nowFn?: () => number;
+    tiers?: Record<string, TieredRateLimitTierConfig>;
+}
+
+export interface TieredRateLimitConsumeResult extends RateLimitConsumeResult {
+    tier: string;
+    bindingTier: string;
+    refundClientError: (statusCode?: number) => { refundedTiers: string[] };
+}
+
+export interface TieredRateLimiter {
+    consume(tierName: string, rawKey?: string, cost?: number): TieredRateLimitConsumeResult;
+    getTier(tierName: string): RateLimiter | null;
+    clear(): void;
+    readonly tiers: string[];
 }
 
 export declare function isPrivateOrReservedIp(
@@ -177,6 +220,10 @@ export declare function safeFetch(
 ): Promise<LegoEnvelope<SafeFetchData, SsrfErrorDetails>>;
 
 export declare function createRateLimiter(options?: CreateRateLimiterOptions): RateLimiter;
+
+export declare function createTieredRateLimiter(
+    options?: CreateTieredRateLimiterOptions
+): TieredRateLimiter;
 
 export interface ScrubMarkers {
     readonly token: string;

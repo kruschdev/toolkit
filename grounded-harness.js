@@ -13392,3 +13392,984 @@ export function createDeterministicStepMeter(options = {}) {
         snapshot,
     };
 }
+
+// ---------------------------------------------------------------------------
+// Spatial Capture Geometry, Settle Gate, Motion-Blur, Keyframe Sampler &
+// Tri-State Input Suitability Gate
+// ---------------------------------------------------------------------------
+
+export const SPATIAL_CAPTURE_DEFAULTS = Object.freeze({
+    settleSeconds: 0.5,
+    maxFrameGapSeconds: 0.5,
+    maxLinearSpeedMps: 5.0,
+    maxAngularSpeedDps: 720.0,
+    minSampleIntervalSeconds: 0.12,
+    minTranslationDeltaM: 0.07,
+    minRotationDeltaDeg: 10.0,
+    heartbeatIntervalSeconds: 0.35,
+    heartbeatMinTranslationDeltaM: 0.01,
+    heartbeatMinRotationDeltaDeg: 1.5,
+    maxFrames: 5000,
+    nominalSceneDepthM: 2.0,
+    coachBlurPx: 24.0,
+    dropBlurPx: 64.0,
+    orthonormalTolerance: 1e-4,
+    finalRowTolerance: 1e-6,
+});
+
+export const INPUT_SUITABILITY_ISSUE_CODES = Object.freeze([
+    'extreme_viewpoint',
+    'watermark_or_label',
+    'tight_space',
+    'low_quality',
+    'non_scene',
+    'people_present',
+    'other',
+]);
+
+const SUITABILITY_FIX_OPTION_CATALOG = Object.freeze({
+    extreme_viewpoint: Object.freeze({
+        id: 'enable_panorama_mode',
+        issueCode: 'extreme_viewpoint',
+        label: 'Level camera or mark as 360 panorama',
+        description: 'Re-capture with a level horizon or submit as a 2:1 equirectangular panorama.',
+    }),
+    watermark_or_label: Object.freeze({
+        id: 'remove_text_overlays',
+        issueCode: 'watermark_or_label',
+        label: 'Remove watermarks and overlays',
+        description: 'Crop or inpaint logos, timestamps, captions, or UI chrome before reconstruction.',
+    }),
+    tight_space: Object.freeze({
+        id: 'reframe_wider_angle',
+        issueCode: 'tight_space',
+        label: 'Step back for wider room context',
+        description: 'Include surrounding floor, walls, and ceiling boundaries for reliable spatial scale.',
+    }),
+    low_quality: Object.freeze({
+        id: 'reshoot_steady_lighting',
+        issueCode: 'low_quality',
+        label: 'Re-capture sharp, well-lit frame',
+        description: 'Reduce motion blur, noise, compression artifacts, or extreme exposure clipping.',
+    }),
+    non_scene: Object.freeze({
+        id: 'supply_3d_space_photo',
+        issueCode: 'non_scene',
+        label: 'Provide an interior or exterior space photo',
+        description: 'Replace isolated cutouts, documents, charts, or 2D screenshots with a 3D environment view.',
+    }),
+    people_present: Object.freeze({
+        id: 'remove_people_or_inpaint',
+        issueCode: 'people_present',
+        label: 'Capture unoccupied space or mask subjects',
+        description: 'Static 3D reconstructions avoid ghosting artifacts when people are absent from frames.',
+    }),
+    other: Object.freeze({
+        id: 'review_framing_and_geometry',
+        issueCode: 'other',
+        label: 'Review framing and geometry cues',
+        description: 'Adjust camera framing to expose clear structural depth cues.',
+    }),
+});
+
+function isValid4x4RowMajor(mat) {
+    if (!Array.isArray(mat) || mat.length !== 4) return false;
+    for (let r = 0; r < 4; r++) {
+        const row = mat[r];
+        if (!Array.isArray(row) || row.length !== 4) return false;
+        for (let c = 0; c < 4; c++) {
+            if (typeof row[c] !== 'number' || !Number.isFinite(row[c])) return false;
+        }
+    }
+    return true;
+}
+
+function det3x3(m) {
+    return (
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+        m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+        m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    );
+}
+
+function inspectRigidMatrix4x4(
+    mat,
+    orthonormalTolerance = SPATIAL_CAPTURE_DEFAULTS.orthonormalTolerance,
+    finalRowTolerance = SPATIAL_CAPTURE_DEFAULTS.finalRowTolerance
+) {
+    if (!Array.isArray(mat) || mat.length !== 4 || mat.some((r) => !Array.isArray(r) || r.length !== 4)) {
+        return { ok: false, code: 'MATRIX_DIMENSIONS', message: 'Expected a 4x4 row-major matrix' };
+    }
+    for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+            if (typeof mat[r][c] !== 'number' || !Number.isFinite(mat[r][c])) {
+                return { ok: false, code: 'MATRIX_NON_FINITE', message: `Non-finite value at [${r}][${c}]` };
+            }
+        }
+    }
+    if (
+        Math.abs(mat[3][0]) > finalRowTolerance ||
+        Math.abs(mat[3][1]) > finalRowTolerance ||
+        Math.abs(mat[3][2]) > finalRowTolerance ||
+        Math.abs(mat[3][3] - 1) > finalRowTolerance
+    ) {
+        return { ok: false, code: 'MATRIX_FINAL_ROW', message: 'Bottom row must be [0, 0, 0, 1]' };
+    }
+    for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) {
+            const dot = mat[0][i] * mat[0][j] + mat[1][i] * mat[1][j] + mat[2][i] * mat[2][j];
+            const target = i === j ? 1 : 0;
+            if (Math.abs(dot - target) > orthonormalTolerance) {
+                return {
+                    ok: false,
+                    code: 'ROTATION_NOT_ORTHONORMAL',
+                    message: `Upper 3x3 rotation violates R^T R = I at (${i},${j}) (got ${dot.toFixed(6)})`,
+                };
+            }
+        }
+    }
+    const det = det3x3(mat);
+    if (Math.abs(det - 1) > orthonormalTolerance) {
+        return {
+            ok: false,
+            code: 'ROTATION_IMPROPER_DET',
+            message: `Upper 3x3 determinant must be +1 (got ${det.toFixed(6)})`,
+        };
+    }
+    return { ok: true, code: null, message: null };
+}
+
+function rotationDeltaDegFromMat3(rPrev, rCurr) {
+    // trace(R_prev^T * R_curr) = sum_{i,j} rPrev[i][j] * rCurr[i][j]
+    let trace = 0;
+    for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) {
+            trace += rPrev[i][j] * rCurr[i][j];
+        }
+    }
+    const cosAngle = Math.max(-1, Math.min(1, (trace - 1) * 0.5));
+    return (Math.acos(cosAngle) * 180) / Math.PI;
+}
+
+function vectorAngleDeg(a, b) {
+    const la = Math.hypot(a[0], a[1], a[2]);
+    const lb = Math.hypot(b[0], b[1], b[2]);
+    if (la <= 1e-9 || lb <= 1e-9) return 0;
+    const dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb);
+    const clamped = Math.max(-1, Math.min(1, dot));
+    return (Math.acos(clamped) * 180) / Math.PI;
+}
+
+/**
+ * Convert a row-major 4x4 `arkit_world_from_camera` rigid pose (+Y up, -Z forward camera)
+ * into OpenCV `camera_from_world` (+X right, +Y down, +Z forward) via:
+ *   `diag(1, -1, -1, 1) * inverse(arkit_world_from_camera)`.
+ *
+ * Left-multiplication flips camera axes (not world axes).
+ */
+export function arkitWorldFromCameraToOpenCv(arkitWorldFromCamera) {
+    const check = inspectRigidMatrix4x4(arkitWorldFromCamera);
+    if (!check.ok) {
+        throw new Error(`Invalid rigid pose matrix (${check.code}): ${check.message}`);
+    }
+    // Rigid inverse: R_inv = R^T, t_inv = -R^T * t
+    const r00 = arkitWorldFromCamera[0][0];
+    const r01 = arkitWorldFromCamera[1][0];
+    const r02 = arkitWorldFromCamera[2][0];
+    const r10 = arkitWorldFromCamera[0][1];
+    const r11 = arkitWorldFromCamera[1][1];
+    const r12 = arkitWorldFromCamera[2][1];
+    const r20 = arkitWorldFromCamera[0][2];
+    const r21 = arkitWorldFromCamera[1][2];
+    const r22 = arkitWorldFromCamera[2][2];
+
+    const tx = arkitWorldFromCamera[0][3];
+    const ty = arkitWorldFromCamera[1][3];
+    const tz = arkitWorldFromCamera[2][3];
+
+    const invTx = -(r00 * tx + r01 * ty + r02 * tz);
+    const invTy = -(r10 * tx + r11 * ty + r12 * tz);
+    const invTz = -(r20 * tx + r21 * ty + r22 * tz);
+
+    // Left-multiply by diag(1, -1, -1, 1): negate rows 1 and 2
+    return [
+        [r00, r01, r02, invTx],
+        [-r10, -r11, -r12, -invTy],
+        [-r20, -r21, -r22, -invTz],
+        [0, 0, 0, 1],
+    ];
+}
+
+/**
+ * Convert an OpenCV RDF point `[x, y, z]` (+X right, +Y down, +Z forward) into a
+ * `+Y` up right-handed world point `[x, -y, -z]` (180-degree X-axis rotation).
+ */
+export function openCvPointToYUpWorld(point3) {
+    if (!Array.isArray(point3) || point3.length !== 3 || point3.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+        throw new Error('openCvPointToYUpWorld expects a finite 3-element vector [x, y, z]');
+    }
+    return [point3[0], -point3[1], -point3[2]];
+}
+
+/**
+ * Convert an OpenCV `camera_from_splat` 4x4 matrix into `camera_from_viewer` for a
+ * `+Y` up viewer (`camera_from_viewer = camera_from_splat * diag(1, -1, -1, 1)`).
+ */
+export function openCvCameraFromWorldToYUpViewer(cameraFromSplat) {
+    const check = inspectRigidMatrix4x4(cameraFromSplat);
+    if (!check.ok) {
+        throw new Error(`Invalid camera matrix (${check.code}): ${check.message}`);
+    }
+    return [
+        [cameraFromSplat[0][0], -cameraFromSplat[0][1], -cameraFromSplat[0][2], cameraFromSplat[0][3]],
+        [cameraFromSplat[1][0], -cameraFromSplat[1][1], -cameraFromSplat[1][2], cameraFromSplat[1][3]],
+        [cameraFromSplat[2][0], -cameraFromSplat[2][1], -cameraFromSplat[2][2], cameraFromSplat[2][3]],
+        [0, 0, 0, 1],
+    ];
+}
+
+/**
+ * Project a 3D world point through a row-major 4x4 OpenCV `camera_from_world` matrix and
+ * pinhole camera intrinsics `{ fxPx, fyPx, cxPx, cyPx }` into pixel coordinates `[u, v]`.
+ */
+export function projectWorldPointToPixel(pointWorld, cameraFromWorld, intrinsics) {
+    if (!Array.isArray(pointWorld) || pointWorld.length !== 3 || pointWorld.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+        throw new Error('pointWorld must be a finite [x, y, z] tuple');
+    }
+    if (!isValid4x4RowMajor(cameraFromWorld)) {
+        throw new Error('cameraFromWorld must be a finite 4x4 row-major matrix');
+    }
+    const intr = intrinsics && typeof intrinsics === 'object' ? intrinsics : {};
+    const fx = intr.fxPx !== undefined ? intr.fxPx : intr.fx_px;
+    const fy = intr.fyPx !== undefined ? intr.fyPx : intr.fy_px;
+    const cx = intr.cxPx !== undefined ? intr.cxPx : intr.cx_px;
+    const cy = intr.cyPx !== undefined ? intr.cyPx : intr.cy_px;
+    if (![fx, fy, cx, cy].every(isStrictFiniteNumber) || fx <= 0 || fy <= 0) {
+        throw new Error('intrinsics must provide finite positive fxPx, fyPx and finite cxPx, cyPx');
+    }
+
+    const [wx, wy, wz] = pointWorld;
+    const xc = cameraFromWorld[0][0] * wx + cameraFromWorld[0][1] * wy + cameraFromWorld[0][2] * wz + cameraFromWorld[0][3];
+    const yc = cameraFromWorld[1][0] * wx + cameraFromWorld[1][1] * wy + cameraFromWorld[1][2] * wz + cameraFromWorld[1][3];
+    const zc = cameraFromWorld[2][0] * wx + cameraFromWorld[2][1] * wy + cameraFromWorld[2][2] * wz + cameraFromWorld[2][3];
+    const inFront = zc > 1e-9;
+
+    return {
+        inFront,
+        cameraPoint: [xc, yc, zc],
+        pixel: inFront ? [fx * (xc / zc) + cx, fy * (yc / zc) + cy] : null,
+    };
+}
+
+function isValid3x3RotationMatrix(mat, tol = SPATIAL_CAPTURE_DEFAULTS.orthonormalTolerance) {
+    if (!Array.isArray(mat) || mat.length !== 3) return false;
+    for (let r = 0; r < 3; r++) {
+        const row = mat[r];
+        if (!Array.isArray(row) || row.length !== 3) return false;
+        for (let c = 0; c < 3; c++) {
+            if (!isStrictFiniteNumber(row[c])) return false;
+        }
+    }
+    for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) {
+            const dot = mat[0][i] * mat[0][j] + mat[1][i] * mat[1][j] + mat[2][i] * mat[2][j];
+            if (Math.abs(dot - (i === j ? 1 : 0)) > tol) return false;
+        }
+    }
+    return Math.abs(det3x3(mat) - 1) <= tol;
+}
+
+function isValidVec3Finite(v) {
+    return (
+        Array.isArray(v) &&
+        v.length === 3 &&
+        isStrictFiniteNumber(v[0]) &&
+        isStrictFiniteNumber(v[1]) &&
+        isStrictFiniteNumber(v[2])
+    );
+}
+
+function isValidNonZeroVec3(v) {
+    return isValidVec3Finite(v) && Math.hypot(v[0], v[1], v[2]) > 1e-9;
+}
+
+/**
+ * Validate a sequence of row-major 4x4 camera pose matrices for orthonormality, proper
+ * determinant (`+1`), `[0, 0, 0, 1]` final row, and optional inter-frame velocity discontinuities.
+ */
+export function validateCameraTrajectory(matrices, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const orthonormalTolerance = Number.isFinite(opts.orthonormalTolerance) && opts.orthonormalTolerance > 0
+        ? opts.orthonormalTolerance
+        : SPATIAL_CAPTURE_DEFAULTS.orthonormalTolerance;
+    const finalRowTolerance = Number.isFinite(opts.finalRowTolerance) && opts.finalRowTolerance > 0
+        ? opts.finalRowTolerance
+        : SPATIAL_CAPTURE_DEFAULTS.finalRowTolerance;
+    const maxIssuesPerCode = Number.isInteger(opts.maxIssuesPerCode) && opts.maxIssuesPerCode > 0
+        ? opts.maxIssuesPerCode
+        : 5;
+    const timestamps = Array.isArray(opts.timestampsSeconds) ? opts.timestampsSeconds : null;
+    const maxLinearSpeedMps = Number.isFinite(opts.maxLinearSpeedMps) && opts.maxLinearSpeedMps > 0
+        ? opts.maxLinearSpeedMps
+        : SPATIAL_CAPTURE_DEFAULTS.maxLinearSpeedMps;
+    const maxAngularSpeedDps = Number.isFinite(opts.maxAngularSpeedDps) && opts.maxAngularSpeedDps > 0
+        ? opts.maxAngularSpeedDps
+        : SPATIAL_CAPTURE_DEFAULTS.maxAngularSpeedDps;
+    const poseConvention = opts.poseConvention === 'world_from_camera' ? 'world_from_camera' : 'camera_from_world';
+
+    const issues = [];
+    const codeCounts = new Map();
+    const pushIssue = (code, message, frameIndex) => {
+        const prev = codeCounts.get(code) || 0;
+        if (prev >= maxIssuesPerCode) return;
+        codeCounts.set(code, prev + 1);
+        issues.push({ code, message, frameIndex });
+    };
+
+    if (!Array.isArray(matrices) || matrices.length === 0) {
+        pushIssue('TRAJECTORY_EMPTY', 'Trajectory must be a non-empty array of 4x4 pose matrices', -1);
+        return { ok: false, frameCount: 0, issues };
+    }
+
+    if (
+        Number.isInteger(opts.expectedCount) &&
+        opts.expectedCount >= 0 &&
+        matrices.length !== opts.expectedCount
+    ) {
+        pushIssue(
+            'TRAJECTORY_COUNT_MISMATCH',
+            `Expected ${opts.expectedCount} trajectory matrices, received ${matrices.length}`,
+            -1
+        );
+    }
+
+    if (timestamps && timestamps.length !== matrices.length) {
+        pushIssue(
+            'TIMESTAMP_COUNT_MISMATCH',
+            `Expected ${matrices.length} timestamps to match trajectory length, received ${timestamps.length}`,
+            -1
+        );
+    }
+
+    let prevMat = null;
+    let prevTs = null;
+    let prevCamPos = null;
+
+    for (let i = 0; i < matrices.length; i++) {
+        const mat = matrices[i];
+        const check = inspectRigidMatrix4x4(mat, orthonormalTolerance, finalRowTolerance);
+        if (!check.ok) {
+            pushIssue(check.code, `Frame ${i}: ${check.message}`, i);
+            prevMat = null;
+            prevTs = null;
+            prevCamPos = null;
+            continue;
+        }
+
+        // Camera center in world coords: t for world_from_camera, -R^T * t for camera_from_world
+        const camPos =
+            poseConvention === 'world_from_camera'
+                ? [mat[0][3], mat[1][3], mat[2][3]]
+                : [
+                      -(mat[0][0] * mat[0][3] + mat[1][0] * mat[1][3] + mat[2][0] * mat[2][3]),
+                      -(mat[0][1] * mat[0][3] + mat[1][1] * mat[1][3] + mat[2][1] * mat[2][3]),
+                      -(mat[0][2] * mat[0][3] + mat[1][2] * mat[1][3] + mat[2][2] * mat[2][3]),
+                  ];
+
+        if (timestamps && i < timestamps.length) {
+            const ts = timestamps[i];
+            if (!isStrictFiniteNumber(ts)) {
+                pushIssue('TIMESTAMP_INVALID', `Frame ${i}: non-finite timestamp`, i);
+                prevTs = null;
+            } else if (prevTs !== null && prevMat !== null && prevCamPos !== null) {
+                const dt = ts - prevTs;
+                if (dt <= 0) {
+                    pushIssue('TIMESTAMPS_NOT_INCREASING', `Frame ${i}: timestamp ${ts} <= previous ${prevTs}`, i);
+                    // Keep prior high-water mark so an out-of-order frame does not poison frame i+1
+                    continue;
+                } else {
+                    const dist = Math.hypot(
+                        camPos[0] - prevCamPos[0],
+                        camPos[1] - prevCamPos[1],
+                        camPos[2] - prevCamPos[2]
+                    );
+                    const linSpeed = dist / dt;
+                    const angDeg = rotationDeltaDegFromMat3(prevMat, mat);
+                    const angSpeed = angDeg / dt;
+                    if (linSpeed > maxLinearSpeedMps || angSpeed > maxAngularSpeedDps) {
+                        pushIssue(
+                            'POSE_DISCONTINUITY',
+                            `Frame ${i}: pose discontinuity (${linSpeed.toFixed(2)} m/s, ${angSpeed.toFixed(1)} deg/s)`,
+                            i
+                        );
+                    }
+                    prevTs = ts;
+                }
+            } else {
+                prevTs = ts;
+            }
+        }
+
+        prevMat = mat;
+        prevCamPos = camPos;
+    }
+
+    return {
+        ok: issues.length === 0,
+        frameCount: matrices.length,
+        issues,
+    };
+}
+
+/**
+ * Predict pixel motion blur during handheld camera capture using:
+ *   `blur_px = fx * |angular_speed_rad_s| * exposure_s + fx * (|lateral_speed_m_s| / scene_depth_m) * exposure_s`.
+ */
+export function estimateMotionBlurPixels(params = {}) {
+    const p = params && typeof params === 'object' ? params : {};
+    const fxPx = p.fxPx !== undefined ? p.fxPx : p.fx_px;
+    const angularSpeedRadS = p.angularSpeedRadS !== undefined ? p.angularSpeedRadS : (p.angular_speed_rad_s !== undefined ? p.angular_speed_rad_s : 0);
+    const lateralSpeedMS = p.lateralSpeedMS !== undefined ? p.lateralSpeedMS : (p.lateral_speed_m_s !== undefined ? p.lateral_speed_m_s : 0);
+    const exposureSeconds = p.exposureSeconds !== undefined ? p.exposureSeconds : (p.exposure_s !== undefined ? p.exposure_s : 0);
+    const sceneDepthM = p.sceneDepthM !== undefined ? p.sceneDepthM : (p.scene_depth_m !== undefined ? p.scene_depth_m : SPATIAL_CAPTURE_DEFAULTS.nominalSceneDepthM);
+    const coachThresholdPx = p.coachThresholdPx !== undefined ? p.coachThresholdPx : SPATIAL_CAPTURE_DEFAULTS.coachBlurPx;
+    const dropThresholdPx = p.dropThresholdPx !== undefined ? p.dropThresholdPx : SPATIAL_CAPTURE_DEFAULTS.dropBlurPx;
+
+    if (!isStrictFiniteNumber(fxPx) || fxPx <= 0) {
+        throw new Error('fxPx must be a positive finite number');
+    }
+    if (!isStrictFiniteNumber(angularSpeedRadS) || !isStrictFiniteNumber(lateralSpeedMS) || !isStrictFiniteNumber(exposureSeconds) || exposureSeconds < 0) {
+        throw new Error('angularSpeedRadS, lateralSpeedMS, and non-negative exposureSeconds must be finite');
+    }
+    if (!isStrictFiniteNumber(sceneDepthM) || sceneDepthM <= 0) {
+        throw new Error('sceneDepthM must be a positive finite number');
+    }
+    if (!isStrictFiniteNumber(coachThresholdPx) || coachThresholdPx < 0 || !isStrictFiniteNumber(dropThresholdPx) || dropThresholdPx < 0) {
+        throw new Error('coachThresholdPx and dropThresholdPx must be non-negative finite numbers');
+    }
+
+    const rotationalBlurPx = fxPx * Math.abs(angularSpeedRadS) * exposureSeconds;
+    const translationalBlurPx = fxPx * (Math.abs(lateralSpeedMS) / sceneDepthM) * exposureSeconds;
+    const blurPx = rotationalBlurPx + translationalBlurPx;
+
+    return {
+        blurPx,
+        rotationalBlurPx,
+        translationalBlurPx,
+        shouldCoach: blurPx >= coachThresholdPx,
+        shouldDrop: blurPx > dropThresholdPx,
+    };
+}
+
+/**
+ * Tracking settle gate preventing mixed-epoch trajectories caused by silent SLAM/ARKit
+ * relocalization jumps. Holds sampling until tracking is continuously normal for
+ * `settleSeconds` (default `0.5s`) with no frame gap `> maxFrameGapSeconds` and no pose
+ * jump exceeding `maxLinearSpeedMps` (`5 m/s`) or `maxAngularSpeedDps` (`720 deg/s`).
+ */
+export function createTrackingSettleGate(policy = {}) {
+    const cfg = policy && typeof policy === 'object' ? policy : {};
+    const settleSeconds = Number.isFinite(cfg.settleSeconds) && cfg.settleSeconds >= 0
+        ? cfg.settleSeconds
+        : SPATIAL_CAPTURE_DEFAULTS.settleSeconds;
+    const maxFrameGapSeconds = Number.isFinite(cfg.maxFrameGapSeconds) && cfg.maxFrameGapSeconds > 0
+        ? cfg.maxFrameGapSeconds
+        : SPATIAL_CAPTURE_DEFAULTS.maxFrameGapSeconds;
+    const maxLinearSpeedMps = Number.isFinite(cfg.maxLinearSpeedMps) && cfg.maxLinearSpeedMps > 0
+        ? cfg.maxLinearSpeedMps
+        : SPATIAL_CAPTURE_DEFAULTS.maxLinearSpeedMps;
+    const maxAngularSpeedDps = Number.isFinite(cfg.maxAngularSpeedDps) && cfg.maxAngularSpeedDps > 0
+        ? cfg.maxAngularSpeedDps
+        : SPATIAL_CAPTURE_DEFAULTS.maxAngularSpeedDps;
+
+    let normalStartTs = null;
+    let lastTs = null;
+    let lastPos = null;
+    let lastRot = null;
+    let discontinuityCount = 0;
+
+    const resetWindow = () => {
+        normalStartTs = null;
+        lastTs = null;
+        lastPos = null;
+        lastRot = null;
+    };
+
+    const reset = () => {
+        resetWindow();
+        discontinuityCount = 0;
+    };
+
+    const observe = (frame = {}) => {
+        const ts = frame.timestampS !== undefined ? frame.timestampS : frame.timestamp;
+        const trackingNormal = frame.trackingNormal === true;
+        const hasPos = frame.position !== undefined && frame.position !== null;
+        const hasRot = frame.rotationMatrix !== undefined && frame.rotationMatrix !== null;
+
+        if (!isStrictFiniteNumber(ts) || !trackingNormal) {
+            resetWindow();
+            return {
+                settled: false,
+                reason: !isStrictFiniteNumber(ts) ? 'invalid_timestamp' : 'tracking_not_normal',
+                continuousNormalSeconds: 0,
+                linearSpeedMps: 0,
+                angularSpeedDps: 0,
+            };
+        }
+
+        if ((hasPos && !isValidVec3Finite(frame.position)) || (hasRot && !isValid3x3RotationMatrix(frame.rotationMatrix))) {
+            resetWindow();
+            return {
+                settled: false,
+                reason: 'invalid_pose',
+                continuousNormalSeconds: 0,
+                linearSpeedMps: 0,
+                angularSpeedDps: 0,
+            };
+        }
+
+        const pos = hasPos ? [frame.position[0], frame.position[1], frame.position[2]] : null;
+        const rot = hasRot
+            ? [
+                  [frame.rotationMatrix[0][0], frame.rotationMatrix[0][1], frame.rotationMatrix[0][2]],
+                  [frame.rotationMatrix[1][0], frame.rotationMatrix[1][1], frame.rotationMatrix[1][2]],
+                  [frame.rotationMatrix[2][0], frame.rotationMatrix[2][1], frame.rotationMatrix[2][2]],
+              ]
+            : null;
+
+        let linearSpeedMps = 0;
+        let angularSpeedDps = 0;
+
+        if (lastTs !== null) {
+            const dt = ts - lastTs;
+            if (dt <= 0) {
+                // Drop late/out-of-order frame without regressing the high-water timestamp
+                return {
+                    settled: false,
+                    reason: 'non_monotonic_timestamp',
+                    continuousNormalSeconds: 0,
+                    linearSpeedMps: 0,
+                    angularSpeedDps: 0,
+                };
+            }
+            if (dt > maxFrameGapSeconds) {
+                normalStartTs = ts;
+                lastTs = ts;
+                lastPos = pos;
+                lastRot = rot;
+                return {
+                    settled: false,
+                    reason: 'frame_gap_reset',
+                    continuousNormalSeconds: 0,
+                    linearSpeedMps: 0,
+                    angularSpeedDps: 0,
+                };
+            }
+
+            if (pos && lastPos) {
+                const dist = Math.hypot(pos[0] - lastPos[0], pos[1] - lastPos[1], pos[2] - lastPos[2]);
+                linearSpeedMps = dist / dt;
+            }
+            if (rot && lastRot) {
+                angularSpeedDps = rotationDeltaDegFromMat3(lastRot, rot) / dt;
+            }
+
+            if (linearSpeedMps > maxLinearSpeedMps || angularSpeedDps > maxAngularSpeedDps) {
+                discontinuityCount += 1;
+                normalStartTs = ts;
+                lastTs = ts;
+                lastPos = pos;
+                lastRot = rot;
+                return {
+                    settled: false,
+                    reason: 'pose_discontinuity_reset',
+                    continuousNormalSeconds: 0,
+                    linearSpeedMps,
+                    angularSpeedDps,
+                };
+            }
+        } else {
+            normalStartTs = ts;
+        }
+
+        lastTs = ts;
+        lastPos = pos;
+        lastRot = rot;
+        const continuousNormalSeconds = normalStartTs === null ? 0 : Math.max(0, ts - normalStartTs);
+        const settled = continuousNormalSeconds + 1e-9 >= settleSeconds;
+
+        return {
+            settled,
+            reason: settled ? 'settled' : 'settling',
+            continuousNormalSeconds,
+            linearSpeedMps,
+            angularSpeedDps,
+        };
+    };
+
+    const snapshot = () => ({
+        normalStartTs,
+        lastTs,
+        discontinuityCount,
+        settleSeconds,
+        maxFrameGapSeconds,
+        maxLinearSpeedMps,
+        maxAngularSpeedDps,
+    });
+
+    return { observe, reset, snapshot };
+}
+
+/**
+ * Pure pose-graph keyframe sampler emitting 0 frames while stationary and gating
+ * sampling on minimum interval (`0.12s`), translation (`7 cm`), rotation (`10 deg`,
+ * including full 3D roll when `rotationMatrix` is supplied), and slow-sweep heartbeat
+ * (`0.35s` with `1 cm` / `1.5 deg`) up to `maxFrames`.
+ */
+export function createContinuousScanSampler(policy = {}) {
+    const cfg = policy && typeof policy === 'object' ? policy : {};
+    const minSampleIntervalSeconds = Number.isFinite(cfg.minSampleIntervalSeconds) && cfg.minSampleIntervalSeconds >= 0
+        ? cfg.minSampleIntervalSeconds
+        : SPATIAL_CAPTURE_DEFAULTS.minSampleIntervalSeconds;
+    const minTranslationDeltaM = Number.isFinite(cfg.minTranslationDeltaM) && cfg.minTranslationDeltaM >= 0
+        ? cfg.minTranslationDeltaM
+        : SPATIAL_CAPTURE_DEFAULTS.minTranslationDeltaM;
+    const minRotationDeltaDeg = Number.isFinite(cfg.minRotationDeltaDeg) && cfg.minRotationDeltaDeg >= 0
+        ? cfg.minRotationDeltaDeg
+        : SPATIAL_CAPTURE_DEFAULTS.minRotationDeltaDeg;
+    const heartbeatIntervalSeconds = Number.isFinite(cfg.heartbeatIntervalSeconds) && cfg.heartbeatIntervalSeconds >= 0
+        ? cfg.heartbeatIntervalSeconds
+        : SPATIAL_CAPTURE_DEFAULTS.heartbeatIntervalSeconds;
+    const heartbeatMinTranslationDeltaM = Number.isFinite(cfg.heartbeatMinTranslationDeltaM) && cfg.heartbeatMinTranslationDeltaM >= 0
+        ? cfg.heartbeatMinTranslationDeltaM
+        : SPATIAL_CAPTURE_DEFAULTS.heartbeatMinTranslationDeltaM;
+    const heartbeatMinRotationDeltaDeg = Number.isFinite(cfg.heartbeatMinRotationDeltaDeg) && cfg.heartbeatMinRotationDeltaDeg >= 0
+        ? cfg.heartbeatMinRotationDeltaDeg
+        : SPATIAL_CAPTURE_DEFAULTS.heartbeatMinRotationDeltaDeg;
+    const maxFrames = Number.isInteger(cfg.maxFrames) && cfg.maxFrames > 0
+        ? cfg.maxFrames
+        : SPATIAL_CAPTURE_DEFAULTS.maxFrames;
+
+    let priorFrameCount = 0;
+    let frameCount = 0;
+    let startTimestamp = null;
+    let lastSampleTs = null;
+    let lastSamplePos = null;
+    let lastSampleFwd = null;
+    let lastSampleRot = null;
+    let pathLengthM = 0;
+
+    const reset = (priorCount = 0) => {
+        priorFrameCount = Number.isInteger(priorCount) && priorCount >= 0 ? priorCount : 0;
+        frameCount = 0;
+        startTimestamp = null;
+        lastSampleTs = null;
+        lastSamplePos = null;
+        lastSampleFwd = null;
+        lastSampleRot = null;
+        pathLengthM = 0;
+    };
+
+    const evaluate = (candidate = {}) => {
+        const ts = candidate.timestampS !== undefined ? candidate.timestampS : candidate.timestamp;
+        const trackingNormal =
+            candidate.trackingNormal === undefined ? true : candidate.trackingNormal === true;
+        const hasFwd = candidate.forwardVector !== undefined && candidate.forwardVector !== null;
+        const hasRot = candidate.rotationMatrix !== undefined && candidate.rotationMatrix !== null;
+
+        const totalFrames = priorFrameCount + frameCount;
+        const atLimit = totalFrames >= maxFrames;
+        const approachingLimit = !atLimit && totalFrames * 5 >= maxFrames * 4;
+
+        if (
+            !trackingNormal ||
+            !isStrictFiniteNumber(ts) ||
+            !isValidVec3Finite(candidate.position) ||
+            (hasFwd && !isValidNonZeroVec3(candidate.forwardVector)) ||
+            (hasRot && !isValid3x3RotationMatrix(candidate.rotationMatrix))
+        ) {
+            return {
+                accept: false,
+                reason: !trackingNormal ? 'tracking_not_normal' : 'invalid_pose',
+                poseDeltaM: 0,
+                poseDeltaDeg: 0,
+                frameCount,
+                totalFrames,
+                atLimit,
+                approachingLimit,
+            };
+        }
+
+        const pos = [candidate.position[0], candidate.position[1], candidate.position[2]];
+        const fwd = hasFwd
+            ? [candidate.forwardVector[0], candidate.forwardVector[1], candidate.forwardVector[2]]
+            : [0, 0, 1];
+        const rot = hasRot
+            ? [
+                  [candidate.rotationMatrix[0][0], candidate.rotationMatrix[0][1], candidate.rotationMatrix[0][2]],
+                  [candidate.rotationMatrix[1][0], candidate.rotationMatrix[1][1], candidate.rotationMatrix[1][2]],
+                  [candidate.rotationMatrix[2][0], candidate.rotationMatrix[2][1], candidate.rotationMatrix[2][2]],
+              ]
+            : null;
+
+        if (atLimit) {
+            return {
+                accept: false,
+                reason: 'frame_limit_reached',
+                poseDeltaM: 0,
+                poseDeltaDeg: 0,
+                frameCount,
+                totalFrames,
+                atLimit: true,
+                approachingLimit: false,
+            };
+        }
+
+        if (lastSampleTs === null || lastSamplePos === null || lastSampleFwd === null) {
+            startTimestamp = ts;
+            lastSampleTs = ts;
+            lastSamplePos = pos;
+            lastSampleFwd = fwd;
+            lastSampleRot = rot;
+            frameCount += 1;
+            const nextTotal = priorFrameCount + frameCount;
+            return {
+                accept: true,
+                reason: 'initial_frame',
+                poseDeltaM: 0,
+                poseDeltaDeg: 0,
+                frameCount,
+                totalFrames: nextTotal,
+                atLimit: nextTotal >= maxFrames,
+                approachingLimit: nextTotal < maxFrames && nextTotal * 5 >= maxFrames * 4,
+            };
+        }
+
+        const dt = ts - lastSampleTs;
+        if (dt <= 0) {
+            return {
+                accept: false,
+                reason: 'non_monotonic_timestamp',
+                poseDeltaM: 0,
+                poseDeltaDeg: 0,
+                frameCount,
+                totalFrames,
+                atLimit,
+                approachingLimit,
+            };
+        }
+
+        const poseDeltaM = Math.hypot(
+            pos[0] - lastSamplePos[0],
+            pos[1] - lastSamplePos[1],
+            pos[2] - lastSamplePos[2]
+        );
+        const poseDeltaDeg =
+            rot && lastSampleRot
+                ? rotationDeltaDegFromMat3(lastSampleRot, rot)
+                : vectorAngleDeg(lastSampleFwd, fwd);
+
+        if (dt + 1e-9 < minSampleIntervalSeconds) {
+            return {
+                accept: false,
+                reason: 'min_interval',
+                poseDeltaM,
+                poseDeltaDeg,
+                frameCount,
+                totalFrames,
+                atLimit,
+                approachingLimit,
+            };
+        }
+
+        let acceptReason = null;
+        if (poseDeltaM >= minTranslationDeltaM) {
+            acceptReason = 'translation_delta';
+        } else if (poseDeltaDeg >= minRotationDeltaDeg) {
+            acceptReason = 'rotation_delta';
+        } else if (
+            dt + 1e-9 >= heartbeatIntervalSeconds &&
+            (poseDeltaM >= heartbeatMinTranslationDeltaM || poseDeltaDeg >= heartbeatMinRotationDeltaDeg)
+        ) {
+            acceptReason = 'heartbeat';
+        }
+
+        if (!acceptReason) {
+            return {
+                accept: false,
+                reason: 'stationary',
+                poseDeltaM,
+                poseDeltaDeg,
+                frameCount,
+                totalFrames,
+                atLimit,
+                approachingLimit,
+            };
+        }
+
+        pathLengthM += poseDeltaM;
+        lastSampleTs = ts;
+        lastSamplePos = pos;
+        lastSampleFwd = fwd;
+        lastSampleRot = rot;
+        frameCount += 1;
+        const nextTotal = priorFrameCount + frameCount;
+
+        return {
+            accept: true,
+            reason: acceptReason,
+            poseDeltaM,
+            poseDeltaDeg,
+            frameCount,
+            totalFrames: nextTotal,
+            atLimit: nextTotal >= maxFrames,
+            approachingLimit: nextTotal < maxFrames && nextTotal * 5 >= maxFrames * 4,
+        };
+    };
+
+    const getStats = () => ({
+        frameCount,
+        priorFrameCount,
+        totalFrames: priorFrameCount + frameCount,
+        maxFrames,
+        pathLengthM: Number(pathLengthM.toFixed(4)),
+        durationSeconds:
+            startTimestamp !== null && lastSampleTs !== null ? Math.max(0, lastSampleTs - startTimestamp) : 0,
+    });
+
+    return { evaluate, reset, getStats };
+}
+
+/**
+ * Tri-state pre-flight input suitability gate (`skip` | `advisory` | `strict`) with
+ * deterministic machine-actionable `fixOptions[]` for multimodal/3D reconstruction pipelines.
+ */
+export function evaluateInputSuitabilityGate(signals = {}, policy = {}) {
+    const sig = signals && typeof signals === 'object' ? signals : {};
+    const pol = policy && typeof policy === 'object' ? policy : {};
+    const skip = pol.skip !== undefined ? Boolean(pol.skip) : true;
+    const errorOnFail = Boolean(pol.errorOnFail ?? pol.error_on_fail ?? false);
+    const inputKind = String(sig.inputKind ?? sig.input_kind ?? 'image').toLowerCase();
+
+    if (skip || inputKind === 'panorama' || inputKind === 'text') {
+        return {
+            ok: true,
+            statusCode: 200,
+            code: null,
+            skipped: true,
+            mode: 'skip',
+            passed: true,
+            issues: [],
+            warnings: [],
+            fixOptions: [],
+        };
+    }
+
+    const issues = [];
+    const pushIssue = (code, severity, message) => {
+        const normCode = INPUT_SUITABILITY_ISSUE_CODES.includes(code) ? code : 'other';
+        issues.push({ code: normCode, severity, message });
+    };
+
+    if (sig.extremeViewpoint === true || sig.extreme_viewpoint === true) {
+        pushIssue(
+            'extreme_viewpoint',
+            'error',
+            'Camera viewpoint is heavily tilted, extreme pitch, fisheye, or an unmarked 360 panorama.'
+        );
+    }
+    if (sig.hasWatermarkOrLabel === true || sig.has_watermark_or_label === true) {
+        pushIssue(
+            'watermark_or_label',
+            'error',
+            'Watermark, logo, timestamp, or text overlay detected in input image.'
+        );
+    }
+    if (sig.isTightSpace === true || sig.is_tight_space === true) {
+        pushIssue(
+            'tight_space',
+            'warning',
+            'Close-up framing lacks sufficient surrounding floor and wall context.'
+        );
+    }
+    const rawMaxBlur = pol.maxBlurPx !== undefined ? pol.maxBlurPx : pol.max_blur_px;
+    const maxBlurPx = isStrictFiniteNumber(rawMaxBlur) && rawMaxBlur >= 0
+        ? rawMaxBlur
+        : SPATIAL_CAPTURE_DEFAULTS.dropBlurPx;
+    const blurPx = sig.blurPx ?? sig.blur_px;
+    if (
+        sig.lowQuality === true ||
+        sig.low_quality === true ||
+        (typeof blurPx === 'number' && Number.isFinite(blurPx) && blurPx > maxBlurPx)
+    ) {
+        pushIssue(
+            'low_quality',
+            'error',
+            'Image exhibits heavy motion blur, noise, compression artifacts, or severe exposure loss.'
+        );
+    }
+    if (sig.isNonScene === true || sig.is_non_scene === true) {
+        pushIssue(
+            'non_scene',
+            'error',
+            'Input appears to be an isolated cutout, document, chart, or 2D screenshot rather than a 3D space.'
+        );
+    }
+    if (sig.peoplePresent === true || sig.people_present === true) {
+        pushIssue(
+            'people_present',
+            'warning',
+            'Visible people detected in frame; static 3D reconstruction works best on unoccupied spaces.'
+        );
+    }
+    const extraIssues = sig.extraIssues ?? sig.extra_issues;
+    if (Array.isArray(extraIssues)) {
+        for (const extra of extraIssues) {
+            if (!extra || typeof extra !== 'object') continue;
+            pushIssue(
+                String(extra.code || 'other'),
+                extra.severity === 'warning' ? 'warning' : 'error',
+                String(extra.message || 'Input suitability issue detected.')
+            );
+        }
+    }
+
+    const seenFixIds = new Set();
+    const fixOptions = [];
+    for (const issue of issues) {
+        const fix = SUITABILITY_FIX_OPTION_CATALOG[issue.code] || SUITABILITY_FIX_OPTION_CATALOG.other;
+        if (!seenFixIds.has(fix.id)) {
+            seenFixIds.add(fix.id);
+            fixOptions.push({ ...fix });
+        }
+    }
+
+    const hasBlocking = issues.some((i) => i.severity === 'error');
+    const passed = issues.length === 0;
+
+    if (errorOnFail && hasBlocking) {
+        return {
+            ok: false,
+            statusCode: 422,
+            code: 'VALIDATION_FAILED',
+            skipped: false,
+            mode: 'strict',
+            passed: false,
+            issues,
+            warnings: [],
+            fixOptions,
+        };
+    }
+
+    return {
+        ok: true,
+        statusCode: 200,
+        code: null,
+        skipped: false,
+        mode: errorOnFail ? 'strict' : 'advisory',
+        passed,
+        issues,
+        warnings: issues.map((i) => ({ ...i })),
+        fixOptions,
+    };
+}

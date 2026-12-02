@@ -111,3 +111,97 @@ export declare function parseBoundedMultipart(
     input: MultipartInput,
     options?: ParseBoundedMultipartOptions
 ): Promise<LegoEnvelope<ParsedMultipartData, UploadErrorDetails>>;
+
+export interface SafeZipLimits {
+    readonly maxEntries: number;
+    readonly maxEntryUncompressedBytes: number;
+    readonly maxTotalUncompressedBytes: number;
+    readonly maxCompressionRatio: number;
+    readonly compressionRatioMinBytes: number;
+    readonly allowedCompressionMethods: readonly number[];
+}
+
+export declare const DEFAULT_SAFE_ZIP_LIMITS: SafeZipLimits;
+export declare const CAPTURE_EXIF_HEAD_BYTES: number;
+
+export type SafeZipIssueCode =
+    | 'ZIP_INVALID'
+    | 'ZIP_ENCRYPTED'
+    | 'ZIP_UNSUPPORTED_COMPRESSION'
+    | 'ZIP_TOO_LARGE'
+    | 'ZIP_TOO_MANY_ENTRIES'
+    | 'ZIP_ENTRY_TOO_LARGE'
+    | 'ZIP_COMPRESSION_RATIO'
+    | 'ZIP_UNSAFE_PATH'
+    | 'ZIP_SYMLINK'
+    | 'ZIP_DUPLICATE_ENTRY';
+
+export interface SafeZipIssue {
+    code: SafeZipIssueCode;
+    message: string;
+    details?: Record<string, unknown>;
+}
+
+export interface SafeZipEntry {
+    name: string;
+    normalizedPath: string;
+    compressedSize: number;
+    uncompressedSize: number;
+    compressionMethod: number;
+    localHeaderOffset: number;
+    isDirectory: boolean;
+    isSymlink: boolean;
+    isEncrypted: boolean;
+}
+
+export interface SafeZipSkippedEntry {
+    name: string;
+    reason: 'ignored_metadata';
+}
+
+export interface SafeZipInspectionData {
+    issues: SafeZipIssue[];
+    entries: SafeZipEntry[];
+    skipped: SafeZipSkippedEntry[];
+    wrapperFolder: string | null;
+    isZip64: boolean;
+    totalEntries: number;
+    totalCompressedBytes: number;
+    totalUncompressedBytes: number;
+}
+
+export interface InspectSafeZipOptions {
+    maxEntries?: number;
+    maxEntryUncompressedBytes?: number;
+    maxTotalUncompressedBytes?: number;
+    maxCompressionRatio?: number;
+    compressionRatioMinBytes?: number;
+    allowedCompressionMethods?: Iterable<number>;
+    ignoreMetadataFiles?: boolean;
+    stripWrapperFolder?: boolean;
+    knownRootDirs?: Iterable<string>;
+    tool?: string;
+}
+
+export interface JpegCaptureExif {
+    hasExif: boolean;
+    orientation: number | null;
+    dateTimeOriginal: string | null;
+    subSecTimeOriginal: string | null;
+    offsetTimeOriginal: string | null;
+    captureTimestampSeconds: number | null;
+}
+
+export interface ReadJpegCaptureExifOptions {
+    maxHeadBytes?: number;
+}
+
+export declare function inspectSafeZipArchive(
+    input: Uint8Array | Buffer | ArrayBuffer | null | undefined,
+    options?: InspectSafeZipOptions
+): LegoEnvelope<SafeZipInspectionData, Partial<SafeZipInspectionData> & { issues: SafeZipIssue[] }>;
+
+export declare function readJpegCaptureExif(
+    input: Uint8Array | Buffer | ArrayBuffer | null | undefined,
+    options?: ReadJpegCaptureExifOptions
+): JpegCaptureExif;

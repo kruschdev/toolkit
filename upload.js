@@ -1592,3 +1592,922 @@ export async function parseBoundedMultipart(input, options = {}) {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// Zero-Extract ZIP Central-Directory Inspector & JPEG Capture EXIF Reader
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_SAFE_ZIP_LIMITS = Object.freeze({
+    maxEntries: 10_064,
+    maxEntryUncompressedBytes: 64 * 1024 * 1024, // 64 MiB
+    maxTotalUncompressedBytes: 8 * 1024 * 1024 * 1024, // 8 GiB
+    maxCompressionRatio: 100,
+    compressionRatioMinBytes: 1024 * 1024, // 1 MiB
+    allowedCompressionMethods: Object.freeze([0, 8]), // 0 = Stored, 8 = Deflate
+});
+
+export const CAPTURE_EXIF_HEAD_BYTES = 64 * 1024;
+
+const ZIP_EOCD_SIGNATURE = 0x06054b50;
+const ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50;
+const ZIP64_EOCD_SIGNATURE = 0x06064b50;
+const ZIP_CD_HEADER_SIGNATURE = 0x02014b50;
+const ZIP_LFH_SIGNATURE = 0x04034b50;
+const ZIP_EXTRA_INFOZIP_UNICODE_PATH = 0x7075;
+const ZIP_MAX_EOCD_SEARCH = 65_557; // 22-byte EOCD + 65535-byte max comment
+const ZIP_UNIX_SYMLINK_MODE = 0o120000;
+const ZIP_UNIX_FILE_TYPE_MASK = 0o170000;
+const ZIP_WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+const ZIP_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ARCHIVE_UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
+
+const EXIF_TAG_ORIENTATION = 0x0112;
+const EXIF_TAG_IFD_POINTER = 0x8769;
+const EXIF_TAG_DATE_TIME_ORIGINAL = 0x9003;
+const EXIF_TAG_OFFSET_TIME_ORIGINAL = 0x9011;
+const EXIF_TAG_SUB_SEC_TIME_ORIGINAL = 0x9291;
+const EXIF_TYPE_ASCII = 2;
+const EXIF_TYPE_SHORT = 3;
+const EXIF_TYPE_LONG = 4;
+const EXIF_TYPE_IFD = 13;
+const EXIF_MAX_IFD_ENTRIES = 512;
+const EXIF_DATE_TIME_RE = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
+const EXIF_SUB_SEC_RE = /^\d+$/;
+const EXIF_OFFSET_RE = /^([+-])(\d{2}):(\d{2})$/;
+
+function bytesEqual(a, b) {
+    if (a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function inspectExtraInfoZipUnicodePaths(bytes, view, extraStart, extraLen, expectedName) {
+    let ex = extraStart;
+    const extraEnd = extraStart + extraLen;
+    while (ex + 4 <= extraEnd) {
+        const headerId = view.getUint16(ex, true);
+        const dataSize = view.getUint16(ex + 2, true);
+        const dataPos = ex + 4;
+        if (dataPos + dataSize > extraEnd) {
+            return { code: 'ZIP_INVALID', message: 'Truncated extra field block' };
+        }
+        if (headerId === ZIP_EXTRA_INFOZIP_UNICODE_PATH) {
+            if (dataSize < 5) {
+                return { code: 'ZIP_INVALID', message: 'Truncated Info-ZIP Unicode Path extra field' };
+            }
+            const uniPath = ARCHIVE_UTF8_DECODER.decode(bytes.subarray(dataPos + 5, dataPos + dataSize));
+            const uniErr = checkUnsafeArchivePath(uniPath);
+            if (uniErr || uniPath !== expectedName) {
+                return {
+                    code: 'ZIP_UNSAFE_PATH',
+                    message: uniErr || `Info-ZIP Unicode Path extra field ("${uniPath}") disagrees with entry name ("${expectedName}")`,
+                    unicodePath: uniPath,
+                };
+            }
+        }
+        ex = dataPos + dataSize;
+    }
+    if (ex !== extraEnd) {
+        return { code: 'ZIP_INVALID', message: 'Trailing unparsed bytes in ZIP extra field' };
+    }
+    return null;
+}
+function readUint64LeSafe(view, offset) {
+    if (offset < 0 || offset + 8 > view.byteLength) return null;
+    const lo = view.getUint32(offset, true);
+    const hi = view.getUint32(offset + 4, true);
+    const value = hi * 0x1_0000_0000 + lo;
+    if (!Number.isSafeInteger(value)) return null;
+    return value;
+}
+
+function isIgnoredArchiveMetadataName(entryName) {
+    const segments = entryName.split('/');
+    for (const seg of segments) {
+        if (!seg) continue;
+        const low = seg.toLowerCase();
+        if (low === '__macosx' || low === '.ds_store' || low === 'thumbs.db' || seg.startsWith('._')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function checkUnsafeArchivePath(rawName) {
+    if (!rawName || typeof rawName !== 'string') {
+        return 'Archive entry has an empty name';
+    }
+    if (ZIP_CONTROL_CHAR_RE.test(rawName)) {
+        return `Archive entry "${rawName}" contains control or NUL characters`;
+    }
+    if (rawName.includes('\\')) {
+        return `Archive entry "${rawName}" contains Windows backslash separators`;
+    }
+    if (rawName.startsWith('/')) {
+        return `Archive entry "${rawName}" uses an absolute path`;
+    }
+    if (ZIP_WINDOWS_DRIVE_RE.test(rawName)) {
+        return `Archive entry "${rawName}" contains a drive prefix`;
+    }
+    const stripped = rawName.endsWith('/') ? rawName.slice(0, -1) : rawName;
+    if (!stripped) {
+        return 'Archive entry resolves to an empty path';
+    }
+    const parts = stripped.split('/');
+    for (const part of parts) {
+        if (part === '' || part === '.' || part === '..') {
+            return `Archive entry "${rawName}" contains unsafe path traversal segment`;
+        }
+    }
+    return null;
+}
+
+function detectSingleWrapperFolder(names, knownRootDirs) {
+    if (names.length === 0) return null;
+    let candidate = null;
+    for (const name of names) {
+        const slash = name.indexOf('/');
+        if (slash <= 0) return null;
+        const top = name.slice(0, slash);
+        if (knownRootDirs && knownRootDirs.has(top)) return null;
+        if (candidate === null) {
+            candidate = top;
+        } else if (candidate !== top) {
+            return null;
+        }
+    }
+    return candidate;
+}
+
+/**
+ * Inspect a ZIP archive purely from its End-of-Central-Directory and Central Directory
+ * headers without decompressing any entry payload (`INV-LEGO-18`, zero external deps).
+ *
+ * Detects Zip-Slip traversal, UNIX symlinks, encrypted entries, unsupported compression
+ * methods, duplicate case-folded paths, entry/size ceilings, and Zip-Bomb compression ratios.
+ *
+ * @param {Uint8Array|Buffer|ArrayBuffer} input
+ * @param {{
+ *   maxEntries?: number,
+ *   maxEntryUncompressedBytes?: number,
+ *   maxTotalUncompressedBytes?: number,
+ *   maxCompressionRatio?: number,
+ *   compressionRatioMinBytes?: number,
+ *   allowedCompressionMethods?: Iterable<number>,
+ *   ignoreMetadataFiles?: boolean,
+ *   stripWrapperFolder?: boolean,
+ *   knownRootDirs?: Iterable<string>,
+ *   tool?: string
+ * }} [options={}]
+ */
+export function inspectSafeZipArchive(input, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const tool = typeof opts.tool === 'string' && opts.tool.trim() ? opts.tool.trim() : 'upload.zip';
+    const maxEntries = Number.isInteger(opts.maxEntries) && opts.maxEntries >= 0
+        ? opts.maxEntries
+        : DEFAULT_SAFE_ZIP_LIMITS.maxEntries;
+    const maxEntryUncompressedBytes = Number.isFinite(opts.maxEntryUncompressedBytes) && opts.maxEntryUncompressedBytes >= 0
+        ? Math.floor(opts.maxEntryUncompressedBytes)
+        : DEFAULT_SAFE_ZIP_LIMITS.maxEntryUncompressedBytes;
+    const maxTotalUncompressedBytes = Number.isFinite(opts.maxTotalUncompressedBytes) && opts.maxTotalUncompressedBytes >= 0
+        ? Math.floor(opts.maxTotalUncompressedBytes)
+        : DEFAULT_SAFE_ZIP_LIMITS.maxTotalUncompressedBytes;
+    const maxCompressionRatio = Number.isFinite(opts.maxCompressionRatio) && opts.maxCompressionRatio > 0
+        ? opts.maxCompressionRatio
+        : DEFAULT_SAFE_ZIP_LIMITS.maxCompressionRatio;
+    const compressionRatioMinBytes = Number.isFinite(opts.compressionRatioMinBytes) && opts.compressionRatioMinBytes >= 0
+        ? Math.floor(opts.compressionRatioMinBytes)
+        : DEFAULT_SAFE_ZIP_LIMITS.compressionRatioMinBytes;
+    const allowedMethods = new Set(
+        opts.allowedCompressionMethods
+            ? Array.from(opts.allowedCompressionMethods)
+                  .filter((m) => typeof m === 'number' && Number.isInteger(m) && m >= 0)
+            : DEFAULT_SAFE_ZIP_LIMITS.allowedCompressionMethods
+    );
+    const ignoreMetadataFiles = opts.ignoreMetadataFiles !== false;
+    const stripWrapperFolder = opts.stripWrapperFolder !== false;
+    const knownRootDirs = opts.knownRootDirs ? new Set(Array.from(opts.knownRootDirs, String)) : null;
+
+    const bytes = toByteView(input);
+    if (!bytes || bytes.byteLength < 22) {
+        return errorEnvelope(
+            'ZIP_INVALID',
+            'Buffer is too small to contain a valid ZIP End-of-Central-Directory record',
+            { issues: [{ code: 'ZIP_INVALID', message: 'Buffer is smaller than 22 bytes' }] },
+            tool
+        );
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const minSearchOffset = Math.max(0, bytes.byteLength - ZIP_MAX_EOCD_SEARCH);
+    let eocdOffset = -1;
+    for (let pos = bytes.byteLength - 22; pos >= minSearchOffset; pos--) {
+        if (view.getUint32(pos, true) === ZIP_EOCD_SIGNATURE) {
+            const commentLen = view.getUint16(pos + 20, true);
+            if (pos + 22 + commentLen === bytes.byteLength) {
+                eocdOffset = pos;
+                break;
+            }
+        }
+    }
+
+    if (eocdOffset < 0) {
+        return errorEnvelope(
+            'ZIP_INVALID',
+            'Could not locate ZIP End-of-Central-Directory signature',
+            { issues: [{ code: 'ZIP_INVALID', message: 'Missing ZIP EOCD signature' }] },
+            tool
+        );
+    }
+
+    let totalEntries = view.getUint16(eocdOffset + 10, true);
+    let cdSize = view.getUint32(eocdOffset + 12, true);
+    let cdOffset = view.getUint32(eocdOffset + 16, true);
+    let isZip64 = false;
+    let cdCeiling = eocdOffset;
+
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+        const locatorOffset = eocdOffset - 20;
+        if (locatorOffset < 0 || view.getUint32(locatorOffset, true) !== ZIP64_EOCD_LOCATOR_SIGNATURE) {
+            return errorEnvelope(
+                'ZIP_INVALID',
+                'Zip64 archive is missing Zip64 EOCD locator',
+                { issues: [{ code: 'ZIP_INVALID', message: 'Missing Zip64 EOCD locator' }] },
+                tool
+            );
+        }
+        const zip64EocdOffset = readUint64LeSafe(view, locatorOffset + 8);
+        if (
+            zip64EocdOffset === null ||
+            zip64EocdOffset + 56 > locatorOffset ||
+            view.getUint32(zip64EocdOffset, true) !== ZIP64_EOCD_SIGNATURE
+        ) {
+            return errorEnvelope(
+                'ZIP_INVALID',
+                'Zip64 EOCD record is truncated or has invalid signature',
+                { issues: [{ code: 'ZIP_INVALID', message: 'Invalid Zip64 EOCD record' }] },
+                tool
+            );
+        }
+        const z64Entries = readUint64LeSafe(view, zip64EocdOffset + 32);
+        const z64Size = readUint64LeSafe(view, zip64EocdOffset + 40);
+        const z64Offset = readUint64LeSafe(view, zip64EocdOffset + 48);
+        if (z64Entries === null || z64Size === null || z64Offset === null) {
+            return errorEnvelope(
+                'ZIP_INVALID',
+                'Zip64 header fields exceed safe integer bounds',
+                { issues: [{ code: 'ZIP_INVALID', message: 'Zip64 field overflow' }] },
+                tool
+            );
+        }
+        totalEntries = z64Entries;
+        cdSize = z64Size;
+        cdOffset = z64Offset;
+        isZip64 = true;
+        cdCeiling = Math.min(zip64EocdOffset, locatorOffset);
+    }
+
+    if (cdOffset + cdSize > cdCeiling) {
+        return errorEnvelope(
+            'ZIP_INVALID',
+            'ZIP Central Directory extends past End-of-Central-Directory record',
+            { issues: [{ code: 'ZIP_INVALID', message: 'Central Directory bounds out of range' }] },
+            tool
+        );
+    }
+
+    const issues = [];
+    if (totalEntries > maxEntries) {
+        issues.push({
+            code: 'ZIP_TOO_MANY_ENTRIES',
+            message: `Archive declares ${totalEntries} entries, exceeding ceiling of ${maxEntries}`,
+            details: { totalEntries, maxEntries },
+        });
+        return errorEnvelope(
+            'ZIP_VALIDATION_FAILED',
+            `ZIP archive failed safety inspection (${issues.length} issue(s))`,
+            {
+                issues,
+                entries: [],
+                skipped: [],
+                wrapperFolder: null,
+                isZip64,
+                totalEntries,
+                totalCompressedBytes: 0,
+                totalUncompressedBytes: 0,
+            },
+            tool
+        );
+    }
+
+    const rawEntries = [];
+    let cursor = cdOffset;
+    const cdEnd = cdOffset + cdSize;
+    let totalCompressedBytes = 0;
+    let totalUncompressedBytes = 0;
+
+    for (let i = 0; i < totalEntries; i++) {
+        if (cursor + 46 > cdEnd || view.getUint32(cursor, true) !== ZIP_CD_HEADER_SIGNATURE) {
+            issues.push({
+                code: 'ZIP_INVALID',
+                message: `Corrupt or truncated Central Directory header at entry index ${i}`,
+                details: { entryIndex: i },
+            });
+            break;
+        }
+
+        const gpFlag = view.getUint16(cursor + 8, true);
+        const compressionMethod = view.getUint16(cursor + 10, true);
+        let compressedSize = view.getUint32(cursor + 20, true);
+        let uncompressedSize = view.getUint32(cursor + 24, true);
+        const fileNameLen = view.getUint16(cursor + 28, true);
+        const extraLen = view.getUint16(cursor + 30, true);
+        const commentLen = view.getUint16(cursor + 32, true);
+        const externalAttr = view.getUint32(cursor + 38, true);
+        let localHeaderOffset = view.getUint32(cursor + 42, true);
+
+        const nameStart = cursor + 46;
+        const extraStart = nameStart + fileNameLen;
+        const nextCursor = extraStart + extraLen + commentLen;
+        if (nextCursor > cdEnd) {
+            issues.push({
+                code: 'ZIP_INVALID',
+                message: `Central Directory entry ${i} length exceeds directory bounds`,
+                details: { entryIndex: i },
+            });
+            break;
+        }
+
+        const cdNameBytes = bytes.subarray(nameStart, extraStart);
+        const name = ARCHIVE_UTF8_DECODER.decode(cdNameBytes);
+
+        // Walk CD extra fields: resolve mandatory Zip64 sentinels (no duplicate-block shadowing) & validate EVERY 0x7075 Unicode Path
+        const needZip64 =
+            uncompressedSize === 0xffffffff ||
+            compressedSize === 0xffffffff ||
+            localHeaderOffset === 0xffffffff;
+        let zip64Seen = false;
+        let zip64Resolved = !needZip64;
+        let extraCorrupt = false;
+        let unicodeIssue = null;
+        let ex = extraStart;
+        const extraEnd = extraStart + extraLen;
+        while (ex + 4 <= extraEnd) {
+            const headerId = view.getUint16(ex, true);
+            const dataSize = view.getUint16(ex + 2, true);
+            const dataPos = ex + 4;
+            if (dataPos + dataSize > extraEnd) {
+                extraCorrupt = true;
+                break;
+            }
+            if (headerId === 0x0001 && needZip64) {
+                if (zip64Seen) {
+                    extraCorrupt = true;
+                    break;
+                }
+                zip64Seen = true;
+                let fieldPos = dataPos;
+                let ok = true;
+                if (uncompressedSize === 0xffffffff) {
+                    const v = fieldPos + 8 <= dataPos + dataSize ? readUint64LeSafe(view, fieldPos) : null;
+                    if (v === null) ok = false;
+                    else {
+                        uncompressedSize = v;
+                        fieldPos += 8;
+                    }
+                }
+                if (ok && compressedSize === 0xffffffff) {
+                    const v = fieldPos + 8 <= dataPos + dataSize ? readUint64LeSafe(view, fieldPos) : null;
+                    if (v === null) ok = false;
+                    else {
+                        compressedSize = v;
+                        fieldPos += 8;
+                    }
+                }
+                if (ok && localHeaderOffset === 0xffffffff) {
+                    const v = fieldPos + 8 <= dataPos + dataSize ? readUint64LeSafe(view, fieldPos) : null;
+                    if (v === null) ok = false;
+                    else {
+                        localHeaderOffset = v;
+                    }
+                }
+                zip64Resolved = ok;
+            } else if (headerId === ZIP_EXTRA_INFOZIP_UNICODE_PATH) {
+                if (dataSize < 5) {
+                    extraCorrupt = true;
+                    break;
+                }
+                const uniPath = ARCHIVE_UTF8_DECODER.decode(bytes.subarray(dataPos + 5, dataPos + dataSize));
+                const uniErr = checkUnsafeArchivePath(uniPath);
+                if (!unicodeIssue && (uniErr || uniPath !== name)) {
+                    unicodeIssue = {
+                        code: 'ZIP_UNSAFE_PATH',
+                        message: uniErr || `Info-ZIP Unicode Path extra field ("${uniPath}") disagrees with Central Directory name ("${name}")`,
+                        details: { entry: name, unicodePath: uniPath },
+                    };
+                }
+            }
+            ex = dataPos + dataSize;
+        }
+        if (ex !== extraEnd) {
+            extraCorrupt = true;
+        }
+
+        if (extraCorrupt || !zip64Resolved) {
+            issues.push({
+                code: 'ZIP_INVALID',
+                message: `Invalid or unresolved Zip64/extra field at entry index ${i}`,
+                details: { entryIndex: i, entry: name },
+            });
+            break;
+        }
+
+        if (unicodeIssue) {
+            issues.push(unicodeIssue);
+            cursor = nextCursor;
+            continue;
+        }
+
+        // Cross-check Local File Header bounds, raw filename bytes, encryption, method, sizes, and LFH 0x7075 extra fields
+        if (localHeaderOffset < 0 || localHeaderOffset + 30 > cdOffset) {
+            issues.push({
+                code: 'ZIP_INVALID',
+                message: `Local File Header offset (${localHeaderOffset}) out of bounds for "${name}"`,
+                details: { entryIndex: i, entry: name, localHeaderOffset, cdOffset },
+            });
+            cursor = nextCursor;
+            continue;
+        }
+
+        let lfhEncrypted = false;
+        if (view.getUint32(localHeaderOffset, true) !== ZIP_LFH_SIGNATURE) {
+            issues.push({
+                code: 'ZIP_INVALID',
+                message: `Missing Local File Header signature at offset ${localHeaderOffset} for "${name}"`,
+                details: { entryIndex: i, entry: name, localHeaderOffset },
+            });
+            cursor = nextCursor;
+            continue;
+        } else {
+            const lfhGpFlag = view.getUint16(localHeaderOffset + 6, true);
+            const lfhMethod = view.getUint16(localHeaderOffset + 8, true);
+            const lfhCompSize = view.getUint32(localHeaderOffset + 18, true);
+            const lfhUncompSize = view.getUint32(localHeaderOffset + 22, true);
+            const lfhNameLen = view.getUint16(localHeaderOffset + 26, true);
+            const lfhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+            const lfhDataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+            if (lfhDataStart > cdOffset) {
+                issues.push({
+                    code: 'ZIP_INVALID',
+                    message: `Local File Header extends past Central Directory for "${name}"`,
+                    details: { entryIndex: i, entry: name, localHeaderOffset },
+                });
+                cursor = nextCursor;
+                continue;
+            }
+            lfhEncrypted = (lfhGpFlag & 0x01) !== 0 || (lfhGpFlag & 0x40) !== 0;
+            const lfhNameBytes = bytes.subarray(localHeaderOffset + 30, localHeaderOffset + 30 + lfhNameLen);
+            if (!bytesEqual(lfhNameBytes, cdNameBytes)) {
+                const lfhName = ARCHIVE_UTF8_DECODER.decode(lfhNameBytes);
+                issues.push({
+                    code: 'ZIP_UNSAFE_PATH',
+                    message: `Local File Header name ("${lfhName}") disagrees with Central Directory name ("${name}")`,
+                    details: { entry: name, lfhName },
+                });
+                cursor = nextCursor;
+                continue;
+            }
+            if (lfhMethod !== compressionMethod) {
+                issues.push({
+                    code: 'ZIP_INVALID',
+                    message: `Local File Header compression method (${lfhMethod}) disagrees with Central Directory (${compressionMethod}) for "${name}"`,
+                    details: { entry: name, lfhMethod, compressionMethod },
+                });
+                cursor = nextCursor;
+                continue;
+            }
+            // When data-descriptor bit 3 is clear and sizes are non-Zip64, LFH sizes must match CD
+            if ((lfhGpFlag & 0x08) === 0 && !needZip64) {
+                if (lfhCompSize !== compressedSize || lfhUncompSize !== uncompressedSize) {
+                    issues.push({
+                        code: 'ZIP_INVALID',
+                        message: `Local File Header sizes disagree with Central Directory for "${name}"`,
+                        details: { entry: name, lfhCompSize, lfhUncompSize, compressedSize, uncompressedSize },
+                    });
+                    cursor = nextCursor;
+                    continue;
+                }
+            }
+            const lfhExtraErr = inspectExtraInfoZipUnicodePaths(
+                bytes,
+                view,
+                localHeaderOffset + 30 + lfhNameLen,
+                lfhExtraLen,
+                name
+            );
+            if (lfhExtraErr) {
+                issues.push({
+                    code: lfhExtraErr.code,
+                    message: lfhExtraErr.message,
+                    details: { entry: name, ...(lfhExtraErr.unicodePath ? { unicodePath: lfhExtraErr.unicodePath } : {}) },
+                });
+                cursor = nextCursor;
+                continue;
+            }
+        }
+
+        const unixMode = externalAttr >>> 16;
+        // Detect UNIX symlinks regardless of host OS (covers UNIX=3, Darwin/macOS=19, and cross-platform tools)
+        const isSymlink = (unixMode & ZIP_UNIX_FILE_TYPE_MASK) === ZIP_UNIX_SYMLINK_MODE;
+        const isDirectory = name.endsWith('/');
+        const isEncrypted = (gpFlag & 0x01) !== 0 || (gpFlag & 0x40) !== 0 || lfhEncrypted;
+
+        rawEntries.push({
+            name,
+            compressedSize,
+            uncompressedSize,
+            compressionMethod,
+            localHeaderOffset,
+            isDirectory,
+            isSymlink,
+            isEncrypted,
+        });
+
+        totalCompressedBytes += compressedSize;
+        totalUncompressedBytes += uncompressedSize;
+        cursor = nextCursor;
+    }
+
+    if (totalUncompressedBytes > maxTotalUncompressedBytes) {
+        issues.push({
+            code: 'ZIP_TOO_LARGE',
+            message: `Archive uncompressed total (${totalUncompressedBytes} bytes) exceeds limit (${maxTotalUncompressedBytes} bytes)`,
+            details: { totalUncompressedBytes, maxTotalUncompressedBytes },
+        });
+    }
+
+    // Archive-wide ratio guard defeats overlapping-LFH Zip-Bomb amplification (multiple CD entries aliasing one payload)
+    if (totalUncompressedBytes >= compressionRatioMinBytes && bytes.byteLength > 0) {
+        const archiveRatio = totalUncompressedBytes / bytes.byteLength;
+        if (archiveRatio > maxCompressionRatio) {
+            issues.push({
+                code: 'ZIP_COMPRESSION_RATIO',
+                message: `Archive overall compression ratio (${archiveRatio.toFixed(1)}x > ${maxCompressionRatio}x) exceeds safety ceiling`,
+                details: {
+                    archiveBytes: bytes.byteLength,
+                    totalUncompressedBytes,
+                    ratio: Number(archiveRatio.toFixed(2)),
+                    maxCompressionRatio,
+                },
+            });
+        }
+    }
+
+    const validFiles = [];
+    const skipped = [];
+
+    for (const entry of rawEntries) {
+        if (entry.isDirectory) {
+            const dirErr = checkUnsafeArchivePath(entry.name);
+            if (dirErr) {
+                issues.push({ code: 'ZIP_UNSAFE_PATH', message: dirErr, details: { entry: entry.name } });
+            }
+            continue;
+        }
+
+        if (entry.isEncrypted) {
+            issues.push({
+                code: 'ZIP_ENCRYPTED',
+                message: `Archive entry "${entry.name}" is encrypted`,
+                details: { entry: entry.name },
+            });
+            continue;
+        }
+
+        if (entry.isSymlink) {
+            issues.push({
+                code: 'ZIP_SYMLINK',
+                message: `Archive entry "${entry.name}" is a symbolic link`,
+                details: { entry: entry.name },
+            });
+            continue;
+        }
+
+        const pathErr = checkUnsafeArchivePath(entry.name);
+        if (pathErr) {
+            issues.push({
+                code: 'ZIP_UNSAFE_PATH',
+                message: pathErr,
+                details: { entry: entry.name },
+            });
+            continue;
+        }
+
+        if (!allowedMethods.has(entry.compressionMethod)) {
+            issues.push({
+                code: 'ZIP_UNSUPPORTED_COMPRESSION',
+                message: `Archive entry "${entry.name}" uses unsupported compression method ${entry.compressionMethod}`,
+                details: { entry: entry.name, compressionMethod: entry.compressionMethod },
+            });
+            continue;
+        }
+
+        if (entry.uncompressedSize > maxEntryUncompressedBytes) {
+            issues.push({
+                code: 'ZIP_ENTRY_TOO_LARGE',
+                message: `Archive entry "${entry.name}" (${entry.uncompressedSize} bytes) exceeds max entry size (${maxEntryUncompressedBytes} bytes)`,
+                details: { entry: entry.name, uncompressedSize: entry.uncompressedSize, maxEntryUncompressedBytes },
+            });
+            continue;
+        }
+
+        if (entry.uncompressedSize >= compressionRatioMinBytes) {
+            const ratio = entry.compressedSize === 0 ? Infinity : entry.uncompressedSize / entry.compressedSize;
+            if (ratio > maxCompressionRatio) {
+                issues.push({
+                    code: 'ZIP_COMPRESSION_RATIO',
+                    message: `Archive entry "${entry.name}" exceeds max compression ratio (${ratio === Infinity ? 'Infinity' : ratio.toFixed(1)}x > ${maxCompressionRatio}x)`,
+                    details: {
+                        entry: entry.name,
+                        compressedSize: entry.compressedSize,
+                        uncompressedSize: entry.uncompressedSize,
+                        ratio: Number.isFinite(ratio) ? Number(ratio.toFixed(2)) : null,
+                        maxCompressionRatio,
+                    },
+                });
+                continue;
+            }
+        }
+
+        if (ignoreMetadataFiles && isIgnoredArchiveMetadataName(entry.name)) {
+            skipped.push({ name: entry.name, reason: 'ignored_metadata' });
+            continue;
+        }
+
+        validFiles.push(entry);
+    }
+
+    const wrapperFolder = stripWrapperFolder
+        ? detectSingleWrapperFolder(
+              validFiles.map((e) => e.name),
+              knownRootDirs
+          )
+        : null;
+
+    const prefix = wrapperFolder ? `${wrapperFolder}/` : '';
+    const seenNormalized = new Set();
+    const entries = [];
+
+    for (const entry of validFiles) {
+        const normalizedPath = prefix && entry.name.startsWith(prefix)
+            ? entry.name.slice(prefix.length)
+            : entry.name;
+        const folded = normalizedPath.normalize('NFC').toLowerCase();
+        if (seenNormalized.has(folded)) {
+            issues.push({
+                code: 'ZIP_DUPLICATE_ENTRY',
+                message: `Duplicate archive entry path "${normalizedPath}" (case-insensitive collision)`,
+                details: { entry: entry.name, normalizedPath },
+            });
+            continue;
+        }
+        seenNormalized.add(folded);
+        entries.push({
+            ...entry,
+            normalizedPath,
+        });
+    }
+
+    const payload = {
+        issues,
+        entries,
+        skipped,
+        wrapperFolder,
+        isZip64,
+        totalEntries,
+        totalCompressedBytes,
+        totalUncompressedBytes,
+    };
+
+    if (issues.length > 0) {
+        return errorEnvelope(
+            'ZIP_VALIDATION_FAILED',
+            `ZIP archive failed safety inspection (${issues.length} issue(s))`,
+            payload,
+            tool
+        );
+    }
+
+    return okEnvelope(
+        tool,
+        `Verified safe ZIP archive with ${entries.length} file(s)`,
+        payload
+    );
+}
+
+function readExifAscii(view, tiffStart, tiffEnd, valueOffsetField, count) {
+    if (count <= 0 || count > 256 || count > 4) return null;
+    if (valueOffsetField < tiffStart || valueOffsetField + count > tiffEnd) return null;
+    const slice = new Uint8Array(view.buffer, view.byteOffset + valueOffsetField, count);
+    let end = slice.length;
+    while (end > 0 && slice[end - 1] === 0) end--;
+    return ARCHIVE_UTF8_DECODER.decode(slice.subarray(0, end)).trim();
+}
+
+function parseExifIfdEntries(view, tiffStart, tiffEnd, ifdOffset, littleEndian) {
+    const absIfd = tiffStart + ifdOffset;
+    if (absIfd < tiffStart || absIfd + 2 > tiffEnd) return [];
+    const count = Math.min(view.getUint16(absIfd, littleEndian), EXIF_MAX_IFD_ENTRIES);
+    const out = [];
+    for (let i = 0; i < count; i++) {
+        const entryPos = absIfd + 2 + i * 12;
+        if (entryPos + 12 > tiffEnd) break;
+        const tag = view.getUint16(entryPos, littleEndian);
+        const type = view.getUint16(entryPos + 2, littleEndian);
+        const valueCount = view.getUint32(entryPos + 4, littleEndian);
+        out.push({ tag, type, valueCount, valueFieldOffset: entryPos + 8 });
+    }
+    return out;
+}
+
+function readIfdString(view, tiffStart, tiffEnd, entry, littleEndian) {
+    if (entry.type !== EXIF_TYPE_ASCII || entry.valueCount <= 0 || entry.valueCount > 256) {
+        return null;
+    }
+    if (entry.valueCount <= 4) {
+        return readExifAscii(view, tiffStart, tiffEnd, entry.valueFieldOffset, entry.valueCount);
+    }
+    const relOffset = view.getUint32(entry.valueFieldOffset, littleEndian);
+    const absOffset = tiffStart + relOffset;
+    if (absOffset < tiffStart || absOffset + entry.valueCount > tiffEnd) return null;
+    const slice = new Uint8Array(view.buffer, view.byteOffset + absOffset, entry.valueCount);
+    let end = slice.length;
+    while (end > 0 && slice[end - 1] === 0) end--;
+    return ARCHIVE_UTF8_DECODER.decode(slice.subarray(0, end)).trim();
+}
+
+function computeCaptureExifTimestampSeconds(dateTimeOriginal, subSecTimeOriginal, offsetTimeOriginal) {
+    const dtMatch = EXIF_DATE_TIME_RE.exec(dateTimeOriginal || '');
+    const subSec = typeof subSecTimeOriginal === 'string' ? subSecTimeOriginal.trim() : '';
+    const offMatch = EXIF_OFFSET_RE.exec(offsetTimeOriginal || '');
+    if (!dtMatch || !EXIF_SUB_SEC_RE.test(subSec) || !offMatch) return null;
+
+    const year = Number(dtMatch[1]);
+    const month = Number(dtMatch[2]);
+    const day = Number(dtMatch[3]);
+    const hour = Number(dtMatch[4]);
+    const minute = Number(dtMatch[5]);
+    const second = Number(dtMatch[6]);
+    if (year < 100 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+        return null;
+    }
+    const localMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    const check = new Date(localMs);
+    if (
+        Number.isNaN(localMs) ||
+        check.getUTCFullYear() !== year ||
+        check.getUTCMonth() !== month - 1 ||
+        check.getUTCDate() !== day
+    ) {
+        return null;
+    }
+
+    const offsetSign = offMatch[1] === '-' ? -1 : 1;
+    const offsetHours = Number(offMatch[2]);
+    const offsetMins = Number(offMatch[3]);
+    if (offsetHours > 14 || offsetMins > 59) return null;
+    const totalOffsetMinutes = offsetSign * (offsetHours * 60 + offsetMins);
+    const fraction = Number(`0.${subSec}`);
+    if (!Number.isFinite(fraction)) return null;
+
+    return localMs / 1000 - totalOffsetMinutes * 60 + fraction;
+}
+
+/**
+ * Pure binary JPEG APP1/TIFF EXIF reader for capture-time tags (`DateTimeOriginal`,
+ * `SubSecTimeOriginal`, `OffsetTimeOriginal`) and `Orientation` within the first `64 KiB`.
+ * Zero dependencies; runs in Node, Cloudflare Workers, and browsers.
+ *
+ * @param {Uint8Array|Buffer|ArrayBuffer} input
+ * @param {{ maxHeadBytes?: number }} [options={}]
+ */
+export function readJpegCaptureExif(input, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const maxHeadBytes = Number.isInteger(opts.maxHeadBytes) && opts.maxHeadBytes > 0
+        ? opts.maxHeadBytes
+        : CAPTURE_EXIF_HEAD_BYTES;
+
+    const raw = toByteView(input);
+    const empty = {
+        hasExif: false,
+        orientation: null,
+        dateTimeOriginal: null,
+        subSecTimeOriginal: null,
+        offsetTimeOriginal: null,
+        captureTimestampSeconds: null,
+    };
+
+    if (!raw || raw.byteLength < 4 || raw[0] !== 0xff || raw[1] !== 0xd8) {
+        return empty;
+    }
+
+    const headLen = Math.min(raw.byteLength, maxHeadBytes);
+    const view = new DataView(raw.buffer, raw.byteOffset, headLen);
+
+    let pos = 2;
+    while (pos + 4 <= headLen) {
+        if (raw[pos] !== 0xff) break;
+        while (pos < headLen && raw[pos] === 0xff) pos++;
+        if (pos >= headLen) break;
+        const marker = raw[pos++];
+        // Byte-stuffed 0xFF 0x00, SOS (0xDA), or EOI (0xD9) ends header metadata
+        if (marker === 0x00 || marker === 0xda || marker === 0xd9) break;
+        // Standalone markers without length
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (pos + 2 > headLen) break;
+
+        const segLen = view.getUint16(pos, false);
+        if (segLen < 2 || pos + segLen > headLen) break;
+
+        if (marker === 0xe1 && segLen >= 16) {
+            const payloadStart = pos + 2;
+            const payloadEnd = pos + segLen;
+            // Check "Exif\0\0"
+            if (
+                raw[payloadStart] === 0x45 &&
+                raw[payloadStart + 1] === 0x78 &&
+                raw[payloadStart + 2] === 0x69 &&
+                raw[payloadStart + 3] === 0x66 &&
+                raw[payloadStart + 4] === 0x00 &&
+                raw[payloadStart + 5] === 0x00
+            ) {
+                const tiffStart = payloadStart + 6;
+                const byteOrder = view.getUint16(tiffStart, false);
+                let littleEndian;
+                if (byteOrder === 0x4949) {
+                    littleEndian = true;
+                } else if (byteOrder === 0x4d4d) {
+                    littleEndian = false;
+                } else {
+                    pos += segLen;
+                    continue;
+                }
+                if (view.getUint16(tiffStart + 2, littleEndian) !== 42) {
+                    pos += segLen;
+                    continue;
+                }
+                const ifd0Offset = view.getUint32(tiffStart + 4, littleEndian);
+                const ifd0 = parseExifIfdEntries(view, tiffStart, payloadEnd, ifd0Offset, littleEndian);
+
+                let orientation = null;
+                let exifIfdOffset = null;
+                for (const entry of ifd0) {
+                    if (entry.tag === EXIF_TAG_ORIENTATION && entry.type === EXIF_TYPE_SHORT && entry.valueCount === 1) {
+                        orientation = view.getUint16(entry.valueFieldOffset, littleEndian);
+                    } else if (
+                        entry.tag === EXIF_TAG_IFD_POINTER &&
+                        (entry.type === EXIF_TYPE_LONG || entry.type === EXIF_TYPE_IFD) &&
+                        entry.valueCount === 1
+                    ) {
+                        exifIfdOffset = view.getUint32(entry.valueFieldOffset, littleEndian);
+                    }
+                }
+
+                let dateTimeOriginal = null;
+                let subSecTimeOriginal = null;
+                let offsetTimeOriginal = null;
+                if (exifIfdOffset !== null) {
+                    const exifIfd = parseExifIfdEntries(view, tiffStart, payloadEnd, exifIfdOffset, littleEndian);
+                    for (const entry of exifIfd) {
+                        if (entry.tag === EXIF_TAG_DATE_TIME_ORIGINAL) {
+                            dateTimeOriginal = readIfdString(view, tiffStart, payloadEnd, entry, littleEndian);
+                        } else if (entry.tag === EXIF_TAG_SUB_SEC_TIME_ORIGINAL) {
+                            subSecTimeOriginal = readIfdString(view, tiffStart, payloadEnd, entry, littleEndian);
+                        } else if (entry.tag === EXIF_TAG_OFFSET_TIME_ORIGINAL) {
+                            offsetTimeOriginal = readIfdString(view, tiffStart, payloadEnd, entry, littleEndian);
+                        }
+                    }
+                }
+
+                return {
+                    hasExif: true,
+                    orientation,
+                    dateTimeOriginal,
+                    subSecTimeOriginal,
+                    offsetTimeOriginal,
+                    captureTimestampSeconds: computeCaptureExifTimestampSeconds(
+                        dateTimeOriginal,
+                        subSecTimeOriginal,
+                        offsetTimeOriginal
+                    ),
+                };
+            }
+        }
+
+        pos += segLen;
+    }
+
+    return empty;
+}
