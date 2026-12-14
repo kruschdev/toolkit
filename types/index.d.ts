@@ -151,6 +151,7 @@ export {
     checkConvergence,
     runAuditPass,
     runRefereeAuditPass,
+    runSystemOneRefereeAuditPass,
     evaluateRefereeConsensus,
     createSpecAuditRunner,
     DEFAULT_THREE_FAMILY_REFEREE_POOL,
@@ -364,11 +365,16 @@ export type {
 export {
     decide,
     decideBatch,
+    systemOne,
+    toSystemOneImageDataUrl,
+    classifyArchitecturalSheet,
+    classifyJobsitePhoto,
+    classifyBlueprintCrop,
     calibrateChoiceLogprobs,
     evaluateDeterministicDecision,
     createSystem1Decider
 } from './decide.js';
-export type { DecideOptions, DecideResult } from './decide.js';
+export type { ArchitecturalSheetClassification, BlueprintCropClassification, DecideOptions, DecideResult, JobsitePhotoClassification, SystemOneImageInput, SystemOneOptions, SystemOneQuestion, SystemOneResult } from './decide.js';
 
 // Beyond Parameters: Virtual Logical Depth (VLD) Scaling Laws & Fixed-Point Engine
 export {

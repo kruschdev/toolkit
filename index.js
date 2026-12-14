@@ -83,6 +83,7 @@ export {
     checkConvergence,
     runAuditPass,
     runRefereeAuditPass,
+    runSystemOneRefereeAuditPass,
     evaluateRefereeConsensus,
     createSpecAuditRunner,
     DEFAULT_THREE_FAMILY_REFEREE_POOL,
@@ -193,7 +194,7 @@ export {
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
-export { decide, decideBatch, calibrateChoiceLogprobs, evaluateDeterministicDecision, createSystem1Decider } from './decide.js';
+export { decide, decideBatch, systemOne, toSystemOneImageDataUrl, classifyArchitecturalSheet, classifyJobsitePhoto, classifyBlueprintCrop, calibrateChoiceLogprobs, evaluateDeterministicDecision, createSystem1Decider } from './decide.js';
 
 // Beyond Parameters: Virtual Logical Depth (VLD) Scaling Laws & Fixed-Point Engine (arXiv: 2506.18233v3)
 export {

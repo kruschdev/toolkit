@@ -1,2 +1,2 @@
-export { calibrateChoiceLogprobs, createSystem1Decider, decide, decideBatch, evaluateDeterministicDecision } from "./research.js";
-export type { DecideOptions, DecideResult } from "./research.js";
+export { calibrateChoiceLogprobs, classifyArchitecturalSheet, classifyBlueprintCrop, classifyJobsitePhoto, createSystem1Decider, decide, decideBatch, evaluateDeterministicDecision, systemOne, toSystemOneImageDataUrl } from "./research.js";
+export type { ArchitecturalSheetClassification, BlueprintCropClassification, DecideOptions, DecideResult, JobsitePhotoClassification, SystemOneImageInput, SystemOneOptions, SystemOneQuestion, SystemOneResult } from "./research.js";

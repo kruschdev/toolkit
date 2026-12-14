@@ -28,9 +28,14 @@ from krusch_toolkit.db_async import (
 from krusch_toolkit.decide import (
     System1Decider,
     calibrate_choice_logprobs,
+    classify_architectural_sheet,
+    classify_blueprint_crop,
+    classify_jobsite_photo,
     decide,
     decide_batch,
     evaluate_deterministic_decision,
+    system_one,
+    to_system_one_image_data_url,
 )
 from krusch_toolkit.embeddings import (
     DEFAULT_EMBED_DIMS,
@@ -349,9 +354,14 @@ __all__ = [
     "get_redis_connection",
     "validate_config",
     "setup_logging",
-    # System-1 single-token logprob router
+    # System-1 single-token logprob & /v1/systemone router
     "decide",
     "decide_batch",
+    "system_one",
+    "to_system_one_image_data_url",
+    "classify_architectural_sheet",
+    "classify_jobsite_photo",
+    "classify_blueprint_crop",
     "calibrate_choice_logprobs",
     "evaluate_deterministic_decision",
     "System1Decider",

@@ -221,6 +221,121 @@ export declare function evaluateDeterministicDecision(
     choices?: readonly string[]
 ): DecideResult;
 
+export type SystemOneImageInput =
+    | string
+    | Uint8Array
+    | { data: string | Uint8Array; mimeType?: string };
+
+export interface SystemOneQuestion {
+    type: 'choice' | 'noul' | 'score';
+    instructions?: string;
+    criteria?: Record<string, string | null> | readonly string[];
+}
+
+export interface SystemOneOptions {
+    state: unknown;
+    questions: Record<string, SystemOneQuestion>;
+    images?: readonly SystemOneImageInput[];
+    videos?: readonly string[];
+    model?: string;
+    endpoint?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof globalThis.fetch;
+}
+
+export interface SystemOneResult {
+    ok: true;
+    model: string;
+    answers: Record<string, any>;
+    usage: { input_tokens: number; output_tokens: number };
+    latencyMs: number;
+    mode: 'systemone';
+}
+
+export interface ArchitecturalSheetClassification {
+    ok: true;
+    model: string;
+    viewType: string | null;
+    viewProbabilities: Record<string, number>;
+    viewConfidence: number;
+    elevationAngle: string | null;
+    elevationProbabilities: Record<string, number>;
+    discipline: string | null;
+    disciplineProbabilities: Record<string, number>;
+    orientation: string | null;
+    is2dBlueprintProb: number;
+    hasVisualDefectProb: number;
+    answers: Record<string, any>;
+    usage: { input_tokens: number; output_tokens: number };
+    latencyMs: number;
+    mode: 'systemone';
+}
+
+export interface JobsitePhotoClassification {
+    ok: true;
+    model: string;
+    trade: string | null;
+    tradeProbabilities: Record<string, number>;
+    tradeConfidence: number;
+    phase: string | null;
+    phaseProbabilities: Record<string, number>;
+    captureQuality: string | null;
+    captureQualityProbabilities: Record<string, number>;
+    isBlurryOrUnusableProb: number;
+    hasSafetyOrCodeHazardProb: number;
+    showsExposedMepProb: number;
+    answers: Record<string, any>;
+    usage: { input_tokens: number; output_tokens: number };
+    latencyMs: number;
+    mode: 'systemone';
+}
+
+export interface BlueprintCropClassification {
+    ok: true;
+    model: string;
+    cropKind: string | null;
+    cropProbabilities: Record<string, number>;
+    cropConfidence: number;
+    orientation: string | null;
+    hasScaleBarOrTextProb: number;
+    hasDimensionStringsProb: number;
+    answers: Record<string, any>;
+    usage: { input_tokens: number; output_tokens: number };
+    latencyMs: number;
+    mode: 'systemone';
+}
+
+export declare function toSystemOneImageDataUrl(item: SystemOneImageInput): string;
+
+export declare function systemOne(options: SystemOneOptions): Promise<SystemOneResult>;
+
+export declare function classifyArchitecturalSheet(options: {
+    image: SystemOneImageInput;
+    state?: string;
+    model?: string;
+    endpoint?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof globalThis.fetch;
+}): Promise<ArchitecturalSheetClassification>;
+
+export declare function classifyJobsitePhoto(options: {
+    image: SystemOneImageInput;
+    state?: string;
+    model?: string;
+    endpoint?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof globalThis.fetch;
+}): Promise<JobsitePhotoClassification>;
+
+export declare function classifyBlueprintCrop(options: {
+    image: SystemOneImageInput;
+    state?: string;
+    model?: string;
+    endpoint?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof globalThis.fetch;
+}): Promise<BlueprintCropClassification>;
+
 export declare function decide(options: DecideOptions): Promise<DecideResult>;
 
 export declare function decideBatch(options?: {
@@ -232,8 +347,8 @@ export declare function decideBatch(options?: {
 export declare function createSystem1Decider(defaultConfig?: Record<string, any>): {
     decide: (options: DecideOptions) => Promise<DecideResult>;
     decideBatch: (options?: Record<string, any>) => Promise<DecideResult[]>;
-    calibrateChoiceLogprobs: typeof calibrateChoiceLogprobs;
-    evaluateDeterministicDecision: typeof evaluateDeterministicDecision;
+    clearCache: () => void;
+    getCacheSize: () => number;
     [key: string]: any;
 };
 
@@ -846,7 +961,7 @@ export declare class SpatialKnowledgeGraph {
 export declare function checkConvergence(
     auditHistory?: ReadonlyArray<Record<string, any>>,
     requiredZeroPasses?: number
-): { converged: boolean; consecutiveZeroPasses: number; [key: string]: any };
+): { isConverged: boolean; consecutiveZeroPasses: number; [key: string]: any };
 
 export declare function evaluateRefereeConsensus(
     auditorFindings?: ReadonlyArray<Record<string, any>>,
@@ -855,15 +970,22 @@ export declare function evaluateRefereeConsensus(
 
 export declare function runAuditPass(params: {
     specText: string;
-    files: ReadonlyArray<Record<string, any>> | Record<string, string>;
+    files: ReadonlyArray<{ path: string; content: string }>;
     llmConfig?: LlmConfig;
     passNumber?: number;
 }): Promise<Record<string, any>>;
 
 export declare function runRefereeAuditPass(params: {
     specText: string;
-    files: ReadonlyArray<Record<string, any>> | Record<string, string>;
+    files: ReadonlyArray<{ path: string; content: string }>;
     llmConfig?: LlmConfig;
+    passNumber?: number;
+}): Promise<Record<string, any>>;
+
+export declare function runSystemOneRefereeAuditPass(params: {
+    specText: string;
+    files: ReadonlyArray<{ path: string; content: string }>;
+    llmConfig?: Record<string, any>;
     passNumber?: number;
 }): Promise<Record<string, any>>;
 
@@ -875,8 +997,9 @@ export declare const DEFAULT_THREE_FAMILY_REFEREE_POOL: ReadonlyArray<{
     readonly isReferee: boolean;
     readonly provider: string;
     readonly model: string;
+    readonly temperature?: number;
     readonly thinkingLevel?: string;
-    readonly maxTokens: number;
+    readonly maxTokens?: number;
 }>;
 
 export declare function runThreeFamilyRefereeAudit(params: {

@@ -581,6 +581,20 @@ export function selectCascadeTier(options = {}) {
                     : '';
             const endpointUrl = overrideUrl || tier.endpointUrl || tier.defaultUrl || '';
 
+            const envModelKey =
+                typeof tier.envModelKey === 'string' && !FORBIDDEN_KEYS.has(tier.envModelKey)
+                    ? tier.envModelKey
+                    : envKey && envKey.endsWith('_URL')
+                      ? `${envKey.slice(0, -4)}_MODEL`
+                      : '';
+            const overrideChairModel =
+                envModelKey &&
+                !FORBIDDEN_KEYS.has(envModelKey) &&
+                typeof safeEnv[envModelKey] === 'string' &&
+                safeEnv[envModelKey].trim()
+                    ? safeEnv[envModelKey].trim()
+                    : '';
+
             const overrideGeminiModel =
                 tier.provider === 'gemini' &&
                 typeof safeEnv.GEMINI_MODEL === 'string' &&
@@ -592,7 +606,7 @@ export function selectCascadeTier(options = {}) {
                 Object.freeze({
                     ...tier,
                     endpointUrl,
-                    model: overrideGeminiModel || tier.model || tier.defaultModel,
+                    model: overrideGeminiModel || overrideChairModel || tier.model || tier.defaultModel,
                 })
             );
         }
