@@ -115,6 +115,106 @@ export declare function auditPageWithArgon(
     options?: Record<string, any>
 ): Promise<Record<string, any>>;
 
+export interface ScrollKeyframe {
+    time: number;
+    y: number;
+    linear: boolean;
+}
+
+export interface RecordPageVideoOptions {
+    width?: number;
+    height?: number;
+    dpr?: number;
+    fps?: number;
+    seconds?: number;
+    scroll?: string;
+    pointer?: string;
+    readyExpression?: string;
+    readyTimeoutMs?: number;
+    settleSeconds?: number;
+    killLenis?: boolean;
+    crf?: number;
+    preset?: string;
+    ffmpegBin?: string;
+    hardwareGpu?: boolean;
+    angleBackend?: string;
+    waitUntil?: string;
+    timeout?: number;
+    screenshotRetries?: number;
+    args?: string[];
+    executablePath?: string;
+    headless?: boolean | string;
+    maxLifetimeMs?: number;
+    launchFn?: (opts: Record<string, any>) => Promise<any>;
+    spawnFn?: (cmd: string, args: string[], opts: Record<string, any>) => any;
+    browser?: any;
+    cdpEndpoint?: string;
+    browserURL?: string;
+    browserWSEndpoint?: string;
+    allowRemote?: boolean;
+    viewport?: { width: number; height: number };
+    defaultViewport?: { width: number; height: number } | null;
+    connectFn?: (opts: Record<string, any>) => Promise<any>;
+}
+
+export interface RecordPageVideoResult {
+    ok: boolean;
+    url: string;
+    outputPath: string;
+    frames: number;
+    durationSeconds: number;
+    fps: number;
+    width: number;
+    height: number;
+    angleBackend: string;
+    consoleErrors: string[];
+    pageErrors: string[];
+    unseekableVideos: string[];
+}
+
+export declare function attachBrowserLifecycleGuard<T = any>(
+    browser: T,
+    opts?: { maxLifetimeMs?: number }
+): T;
+
+export declare function withBrowser<T = any>(
+    fn: (browser: any) => Promise<T>,
+    options?: Record<string, any>
+): Promise<T>;
+
+export declare function buildHardwareWebglArgs(
+    baseArgs?: ReadonlyArray<string> | null,
+    platform?: string,
+    options?: { angleBackend?: string }
+): string[];
+
+export declare function buildVirtualClockInitScript(
+    options?: { killLenis?: boolean }
+): string;
+
+export declare function parseScrollKeyframes(
+    spec: string,
+    metrics?: { vh?: number; max?: number }
+): ScrollKeyframe[];
+
+export declare function interpolateScrollAt(
+    keys: ReadonlyArray<ScrollKeyframe>,
+    t: number
+): number | null;
+
+export declare function interpolatePointerAt(
+    mode: string,
+    t: number,
+    width: number,
+    height: number
+): { x: number; y: number } | null;
+
+export declare function recordPageVideo(
+    url: string,
+    outputPath: string,
+    options?: RecordPageVideoOptions
+): Promise<RecordPageVideoResult>;
+
 // ============================================================================
 // 3. calculator.js — Deterministic Trade & Margin Calculation Primitives
 // ============================================================================

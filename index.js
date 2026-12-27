@@ -48,7 +48,9 @@ export {
     scrapeHtml,
     captureScreenshot,
     runInteractiveSession,
+    attachBrowserLifecycleGuard,
     launchBrowser,
+    withBrowser,
     connectBrowserOverCdp,
     createInputRedactor,
     createBrowserControlLease,
@@ -57,7 +59,13 @@ export {
     DEFAULT_REDACTION_MIN_LENGTH,
     DEFAULT_REDACTION_MAX_BYTES,
     captureResponsiveBreakpoints,
-    auditPageWithArgon
+    auditPageWithArgon,
+    buildHardwareWebglArgs,
+    buildVirtualClockInitScript,
+    parseScrollKeyframes,
+    interpolateScrollAt,
+    interpolatePointerAt,
+    recordPageVideo
 } from './browser.js';
 
 // Multimodal Vision (Gemini 4 Argon ready)

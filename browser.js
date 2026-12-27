@@ -18,6 +18,8 @@
  *   } from '@krusch/toolkit/browser';
  */
 
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'fs';
 import path from 'path';
 import puppeteer from 'puppeteer';
@@ -60,7 +62,7 @@ function resolveBrowserExecutable(explicitPath) {
     }
     try {
         const bundled = puppeteer.executablePath();
-        if (bundled && fs.existsSync(bundled)) {
+        if (typeof bundled === 'string' && bundled && fs.existsSync(bundled)) {
             return { executablePath: undefined, isSystemChrome: false };
         }
     } catch {
@@ -103,6 +105,14 @@ function _installBrowserCleanupHooks() {
     for (const sig of ['SIGINT', 'SIGTERM']) {
         process.on(sig, () => {
             reapAll();
+            if (process.listenerCount(sig) === 1) {
+                process.removeAllListeners(sig);
+                try {
+                    process.kill(process.pid, sig);
+                } catch {
+                    process.exit(sig === 'SIGINT' ? 130 : 143);
+                }
+            }
         });
     }
 }
@@ -178,18 +188,32 @@ export function attachBrowserLifecycleGuard(browser, opts = {}) {
  * @returns {Promise<import('puppeteer').Browser>} Puppeteer Browser instance
  */
 export async function launchBrowser(options = {}) {
-    const { maxLifetimeMs, launchFn, ...puppeteerOpts } = options;
-    const launchArgs = puppeteerOpts.args || DEFAULT_ARGS;
-    const { executablePath, isSystemChrome } = resolveBrowserExecutable(puppeteerOpts.executablePath);
-    const defaultHeadless = puppeteerOpts.headless !== false ? (isSystemChrome ? true : 'shell') : false;
+    const {
+        maxLifetimeMs,
+        launchFn,
+        args: explicitArgs,
+        headless: explicitHeadless,
+        executablePath: explicitExecutablePath,
+        viewport: explicitViewport,
+        defaultViewport: explicitDefaultViewport,
+        ...puppeteerOpts
+    } = options;
+    const launchArgs = Array.isArray(explicitArgs) ? explicitArgs : DEFAULT_ARGS;
+    const { executablePath, isSystemChrome } = resolveBrowserExecutable(explicitExecutablePath);
+    const defaultHeadless = explicitHeadless !== false
+        ? (typeof explicitHeadless === 'string' ? explicitHeadless : (isSystemChrome ? true : 'shell'))
+        : false;
+    const resolvedViewport = explicitDefaultViewport !== undefined
+        ? explicitDefaultViewport
+        : (explicitViewport || { width: 1280, height: 800 });
 
     const launcher = typeof launchFn === 'function' ? launchFn : (opts) => puppeteer.launch(opts);
     const browser = await launcher({
+        ...puppeteerOpts,
         headless: defaultHeadless,
         ...(executablePath ? { executablePath } : {}),
         args: launchArgs,
-        defaultViewport: puppeteerOpts.viewport || { width: 1280, height: 800 },
-        ...puppeteerOpts
+        defaultViewport: resolvedViewport
     });
     return attachBrowserLifecycleGuard(browser, { maxLifetimeMs });
 }
@@ -237,15 +261,16 @@ export async function connectBrowserOverCdp(endpointOrOptions = 'http://127.0.0.
     ).trim();
 
     let parsed;
+    const safeLabel = candidate.replace(/\/\/[^/@\s]+@/, '//[redacted]@');
     try {
         parsed = new URL(candidate);
     } catch {
-        throw new Error(`Invalid CDP endpoint URL: ${candidate}`);
+        throw new Error(`Invalid CDP endpoint URL: ${safeLabel}`);
     }
 
     const allowedSchemes = new Set(['http:', 'https:', 'ws:', 'wss:']);
     if (!allowedSchemes.has(parsed.protocol)) {
-        throw new Error(`Unsupported CDP protocol "${parsed.protocol}" in ${candidate}`);
+        throw new Error(`Unsupported CDP protocol "${parsed.protocol}" in ${safeLabel}`);
     }
 
     const host = parsed.hostname.toLowerCase();
@@ -1090,4 +1115,787 @@ export async function auditPageWithArgon(url, options = {}) {
         summary: String(parsed.summary || '')
     };
 }
+
+// ============================================================================
+// Virtual-Clock Deterministic Video Recording (adapted from open-3d-skills, MIT)
+// ============================================================================
+
+const SCROLL_KEY_RE = /^(\d+(?:\.\d+)?|\.\d+)(~?):(\d+(?:\.\d+)?|\.\d+)(px|%|vh)?$/;
+
+function smootherstep(t) {
+    const c = Math.min(1, Math.max(0, t));
+    return c * c * c * (c * (6 * c - 15) + 10);
+}
+
+function softEase(t) {
+    const c = Math.min(1, Math.max(0, t));
+    return 0.5 * c + 0.5 * smootherstep(c);
+}
+
+const HARDWARE_WEBGL_BASE_ARGS = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--no-first-run'
+];
+
+const WEBGL_CONTEXT_ERROR_RE = /Error creating WebGL context|Failed to create WebGL|Shader Error[^\n]*VALIDATE_STATUS false|WebGLRenderer:\s*Context Lost/i;
+const DEFAULT_READY_EXPRESSION = "document.readyState === 'complete'";
+const MAX_FFMPEG_STDERR_BYTES = 64 * 1024;
+const FF_KILL_WAIT_TIMEOUT_MS = 5000;
+
+/**
+ * Derive GPU-accelerated WebGL launch flags for headless Chromium, stripping
+ * `--disable-gpu` and selecting the native platform ANGLE backend (`gl-egl` or
+ * `vulkan` on Linux, `metal` on macOS).
+ *
+ * When `baseArgs` is omitted or nullish, starts from minimal clean WebGL flags
+ * rather than scraping flags (`--disable-web-security`, site-isolation disables).
+ *
+ * @param {ReadonlyArray<string> | null | undefined} [baseArgs]
+ * @param {string} [platform=process.platform]
+ * @param {{ angleBackend?: string }} [options={}]
+ * @returns {string[]}
+ */
+export function buildHardwareWebglArgs(baseArgs, platform = process.platform, options = {}) {
+    const sourceArgs = Array.isArray(baseArgs) ? baseArgs : HARDWARE_WEBGL_BASE_ARGS;
+    const filtered = [];
+    const seen = new Set();
+    let featureIdx = -1;
+    const enabledFeatures = [];
+    const seenFeatures = new Set();
+    for (const arg of sourceArgs) {
+        if (typeof arg !== 'string') continue;
+        if (
+            arg === '--disable-gpu' ||
+            arg.startsWith('--use-gl=') ||
+            arg.startsWith('--use-angle=')
+        ) {
+            continue;
+        }
+        if (arg.startsWith('--enable-features=')) {
+            if (featureIdx === -1) {
+                featureIdx = filtered.length;
+                filtered.push('');
+            }
+            for (const f of arg.slice('--enable-features='.length).split(',').map((s) => s.trim())) {
+                if (f && f !== 'Vulkan' && !seenFeatures.has(f)) {
+                    seenFeatures.add(f);
+                    enabledFeatures.push(f);
+                }
+            }
+            continue;
+        }
+        if (!seen.has(arg)) {
+            seen.add(arg);
+            filtered.push(arg);
+        }
+    }
+    const extras = [
+        '--enable-webgl',
+        '--ignore-gpu-blocklist',
+        '--autoplay-policy=no-user-gesture-required'
+    ];
+    const requestedBackend = typeof options?.angleBackend === 'string' && options.angleBackend.trim()
+        ? options.angleBackend.trim()
+        : '';
+    if (platform === 'linux') {
+        const backend = requestedBackend || 'gl-egl';
+        if (backend === 'vulkan') {
+            extras.push('--use-gl=angle', '--use-angle=vulkan');
+            if (!seenFeatures.has('Vulkan')) {
+                seenFeatures.add('Vulkan');
+                enabledFeatures.push('Vulkan');
+            }
+        } else {
+            extras.push('--use-gl=angle', `--use-angle=${backend}`);
+        }
+    } else if (platform === 'darwin') {
+        const backend = requestedBackend || 'metal';
+        extras.push(`--use-angle=${backend}`);
+    }
+    if (featureIdx !== -1) {
+        if (enabledFeatures.length > 0) {
+            filtered[featureIdx] = `--enable-features=${enabledFeatures.join(',')}`;
+        } else {
+            filtered.splice(featureIdx, 1);
+        }
+    } else if (enabledFeatures.length > 0) {
+        extras.push(`--enable-features=${enabledFeatures.join(',')}`);
+    }
+    for (const flag of extras) {
+        if (!seen.has(flag)) {
+            seen.add(flag);
+            filtered.push(flag);
+        }
+    }
+    return filtered;
+}
+
+/**
+ * Build a pre-navigation script that replaces `performance.now`, `Date.now`,
+ * `requestAnimationFrame`, Web Animations timing, and `<video>` playback with a
+ * deterministic virtual clock driven by `window.__step(dtMs, scrollY)`.
+ *
+ * @param {{ killLenis?: boolean }} [options={}]
+ * @returns {string}
+ */
+export function buildVirtualClockInitScript(options = {}) {
+    const killLenis = options?.killLenis === true;
+    const lenisGuard = killLenis
+        ? "Object.defineProperty(window, 'Lenis', { get: () => undefined, set: () => {}, configurable: false });"
+        : '';
+    return `(() => {
+  window.__recording = true;
+  ${lenisGuard}
+  const nativeSetTimeout = window.setTimeout.bind(window);
+  const nativeClearTimeout = window.clearTimeout.bind(window);
+  const vids = new Set();
+  const nativePause = HTMLMediaElement.prototype.pause;
+  HTMLMediaElement.prototype.play = function () {
+    const cur = Number.isFinite(this.currentTime) ? this.currentTime : 0;
+    if (!this.__playing || !vids.has(this)) {
+      this.__t0 = vt - cur * 1000;
+      vids.add(this);
+    }
+    this.__playing = true;
+    nativePause.call(this);
+    this.dispatchEvent(new Event('playing'));
+    return Promise.resolve();
+  };
+  HTMLMediaElement.prototype.pause = function () {
+    this.__playing = false;
+    nativePause.call(this);
+  };
+  Object.defineProperty(HTMLMediaElement.prototype, 'paused', {
+    get() { return !this.__playing; },
+    configurable: true
+  });
+
+  const realNow = performance.now.bind(performance);
+  let vt = realNow();
+  const dateOffset = Date.now() - vt;
+  const queue = new Map();
+  let nextId = 1;
+  performance.now = () => vt;
+  Date.now = () => Math.round(dateOffset + vt);
+  window.requestAnimationFrame = (cb) => {
+    const id = nextId++;
+    queue.set(id, cb);
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => { queue.delete(id); };
+
+  const adopt = () => {
+    document.querySelectorAll('video').forEach((v) => {
+      if (!vids.has(v) && (v.autoplay || v.hasAttribute('autoplay'))) {
+        const cur = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+        v.__t0 = vt - cur * 1000;
+        v.__playing = true;
+        vids.add(v);
+        nativePause.call(v);
+      }
+    });
+  };
+
+  let rec0 = null;
+  window.__arm = () => { rec0 = vt; };
+  window.__step = async (dtMs, y) => {
+    vt += dtMs;
+    adopt();
+    if (typeof y === 'number' && Number.isFinite(y)) {
+      window.scrollTo(0, y);
+    }
+    if (rec0 !== null && typeof window.__recordFrame === 'function') {
+      try {
+        window.__recordFrame((vt - rec0) / 1000);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    const seeks = [];
+    for (const v of vids) {
+      if (!v.__playing || !Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1) continue;
+      let t = (vt - v.__t0) / 1000;
+      t = v.loop ? t % v.duration : Math.min(t, v.duration);
+      t = Math.min(Math.max(0, t), Math.max(0, v.duration - 0.001));
+      if (Math.abs(v.currentTime - t) > 0.002) {
+        seeks.push(new Promise((res) => {
+          let settled = false;
+          let timerId = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timerId !== null) nativeClearTimeout(timerId);
+            v.removeEventListener('seeked', finish);
+            res();
+          };
+          v.addEventListener('seeked', finish, { once: true });
+          timerId = nativeSetTimeout(finish, 1500);
+        }));
+        try { v.currentTime = t; } catch {}
+      }
+    }
+    await Promise.all(seeks);
+    const cbs = Array.from(queue.values());
+    queue.clear();
+    for (const cb of cbs) {
+      try { cb(vt); } catch (e) { console.error(e); }
+    }
+    if (typeof document.getAnimations === 'function') {
+      for (const a of document.getAnimations()) {
+        try {
+          if (a.timeline && typeof DocumentTimeline !== 'undefined' && !(a.timeline instanceof DocumentTimeline)) {
+            continue;
+          }
+          if (a.__v0 === undefined) { a.__v0 = vt; a.pause(); }
+          const animT = vt - a.__v0;
+          if (!a.effect) {
+            a.currentTime = animT;
+            continue;
+          }
+          const end = a.effect.getComputedTiming().endTime;
+          if (animT >= end && end !== Infinity) a.finish();
+          else a.currentTime = animT;
+        } catch {
+          // Skip animations that reject synthetic timeline mutation
+        }
+      }
+    }
+    return rec0 === null ? 0 : (vt - rec0) / 1000;
+  };
+})();`;
+}
+
+/**
+ * Parse whitespace-separated scroll keyframes (`"0:0 2.5:0 9~:100%"`) into
+ * sorted pixel coordinates using viewport height `vh` and max scroll `max`.
+ *
+ * @param {string} spec
+ * @param {{ vh?: number, max?: number }} [metrics={}]
+ * @returns {Array<{ time: number, y: number, linear: boolean }>}
+ */
+export function parseScrollKeyframes(spec, metrics = { vh: 1080, max: 0 }) {
+    const raw = typeof spec === 'string' ? spec.trim() : '';
+    if (!raw) return [];
+    const vh = typeof metrics?.vh === 'number' && Number.isFinite(metrics.vh) ? metrics.vh : 1080;
+    const max = typeof metrics?.max === 'number' && Number.isFinite(metrics.max) ? metrics.max : 0;
+    const keys = [];
+    for (const token of raw.split(/\s+/)) {
+        const match = SCROLL_KEY_RE.exec(token);
+        if (!match) {
+            throw new Error(`Invalid scroll keyframe "${token}"; expected seconds:position (e.g. "3:50%" or "4~:1200")`);
+        }
+        const time = Number(match[1]);
+        const linear = Boolean(match[2]);
+        const value = Number(match[3]);
+        const unit = match[4] || 'px';
+        if (!Number.isFinite(time) || !Number.isFinite(value)) {
+            throw new Error(`Invalid numeric value in scroll keyframe "${token}"`);
+        }
+        const y = unit === '%' ? (value * max) / 100 : unit === 'vh' ? value * vh : value;
+        keys.push({ time, y, linear });
+    }
+    keys.sort((a, b) => a.time - b.time);
+    return keys;
+}
+
+/**
+ * Evaluate scroll position in pixels at time `t` seconds across sorted keyframes.
+ *
+ * @param {ReadonlyArray<{ time: number, y: number, linear: boolean }>} keys
+ * @param {number} t
+ * @returns {number | null}
+ */
+export function interpolateScrollAt(keys, t) {
+    if (!Array.isArray(keys) || keys.length === 0) return null;
+    if (t <= keys[0].time) return keys[0].y;
+    for (let i = 0; i < keys.length - 1; i++) {
+        const k0 = keys[i];
+        const k1 = keys[i + 1];
+        if (t <= k1.time) {
+            const u = k1.time > k0.time ? (t - k0.time) / (k1.time - k0.time) : 1;
+            const eased = k1.linear ? u : softEase(u);
+            return k0.y + (k1.y - k0.y) * eased;
+        }
+    }
+    return keys[keys.length - 1].y;
+}
+
+/**
+ * Compute pointer coordinates at time `t` seconds for `'none'`, `'drift'`, or `'fx,fy'`.
+ *
+ * @param {string} mode
+ * @param {number} t
+ * @param {number} width
+ * @param {number} height
+ * @returns {{ x: number, y: number } | null}
+ */
+export function interpolatePointerAt(mode, t, width, height) {
+    const m = typeof mode === 'string' ? mode.trim() : 'none';
+    if (!m || m === 'none') return null;
+    if (m === 'drift') {
+        return {
+            x: width * (0.5 + 0.22 * Math.sin(t * 0.55)),
+            y: height * (0.5 + 0.14 * Math.sin(t * 0.41 + 1.1))
+        };
+    }
+    const parts = m.split(',');
+    if (parts.length !== 2) {
+        throw new Error(`Invalid pointer mode "${mode}"; expected "none", "drift", or "fx,fy"`);
+    }
+    const s0 = parts[0].trim();
+    const s1 = parts[1].trim();
+    if (!s0 || !s1) {
+        throw new Error(`Invalid pointer fractions in "${mode}"`);
+    }
+    const fx = Number(s0);
+    const fy = Number(s1);
+    if (!Number.isFinite(fx) || !Number.isFinite(fy)) {
+        throw new Error(`Invalid pointer fractions in "${mode}"`);
+    }
+    return { x: width * fx, y: height * fy };
+}
+
+function delayMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function writeStdinBuffer(stream, buffer, { getError, exitListeners } = {}) {
+    if (!stream || stream.destroyed || stream.writableEnded) {
+        const cause = typeof getError === 'function' ? getError() : null;
+        throw cause || new Error('ffmpeg stdin stream closed unexpectedly');
+    }
+    const ok = stream.write(buffer);
+    if (!ok) {
+        await new Promise((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+                stream.removeListener('drain', onDrain);
+                stream.removeListener('error', onError);
+                stream.removeListener('close', onClose);
+                if (exitListeners) exitListeners.delete(onExit);
+            };
+            const onDrain = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+            const onError = (err) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(err);
+            };
+            const onClose = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                const cause = typeof getError === 'function' ? getError() : null;
+                reject(cause || new Error('ffmpeg stdin stream closed while waiting to drain'));
+            };
+            const onExit = (res) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                const cause = typeof getError === 'function' ? getError() : null;
+                reject(cause || new Error(`ffmpeg exited prematurely (code=${res?.code}, signal=${res?.signal})`));
+            };
+            stream.once('drain', onDrain);
+            stream.once('error', onError);
+            stream.once('close', onClose);
+            if (exitListeners) exitListeners.add(onExit);
+        });
+    }
+    const postErr = typeof getError === 'function' ? getError() : null;
+    if (postErr) {
+        throw postErr;
+    }
+}
+
+async function captureFrameBuffer(page, retries = 3) {
+    const attempts = Math.max(1, Number(retries) || 1);
+    let lastError = null;
+    for (let i = 0; i < attempts; i++) {
+        try {
+            return await page.screenshot({ type: 'png' });
+        } catch (err) {
+            lastError = err;
+        }
+    }
+    throw lastError || new Error('Failed to capture screenshot frame');
+}
+
+function appendBoundedStderr(chunks, chunk, state) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    chunks.push(buf);
+    state.bytes += buf.length;
+    while (state.bytes > MAX_FFMPEG_STDERR_BYTES && chunks.length > 1) {
+        state.bytes -= chunks.shift().length;
+    }
+}
+
+function assertNoWebglFatalError(pageErrors, consoleErrors) {
+    const webglError = [...pageErrors, ...consoleErrors].find((msg) => WEBGL_CONTEXT_ERROR_RE.test(msg));
+    if (webglError) {
+        throw new Error(`WebGL context creation failed: ${webglError}`);
+    }
+}
+
+async function evaluateReadyExpression(page, readyExpression) {
+    if (readyExpression === DEFAULT_READY_EXPRESSION) {
+        return page.evaluate(() => ({ ok: document.readyState === 'complete', err: null }));
+    }
+    return page.evaluate((expr) => {
+        try {
+            return { ok: Boolean((0, eval)(expr)), err: null };
+        } catch (err) {
+            return { ok: false, err: err instanceof Error ? `${err.name}: ${err.message}` : String(err) };
+        }
+    }, readyExpression);
+}
+
+/**
+ * Record any web page (Three.js, WebGL, WebGPU, Canvas, CSS, scroll films, `<video>`)
+ * to a smooth constant-frame-rate H.264 BT.709 MP4 by stepping a virtual clock one
+ * exact frame at a time and piping PNG frames into `ffmpeg`.
+ *
+ * `options.readyExpression` is evaluated inside the page and must only come from
+ * trusted callers. Uses lifecycle-guarded hardware-accelerated Chromium by default
+ * and guarantees teardown of both the browser and `ffmpeg` child process on success
+ * or failure.
+ *
+ * @param {string} url
+ * @param {string} outputPath
+ * @param {object} [options={}]
+ * @returns {Promise<object>}
+ */
+export async function recordPageVideo(url, outputPath, options = {}) {
+    if (typeof url !== 'string' || !url.trim()) {
+        throw new Error('recordPageVideo requires a non-empty url');
+    }
+    if (typeof outputPath !== 'string' || !outputPath.trim()) {
+        throw new Error('recordPageVideo requires a non-empty outputPath');
+    }
+
+    const width = Number.isFinite(options.width) ? Math.max(2, Math.round(options.width)) : 1920;
+    const height = Number.isFinite(options.height) ? Math.max(2, Math.round(options.height)) : 1080;
+    const dpr = Number.isFinite(options.dpr) && options.dpr > 0 ? options.dpr : 1;
+    const encodedWidth = Math.floor(Math.round(width * dpr) / 2) * 2;
+    const encodedHeight = Math.floor(Math.round(height * dpr) / 2) * 2;
+    if (encodedWidth < 2 || encodedHeight < 2) {
+        throw new Error(`recordPageVideo scaled output dimensions must be >= 2x2 (got ${encodedWidth}x${encodedHeight})`);
+    }
+    const fps = Number.isFinite(options.fps) && options.fps > 0 ? options.fps : 60;
+    const seconds = Number.isFinite(options.seconds) && options.seconds > 0 ? options.seconds : 10;
+    const scroll = typeof options.scroll === 'string' ? options.scroll : '';
+    const pointer = typeof options.pointer === 'string' ? options.pointer : 'none';
+    const readyExpression = typeof options.readyExpression === 'string' && options.readyExpression.trim()
+        ? options.readyExpression.trim()
+        : DEFAULT_READY_EXPRESSION;
+    const readyTimeoutMs = Number.isFinite(options.readyTimeoutMs) && options.readyTimeoutMs > 0
+        ? options.readyTimeoutMs
+        : 60000;
+    const settleSeconds = Number.isFinite(options.settleSeconds) && options.settleSeconds >= 0
+        ? options.settleSeconds
+        : 0.5;
+    const killLenis = options.killLenis === true;
+    const crf = Number.isFinite(options.crf) ? Math.min(51, Math.max(0, Math.round(options.crf))) : 16;
+    const preset = typeof options.preset === 'string' ? options.preset.trim() : 'slow';
+    if (!preset || preset.startsWith('-')) {
+        throw new Error(`Invalid ffmpeg preset "${options.preset}"`);
+    }
+    const ffmpegBin = typeof options.ffmpegBin === 'string' ? options.ffmpegBin.trim() : 'ffmpeg';
+    if (!ffmpegBin || ffmpegBin.startsWith('-')) {
+        throw new Error(`Invalid ffmpegBin "${options.ffmpegBin}"`);
+    }
+    const hardwareGpu = options.hardwareGpu !== false;
+    const waitUntil = options.waitUntil || 'load';
+    const gotoTimeout = Number.isFinite(options.timeout) && options.timeout >= 0 ? options.timeout : 30000;
+    const screenshotRetries = Number.isFinite(options.screenshotRetries) ? options.screenshotRetries : 3;
+    const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
+    const angleBackendOpt = typeof options.angleBackend === 'string' && options.angleBackend.trim()
+        ? options.angleBackend.trim()
+        : undefined;
+
+    // Pre-validate choreography syntax before mkdir/browser launch
+    parseScrollKeyframes(scroll, { vh: height, max: 0 });
+    interpolatePointerAt(pointer, 0, width, height);
+
+    const resolvedOut = path.resolve(outputPath);
+    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+
+    const totalFrames = Math.max(1, Math.round(seconds * fps));
+    const dtMs = 1000 / fps;
+    const isAttachedBrowser = Boolean(
+        options.browser || options.cdpEndpoint || options.browserURL || options.browserWSEndpoint
+    );
+
+    const canAutoFallback =
+        hardwareGpu &&
+        !options.args &&
+        !isAttachedBrowser &&
+        !angleBackendOpt &&
+        process.platform === 'linux';
+
+    const { timeout: _gotoTimeoutOmitted, angleBackend: _angleOmitted, ...browserAcquireOptions } = options;
+
+    const runAttempt = async (selectedBackend) => {
+        const resolvedArgs = options.args
+            ? options.args
+            : hardwareGpu
+                ? buildHardwareWebglArgs(undefined, process.platform, selectedBackend ? { angleBackend: selectedBackend } : {})
+                : [...HARDWARE_WEBGL_BASE_ARGS, '--disable-gpu'];
+
+        const usedBackend = isAttachedBrowser
+            ? 'attached'
+            : options.args
+                ? 'custom'
+                : !hardwareGpu
+                    ? 'software'
+                    : selectedBackend || (process.platform === 'linux' ? 'gl-egl' : process.platform === 'darwin' ? 'metal' : 'default');
+
+        const { browser, release } = await acquireBrowserHandle({
+            ...browserAcquireOptions,
+            args: resolvedArgs
+        });
+
+        let page = null;
+        let ff = null;
+        let ffClosed = false;
+        let ffError = null;
+        let exitPromise = null;
+        let ffSucceeded = false;
+        const stderrChunks = [];
+        const stderrState = { bytes: 0 };
+        const consoleErrors = [];
+        const pageErrors = [];
+
+        try {
+            page = await browser.newPage();
+            await page.setViewport({ width, height, deviceScaleFactor: dpr });
+
+            if (typeof page.on === 'function') {
+                page.on('pageerror', (err) => {
+                    pageErrors.push(err instanceof Error ? err.message : String(err));
+                });
+                page.on('console', (msg) => {
+                    if (typeof msg?.type === 'function' && msg.type() === 'error') {
+                        consoleErrors.push(typeof msg.text === 'function' ? msg.text() : String(msg));
+                    }
+                });
+            }
+
+            await page.evaluateOnNewDocument(buildVirtualClockInitScript({ killLenis }));
+            await page.goto(url, { waitUntil, timeout: gotoTimeout });
+
+            const deadline = Date.now() + readyTimeoutMs;
+            let lastEvalError = null;
+            while (true) {
+                const readyRes = await evaluateReadyExpression(page, readyExpression);
+                if (readyRes && readyRes.ok) break;
+                if (readyRes && readyRes.err) {
+                    if (/EvalError/i.test(readyRes.err)) {
+                        throw new Error(`readyExpression failed under CSP/eval restriction (${readyExpression}): ${readyRes.err}`);
+                    }
+                    lastEvalError = readyRes.err;
+                }
+                assertNoWebglFatalError(pageErrors, consoleErrors);
+                if (Date.now() > deadline) {
+                    const details = [
+                        lastEvalError ? `lastEvalError=${lastEvalError}` : '',
+                        pageErrors.length ? `pageErrors=${JSON.stringify(pageErrors.slice(0, 3))}` : '',
+                        consoleErrors.length ? `consoleErrors=${JSON.stringify(consoleErrors.slice(0, 3))}` : ''
+                    ].filter(Boolean).join('; ');
+                    throw new Error(`Page never satisfied readyExpression: ${readyExpression}${details ? ` (${details})` : ''}`);
+                }
+                await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), dtMs, null);
+                await delayMs(30);
+            }
+
+            assertNoWebglFatalError(pageErrors, consoleErrors);
+            await page.evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready.then(() => true) : true));
+            const settleFrames = Math.max(0, Math.round(settleSeconds * 20));
+            for (let i = 0; i < settleFrames; i++) {
+                await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), dtMs, null);
+                await delayMs(15);
+            }
+            assertNoWebglFatalError(pageErrors, consoleErrors);
+
+            await page.evaluate(() => window.__arm());
+
+            const metrics = await page.evaluate(() => ({
+                vh: window.innerHeight,
+                max: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+            }));
+            const keys = parseScrollKeyframes(scroll, metrics);
+            const unseekableVideos = await page.evaluate(() =>
+                Array.from(document.querySelectorAll('video'))
+                    .filter((v) => Number.isFinite(v.duration) && v.duration > 0.1 && !(v.seekable.length && v.seekable.end(v.seekable.length - 1) > 0.1))
+                    .map((v) => v.currentSrc)
+            );
+
+            const ffmpegArgs = [
+                '-nostdin',
+                '-v', 'error', '-y',
+                '-f', 'image2pipe',
+                '-framerate', String(fps),
+                '-c:v', 'png',
+                '-i', '-',
+                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv',
+                '-c:v', 'libx264',
+                '-preset', preset,
+                '-crf', String(crf),
+                '-pix_fmt', 'yuv420p',
+                '-profile:v', 'high',
+                '-colorspace', 'bt709',
+                '-color_primaries', 'bt709',
+                '-color_trc', 'bt709',
+                '-r', String(fps),
+                '-movflags', '+faststart',
+                '-an',
+                resolvedOut
+            ];
+
+            ff = spawnFn(ffmpegBin, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
+            if (ff.stdin && typeof ff.stdin.on === 'function') {
+                ff.stdin.on('error', (err) => {
+                    if (!ffError) ffError = err;
+                });
+            }
+            if (ff.stderr && typeof ff.stderr.on === 'function') {
+                ff.stderr.on('data', (chunk) => appendBoundedStderr(stderrChunks, chunk, stderrState));
+                ff.stderr.on('error', () => {});
+            }
+
+            const exitListeners = new Set();
+            const notifyExit = (status) => {
+                for (const fn of Array.from(exitListeners)) {
+                    try { fn(status); } catch {}
+                }
+                exitListeners.clear();
+            };
+            exitPromise = new Promise((resolve) => {
+                if (typeof ff.once !== 'function') {
+                    ffClosed = true;
+                    const st = { code: 0, signal: null };
+                    notifyExit(st);
+                    resolve(st);
+                    return;
+                }
+                ff.once('error', (err) => {
+                    if (!ffError) ffError = err;
+                    ffClosed = true;
+                    const st = { code: null, signal: null };
+                    notifyExit(st);
+                    resolve(st);
+                });
+                ff.once('close', (code, signal) => {
+                    ffClosed = true;
+                    const st = { code: code ?? null, signal: signal ?? null };
+                    notifyExit(st);
+                    resolve(st);
+                });
+            });
+
+            for (let n = 0; n < totalFrames; n++) {
+                if (ffError) throw ffError;
+                const t = n / fps;
+                const pt = interpolatePointerAt(pointer, t, width, height);
+                if (pt && page.mouse && typeof page.mouse.move === 'function') {
+                    await page.mouse.move(pt.x, pt.y);
+                }
+                const y = interpolateScrollAt(keys, t);
+                await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), n === 0 ? 0 : dtMs, y);
+                const png = await captureFrameBuffer(page, screenshotRetries);
+                await writeStdinBuffer(ff.stdin, png, { getError: () => ffError, exitListeners });
+            }
+
+            if (ffError) throw ffError;
+            if (ff.stdin && !ff.stdin.destroyed && !ff.stdin.writableEnded) {
+                ff.stdin.end();
+            }
+            const exitStatus = await exitPromise;
+            if (ffError) throw ffError;
+            if (exitStatus.signal || exitStatus.code !== 0) {
+                const errText = Buffer.concat(stderrChunks).toString('utf8').trim();
+                const reason = exitStatus.signal
+                    ? `signal ${exitStatus.signal}`
+                    : `code ${exitStatus.code}`;
+                throw new Error(`ffmpeg exited with ${reason}${errText ? `: ${errText}` : ''}`);
+            }
+
+            ffSucceeded = true;
+            return {
+                ok: true,
+                url,
+                outputPath: resolvedOut,
+                frames: totalFrames,
+                durationSeconds: totalFrames / fps,
+                fps,
+                width: encodedWidth,
+                height: encodedHeight,
+                angleBackend: usedBackend,
+                consoleErrors,
+                pageErrors,
+                unseekableVideos: Array.isArray(unseekableVideos) ? unseekableVideos : []
+            };
+        } finally {
+            if (ff && !ffClosed) {
+                try {
+                    if (ff.stdin && !ff.stdin.destroyed && !ff.stdin.writableEnded) {
+                        ff.stdin.destroy();
+                    }
+                } catch {
+                    // Ignore stream teardown errors
+                }
+                if (ff.exitCode === null && !ff.killed && typeof ff.kill === 'function') {
+                    try {
+                        ff.kill('SIGKILL');
+                    } catch {
+                        // Ignore already-exited ffmpeg process
+                    }
+                }
+                if (exitPromise) {
+                    let waitTimer = null;
+                    await Promise.race([
+                        exitPromise,
+                        new Promise((resolve) => {
+                            waitTimer = setTimeout(resolve, FF_KILL_WAIT_TIMEOUT_MS);
+                            if (typeof waitTimer.unref === 'function') waitTimer.unref();
+                        })
+                    ]).finally(() => {
+                        if (waitTimer) clearTimeout(waitTimer);
+                    });
+                }
+            }
+            if (!ffSucceeded) {
+                try {
+                    if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
+                } catch {
+                    // Ignore partial-output cleanup errors
+                }
+            }
+            if (page && typeof page.close === 'function') {
+                await page.close().catch(() => {});
+            }
+            await release().catch(() => {});
+        }
+    };
+
+    if (canAutoFallback) {
+        try {
+            return await runAttempt('gl-egl');
+        } catch (err) {
+            if (err instanceof Error && WEBGL_CONTEXT_ERROR_RE.test(err.message)) {
+                return await runAttempt('vulkan');
+            }
+            throw err;
+        }
+    }
+
+    return await runAttempt(angleBackendOpt);
+}
+
 

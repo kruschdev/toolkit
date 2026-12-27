@@ -92,7 +92,9 @@ export {
     scrapeHtml,
     captureScreenshot,
     runInteractiveSession,
+    attachBrowserLifecycleGuard,
     launchBrowser,
+    withBrowser,
     connectBrowserOverCdp,
     createInputRedactor,
     createBrowserControlLease,
@@ -101,9 +103,23 @@ export {
     DEFAULT_REDACTION_MIN_LENGTH,
     DEFAULT_REDACTION_MAX_BYTES,
     captureResponsiveBreakpoints,
-    auditPageWithArgon
+    auditPageWithArgon,
+    buildHardwareWebglArgs,
+    buildVirtualClockInitScript,
+    parseScrollKeyframes,
+    interpolateScrollAt,
+    interpolatePointerAt,
+    recordPageVideo
 } from './browser.js';
-export type { BrowserControlLease, InputRedactor, InputRedactorState, ResponsiveBreakpoint } from './browser.js';
+export type {
+    BrowserControlLease,
+    InputRedactor,
+    InputRedactorState,
+    RecordPageVideoOptions,
+    RecordPageVideoResult,
+    ResponsiveBreakpoint,
+    ScrollKeyframe
+} from './browser.js';
 
 // Multimodal Vision (Gemini 4 Argon ready)
 export { callGeminiMedia, callGeminiMediaJson } from './vision.js';
