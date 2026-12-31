@@ -191,9 +191,10 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     const deletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
     assert.equal(deletes.length, 2);
     assert.deepEqual(deletes[0].params, ['proj-1', 'evidence-clip.mp4-1-2', 'clip.mp4', 1.1, 2.1]);
-    assert.match(deletes[0].sql, /ABS\(start_sec - \$4\) <= 0\.005/);
-    assert.match(deletes[0].sql, /ABS\(end_sec - \$5\) <= 0\.005/);
+    assert.match(deletes[0].sql, /start_sec = ROUND\(\$4::numeric, 3\)/);
+    assert.match(deletes[0].sql, /end_sec = ROUND\(\$5::numeric, 3\)/);
     assert.doesNotMatch(deletes[0].sql, /<= 0\.5\b/);
+    assert.doesNotMatch(deletes[0].sql, /<= 0\.005\b/);
 
     // 2b. Two projects indexing identical clip.mp4 interval 1.101-2.1 stay scoped by project_id, and integer-second IDs skip legacy delete
     queries.length = 0;
@@ -230,7 +231,8 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     const customDeletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
     assert.equal(customDeletes.length, 0);
 
-    // Simulate a real table containing exact-integer row [1,2] and verify syncing [1.1,2.1] does NOT delete it
+    // R04: Exact ROUND($n::numeric, 3) predicate protects exact-integer rows [1,2] even against [1.001,2.001], [1.0006,2.0006], [1.004,2.004], [0.999,1.999]
+    const round3 = (n) => Number(Number(n).toFixed(3));
     const simulatedRows = [
         { project_id: 'proj-sim', id: 'evidence-clip.mp4-1-2', source_clip: 'clip.mp4', start_sec: 1, end_sec: 2 },
     ];
@@ -239,17 +241,19 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
             return {
                 async query(sql, params) {
                     if (sql.includes('DELETE FROM roughin_video_evidence')) {
-                        const tolMatch = sql.match(/ABS\(start_sec - \$4\) <= ([0-9.]+)/);
-                        const tol = tolMatch ? Number(tolMatch[1]) : 0;
+                        const usesExactRound3 =
+                            /start_sec = ROUND\(\$4::numeric, 3\)/.test(sql) &&
+                            /end_sec = ROUND\(\$5::numeric, 3\)/.test(sql);
                         const [pid, lid, clip, s, e] = params;
                         for (let i = simulatedRows.length - 1; i >= 0; i--) {
                             const row = simulatedRows[i];
                             if (
+                                usesExactRound3 &&
                                 row.project_id === pid &&
                                 row.id === lid &&
                                 row.source_clip === clip &&
-                                Math.abs(row.start_sec - s) <= tol &&
-                                Math.abs(row.end_sec - e) <= tol
+                                round3(row.start_sec) === round3(s) &&
+                                round3(row.end_sec) === round3(e)
                             ) {
                                 simulatedRows.splice(i, 1);
                             }
@@ -259,8 +263,8 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
                             project_id: params[1],
                             id: params[0],
                             source_clip: params[2],
-                            start_sec: params[3],
-                            end_sec: params[4],
+                            start_sec: round3(params[3]),
+                            end_sec: round3(params[4]),
                         });
                     }
                     return { rows: [], rowCount: 1 };
@@ -272,12 +276,65 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     const simClient = new PolygresClient({ connectionString: 'postgresql://u:p@localhost:5432/db' });
     simClient.pool = simPool;
     const evqaNeighbor = new EvidenceGroundingEngine('proj-sim');
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.001, endSec: 2.001, description: 'ms neighbor 1' });
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.0006, endSec: 2.0006, description: 'ms rounds to 1.001' });
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.004, endSec: 2.004, description: 'ms neighbor 4' });
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 0.999, endSec: 1.999, description: 'ms neighbor neg' });
     evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.1, endSec: 2.1, description: 'neighbor' });
     evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.2, endSec: 2.3, description: 'neighbor 2' });
     await simClient.syncEvidenceIndex(evqaNeighbor);
     assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1 && r.end_sec === 2));
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.001-2.001'));
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.004-2.004'));
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-0.999-1.999'));
     assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.1-2.1'));
     assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.2-2.3'));
+
+    // Also verify a genuinely legacy-keyed subsecond row IS still deleted on exact 3-decimal match
+    const legacySubRows = [
+        { project_id: 'proj-leg', id: 'evidence-clip.mp4-1-2', source_clip: 'clip.mp4', start_sec: 1.001, end_sec: 2.001 },
+        { project_id: 'proj-leg', id: 'evidence-clip.mp4-1-2', source_clip: 'clip.mp4', start_sec: 1.0, end_sec: 2.0 },
+    ];
+    const legClient = new PolygresClient({ connectionString: 'postgresql://u:p@localhost:5432/db' });
+    legClient.pool = {
+        async connect() {
+            return {
+                async query(sql, params) {
+                    if (sql.includes('DELETE FROM roughin_video_evidence')) {
+                        const [pid, lid, clip, s, e] = params;
+                        for (let i = legacySubRows.length - 1; i >= 0; i--) {
+                            const row = legacySubRows[i];
+                            if (
+                                row.project_id === pid &&
+                                row.id === lid &&
+                                row.source_clip === clip &&
+                                round3(row.start_sec) === round3(s) &&
+                                round3(row.end_sec) === round3(e)
+                            ) {
+                                legacySubRows.splice(i, 1);
+                            }
+                        }
+                    } else if (sql.includes('INSERT INTO roughin_video_evidence')) {
+                        legacySubRows.push({
+                            project_id: params[1],
+                            id: params[0],
+                            source_clip: params[2],
+                            start_sec: round3(params[3]),
+                            end_sec: round3(params[4]),
+                        });
+                    }
+                    return { rows: [], rowCount: 1 };
+                },
+                release() {},
+            };
+        },
+    };
+    const evqaLeg = new EvidenceGroundingEngine('proj-leg');
+    evqaLeg.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.001, endSec: 2.001, description: 'migrate legacy' });
+    await legClient.syncEvidenceIndex(evqaLeg);
+    assert.ok(legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1 && r.end_sec === 2));
+    assert.ok(!legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1.001));
+    assert.ok(legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1.001-2.001'));
 
     // 3. loadEvidenceEngine restores bbox, confidence=0, and forwards row.id to indexEvidence()
     const origIndexEvidence = EvidenceGroundingEngine.prototype.indexEvidence;
@@ -826,6 +883,27 @@ test('R03 cli.js: canParseStrictly checks candidate positional match when status
     const rStatus = await cli.run(['--target', 'prod', 'status'], io);
     assert.equal(rStatus.exitCode, 0);
     assert.deepEqual(rStatus.result, { cmd: 'status', target: 'prod' });
+
+    const rStatusBetaVal = await cli.run(['--target', 'beta', 'status'], io);
+    assert.equal(rStatusBetaVal.exitCode, 0);
+    assert.deepEqual(rStatusBetaVal.result, { cmd: 'status', target: 'beta' });
+
+    // R04: Rejected preliminary command candidate must never execute when resolveConflictingCommand returns null
+    const rUnknownAfterStatusVal = await cli.run(['--target', 'status', 'unknown'], io);
+    assert.equal(rUnknownAfterStatusVal.exitCode, 1);
+    assert.equal(rUnknownAfterStatusVal.result.error.code, 'UNKNOWN_COMMAND');
+
+    const rMissingAfterStatusVal = await cli.run(['--target', 'status'], io);
+    assert.equal(rMissingAfterStatusVal.exitCode, 1);
+    assert.equal(rMissingAfterStatusVal.result.error.code, 'INVALID_ARGS');
+
+    const rAlphaAfterStatusVal = await cli.run(['--target', 'status', 'alpha'], io);
+    assert.equal(rAlphaAfterStatusVal.exitCode, 1);
+    assert.equal(rAlphaAfterStatusVal.result.error.code, 'INVALID_ARGS');
+
+    const rStatusSelf = await cli.run(['--target', 'status', 'status'], io);
+    assert.equal(rStatusSelf.exitCode, 0);
+    assert.deepEqual(rStatusSelf.result, { cmd: 'status', target: 'status' });
 });
 
 test('scheduler.js: start() is idempotent without orphaned jobs and sync throw in runImmediately does not abort start()', async () => {

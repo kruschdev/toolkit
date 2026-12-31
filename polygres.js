@@ -363,8 +363,8 @@ export class PolygresClient {
              WHERE project_id = $1
                AND id = $2
                AND source_clip = $3
-               AND ABS(start_sec - $4) <= 0.005
-               AND ABS(end_sec - $5) <= 0.005`,
+               AND start_sec = ROUND($4::numeric, 3)
+               AND end_sec = ROUND($5::numeric, 3)`,
             [projectId, legacyId, ev.sourceClip, ev.startSec, ev.endSec]
           );
         }

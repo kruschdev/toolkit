@@ -229,6 +229,58 @@ test('R03 parseAIJson protects internal <think> tags, strips external <think> be
     );
 });
 
+test('R04 parseAIJson preserves embedded backticks with trailing nested <think> and skips quoted </think> inside <think> blocks', () => {
+    // Astra P0-02: Trailing wrapper stripping must not corrupt embedded markdown backticks inside JSON strings
+    assert.deepEqual(
+        parseAIJson('{"code":"```"} <think>{"x":{},"tag":"<think>"}</think>'),
+        { code: '```' }
+    );
+    assert.deepEqual(
+        parseAIJson('{"code":"```js example```"} <think>{"x":{},"tag":"<think>"}</think>'),
+        { code: '```js example```' }
+    );
+    assert.deepEqual(
+        parseAIJson('```json\n{"code":"```js example```"}\n```\n<think>{"x":{},"tag":"<think>"}</think>'),
+        { code: '```js example```' }
+    );
+
+    // Astra P1-01: Closing-tag detection must skip balanced JSON literals / quoted strings containing </think>
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>[{"tag":"</think>"},{"draft":1}]</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>{"tag":"</think>","draft":{"draft":1}}</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>{"tag":"</think>","draft":[{"draft":1}]}</think>\n```json\n{"final":true}\n```', { allowPartial: false }),
+        { final: true }
+    );
+    assert.deepEqual(
+        parseAIJson('<think>[{"tag":"</think>"},{"draft":1}]</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>note "</think>" done</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+
+    // Leading/trailing wrapper interaction when both JSON string and trailing <think> contain tags
+    assert.deepEqual(
+        parseAIJson('{"notes":"<think>keep</think>"} <think>{"tag":"</think>"}</think>'),
+        { notes: '<think>keep</think>' }
+    );
+    assert.deepEqual(
+        parseAIJson('<think>{"draft":1,"tag":"</think>"}</think> {"notes":"<think>keep</think>"} <think>{"tag":"</think>"}</think>'),
+        { notes: '<think>keep</think>' }
+    );
+    assert.deepEqual(
+        parseAIJson('prefix\n```json\n{"code":"```"}\n```\nsuffix', { allowPartial: false }),
+        { code: '```' }
+    );
+});
+
 // ============================================================================
 // react.js
 // ============================================================================

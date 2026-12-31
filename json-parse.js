@@ -4,6 +4,111 @@
  * partial JSON, and common AI response quirks.
  */
 
+function startsWithCaseInsensitive(source, start, tag) {
+    return source.slice(start, start + tag.length).toLowerCase() === tag;
+}
+
+function findJsonStringEnd(source, start) {
+    if (source[start] !== '"') {
+        return -1;
+    }
+    let escaped = false;
+    for (let i = start + 1; i < source.length; i++) {
+        const ch = source[i];
+        if (ch === '\n' || ch === '\r') {
+            return -1;
+        }
+        if (escaped) {
+            escaped = false;
+        } else if (ch === '\\') {
+            escaped = true;
+        } else if (ch === '"') {
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+function findClosingThinkTag(source, fromIdx) {
+    let fallbackClose = -1;
+    for (let i = fromIdx; i <= source.length - 8; i++) {
+        const ch = source[i];
+        if (ch === '{' || ch === '[') {
+            const jsonEnd = findBalancedJsonEnd(source, i);
+            if (jsonEnd !== -1) {
+                i = jsonEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '"') {
+            const strEnd = findJsonStringEnd(source, i);
+            if (strEnd !== -1) {
+                if (fallbackClose === -1) {
+                    for (let j = i + 1; j <= strEnd - 9; j++) {
+                        if (source[j] === '<' && source[j + 1] === '/' && startsWithCaseInsensitive(source, j, '</think>')) {
+                            fallbackClose = j;
+                            break;
+                        }
+                    }
+                }
+                i = strEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '<' && source[i + 1] === '/' && startsWithCaseInsensitive(source, i, '</think>')) {
+            return i;
+        }
+    }
+    return fallbackClose;
+}
+
+function stripTrailingExternalThink(source) {
+    for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (ch === '{' || ch === '[') {
+            const jsonEnd = findBalancedJsonEnd(source, i);
+            if (jsonEnd !== -1) {
+                i = jsonEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '<' && startsWithCaseInsensitive(source, i, '<think>')) {
+            const closeIdx = findClosingThinkTag(source, i + 7);
+            if (closeIdx !== -1) {
+                if (closeIdx + 8 === source.length) {
+                    return source.slice(0, i).trim();
+                }
+                i = closeIdx + 7;
+            }
+        }
+    }
+    return source;
+}
+
+function stripExternalCodeFences(source) {
+    let out = '';
+    for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (ch === '{' || ch === '[') {
+            const jsonEnd = findBalancedJsonEnd(source, i);
+            if (jsonEnd !== -1) {
+                out += source.slice(i, jsonEnd);
+                i = jsonEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '`' && source.startsWith('```', i)) {
+            const fenceMatch = source.slice(i).match(/^```(?:json|javascript|js)?\r?\n?/i);
+            if (fenceMatch) {
+                i += fenceMatch[0].length - 1;
+                continue;
+            }
+        }
+        out += ch;
+    }
+    return out;
+}
+
 /**
  * Peel only outer `<think>...</think>` blocks and outer markdown code fences
  * without mutating tags or backticks embedded inside JSON string literals.
@@ -16,15 +121,17 @@ function stripOuterWrappers(source) {
     let changed = true;
     while (changed) {
         changed = false;
-        const nextThinkStart = out.replace(/^<think>[\s\S]*?<\/think>\s*/i, '');
-        if (nextThinkStart !== out) {
-            out = nextThinkStart.trim();
-            changed = true;
-            continue;
+        if (startsWithCaseInsensitive(out, 0, '<think>')) {
+            const closeIdx = findClosingThinkTag(out, 7);
+            if (closeIdx !== -1) {
+                out = out.slice(closeIdx + 8).trim();
+                changed = true;
+                continue;
+            }
         }
-        const nextThinkEnd = out.replace(/\s*<think>(?:(?!<think>|<\/think>)[\s\S])*?<\/think>$/i, '');
+        const nextThinkEnd = stripTrailingExternalThink(out);
         if (nextThinkEnd !== out) {
-            out = nextThinkEnd.trim();
+            out = nextThinkEnd;
             changed = true;
             continue;
         }
@@ -35,19 +142,6 @@ function stripOuterWrappers(source) {
         }
     }
     return out;
-}
-
-function startsWithCaseInsensitive(source, start, tag) {
-    return source.slice(start, start + tag.length).toLowerCase() === tag;
-}
-
-function findClosingThinkTag(source, fromIdx) {
-    for (let i = fromIdx; i <= source.length - 8; i++) {
-        if (source[i] === '<' && source[i + 1] === '/' && startsWithCaseInsensitive(source, i, '</think>')) {
-            return i;
-        }
-    }
-    return -1;
 }
 
 function findBalancedJsonEnd(source, start) {
@@ -207,11 +301,8 @@ export function parseAIJson(text, options = {}) {
         }
     }
 
-    // Strategy 2: Strip external <think> blocks (outside JSON literals) and markdown code fences as fallback
-    const stripped = stripExternalThinkBlocks(text)
-        .replace(/```(?:json|javascript|js)?\n?/gi, '')
-        .replace(/```\n?/g, '')
-        .trim();
+    // Strategy 2: Strip external <think> blocks and external markdown code fences (outside JSON literals) as fallback
+    const stripped = stripExternalCodeFences(stripExternalThinkBlocks(text)).trim();
 
     try {
         return JSON.parse(stripped);

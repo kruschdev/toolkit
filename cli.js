@@ -754,6 +754,33 @@ export function defineCli({
                     if (typeof prelimValues.json === 'boolean') {
                         jsonMode = prelimValues.json || jsonMode;
                     }
+                } else if (!prelimError && prelimCmd && !prelimStrictOk) {
+                    let strictPositionals = null;
+                    let strictErr = null;
+                    try {
+                        const parsed = parseArgs({
+                            args: safeArgv,
+                            options: buildMergedOptions(globalOptions, prelimCmd.options),
+                            strict: true,
+                            allowPositionals: true,
+                        });
+                        strictPositionals = parsed.positionals;
+                    } catch (err) {
+                        strictErr = err;
+                    }
+                    if (strictErr) {
+                        prelimError = strictErr;
+                    } else if (
+                        strictPositionals &&
+                        strictPositionals.length > 0 &&
+                        !Object.hasOwn(commandRegistry, strictPositionals[0])
+                    ) {
+                        prelimPositionals = strictPositionals;
+                    } else {
+                        prelimError = new Error(
+                            `Invalid arguments: missing or ambiguous command for option value "${prelimCmdName}"`
+                        );
+                    }
                 }
             }
         }
