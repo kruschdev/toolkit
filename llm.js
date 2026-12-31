@@ -252,8 +252,8 @@ export function createThreeChairCascadeRouter(routerOptions = {}) {
 
                     if (typeof verifyResult === 'function') {
                         const gate = await verifyResult(res, { tier, attemptIndex, complexityScore, role });
-                        if (gate && gate.ok === false) {
-                            throw new Error(gate.reason || `Verification gate rejected output on ${tier.id}`);
+                        if (gate === false || gate?.ok === false) {
+                            throw new Error(gate?.reason || `Verification gate rejected output on ${tier.id}`);
                         }
                     }
                     return {

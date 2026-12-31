@@ -141,6 +141,70 @@ test('llm.js: three-chair router isolates Gemini apiUrl, forwards messages, runs
     assert.equal(out.text, 'frontier-ok');
 });
 
+test('llm.js: three-chair router treats sync and async verifyResult returning boolean false as rejection', async () => {
+    for (const label of ['sync', 'async']) {
+        const calls = [];
+        const mockFetch = async (url) => {
+            calls.push(String(url));
+            if (String(url).includes('generativelanguage.googleapis.com')) {
+                return makeJsonResponse({
+                    candidates: [{
+                        content: { parts: [{ text: 'frontier-ok' }] },
+                        finishReason: 'STOP',
+                    }],
+                    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+                });
+            }
+            return makeJsonResponse({
+                choices: [{ message: { content: 'ollama-bad' } }],
+                usage: { prompt_tokens: 5, completion_tokens: 3 },
+            });
+        };
+        const tiers = [
+            {
+                id: 'L1_LOCAL',
+                rank: 1,
+                provider: 'ollama',
+                defaultModel: 'gemma4:e2b',
+                endpointUrl: 'http://127.0.0.1:11434',
+                maxContextTokens: 16384,
+                supportsTools: true,
+                maxComplexity: 0.5,
+                capabilities: ['chat', 'tools'],
+            },
+            {
+                id: 'L3_GEMINI',
+                rank: 2,
+                provider: 'gemini',
+                defaultModel: 'gemini-4-argon',
+                endpointUrl: 'https://generativelanguage.googleapis.com',
+                maxContextTokens: 1000000,
+                supportsTools: true,
+                isFrontier: true,
+                maxComplexity: 1.0,
+                capabilities: ['chat', 'tools'],
+            },
+        ];
+        const router = createThreeChairCascadeRouter({
+            tiers,
+            breaker: createTierCircuitBreaker({ failureThreshold: 3 }),
+            allowFrontier: true,
+        });
+        const verifyResult = label === 'sync'
+            ? (res, ctx) => ctx.tier.provider !== 'ollama'
+            : async (res, ctx) => ctx.tier.provider !== 'ollama';
+        const out = await router.routeAndExecute(
+            'sys',
+            'hello',
+            { apiKey: 'secret-gemini-key' },
+            { complexityScore: 0.1, fetchImpl: mockFetch, verifyResult }
+        );
+        assert.equal(calls.length, 2, `${label} verifyResult returning false must trigger fallback`);
+        assert.equal(out.routedTierId, 'L3_GEMINI', `${label} verifyResult fallback tier`);
+        assert.equal(out.text, 'frontier-ok', `${label} verifyResult fallback text`);
+    }
+});
+
 test('llm.js: three-chair router estimates context tokens across full messages history and tools definitions', async () => {
     let calledTier = null;
     const hugeToolDesc = 'T'.repeat(8000);
