@@ -854,6 +854,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             let backedUpPriv = false;
             let privExistedBefore = false;
             let renamedPriv = false;
+            let replacedBothKeys = false;
+            let backupCleanupErr = null;
             try {
                 fs.mkdirSync(outDir, { recursive: true });
                 if (flags.force) {
@@ -877,23 +879,36 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                         }
                         const oldPrivBytes = fs.readFileSync(privPath);
                         const oldPrivMode = oldPrivStat.mode & 0o777;
-                        fs.writeFileSync(privBak, oldPrivBytes, { mode: 0o600, flag: 'wx' });
-                        if (oldPrivMode && oldPrivMode !== 0o600) {
-                            fs.chmodSync(privBak, oldPrivMode);
+                        try {
+                            fs.writeFileSync(privBak, oldPrivBytes, { mode: 0o600, flag: 'wx' });
+                            backedUpPriv = true;
+                            if (oldPrivMode && oldPrivMode !== 0o600) {
+                                fs.chmodSync(privBak, oldPrivMode);
+                            }
+                            privExistedBefore = true;
+                        } catch (bakErr) {
+                            // If writeFileSync created a partial backup before throwing (anything other than EEXIST),
+                            // mark it for cleanup in the catch block.
+                            if (bakErr?.code !== 'EEXIST') {
+                                backedUpPriv = true;
+                            }
+                            throw bakErr;
                         }
-                        backedUpPriv = true;
-                        privExistedBefore = true;
                     }
                     fs.renameSync(privTmp, privPath);
                     wrotePrivTmp = false;
                     renamedPriv = true;
                     fs.renameSync(pubTmp, pubPath);
                     wrotePubTmp = false;
+                    replacedBothKeys = true;
                     if (backedUpPriv) {
                         try {
                             fs.unlinkSync(privBak);
-                        } catch {}
-                        backedUpPriv = false;
+                            backedUpPriv = false;
+                        } catch (cleanupErr) {
+                            backupCleanupErr = cleanupErr;
+                            throw cleanupErr;
+                        }
                     }
                 } else {
                     fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600, flag: 'wx' });
@@ -901,22 +916,53 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                     fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: 'wx' });
                 }
             } catch (err) {
-                if (renamedPriv) {
+                let rollbackFailed = false;
+                let rollbackErr = null;
+                if (replacedBothKeys && backupCleanupErr) {
+                    const payload = errOut(
+                        'IO_ERROR',
+                        `Signing keys were replaced, but failed to remove private-key backup ${privBak}: ${backupCleanupErr.message}`,
+                        {
+                            privateKeyPath: privPath,
+                            publicKeyPath: pubPath,
+                            backupPath: privBak,
+                            keysReplaced: true,
+                            backupCleanupFailed: true,
+                            backupCleanupError: backupCleanupErr.message
+                        }
+                    );
+                    emitResponse(payload, flags.json, [], writeOut, writeErr);
+                    return { exitCode: 1, payload };
+                }
+                if (renamedPriv && !replacedBothKeys) {
                     if (backedUpPriv) {
                         try {
                             fs.renameSync(privBak, privPath);
                             backedUpPriv = false;
-                        } catch {}
+                        } catch (rbErr) {
+                            rollbackFailed = true;
+                            rollbackErr = rbErr;
+                        }
                     } else if (!privExistedBefore) {
                         try {
                             fs.unlinkSync(privPath);
-                        } catch {}
+                        } catch (rbErr) {
+                            rollbackFailed = true;
+                            rollbackErr = rbErr;
+                        }
                     }
                 }
                 if (backedUpPriv && !renamedPriv) {
                     try {
                         fs.unlinkSync(privBak);
-                    } catch {}
+                        backedUpPriv = false;
+                    } catch (bkErr) {
+                        if (bkErr?.code === 'ENOENT') {
+                            backedUpPriv = false;
+                        } else {
+                            backupCleanupErr = bkErr;
+                        }
+                    }
                 }
                 if (wrotePrivTmp) {
                     try {
@@ -933,14 +979,32 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                         fs.unlinkSync(privPath);
                     } catch {}
                 }
+                const details = { privateKeyPath: privPath, publicKeyPath: pubPath };
+                let message = `Failed to write signing key files: ${err.message}`;
+                if (rollbackFailed) {
+                    details.rollbackFailed = true;
+                    details.rollbackError = rollbackErr?.message || String(rollbackErr);
+                    details.incompleteState = true;
+                    if (backedUpPriv) {
+                        details.backupPath = privBak;
+                        message = `Failed to write signing key files (${err.message}); rollback failed (${details.rollbackError}). Key pair is in an incomplete/mismatched state; original private-key backup remains at ${privBak}`;
+                    } else {
+                        message = `Failed to write signing key files (${err.message}); rollback failed (${details.rollbackError}). Key pair is in an incomplete state at ${privPath}`;
+                    }
+                } else if (backupCleanupErr) {
+                    details.backupCleanupFailed = true;
+                    details.backupCleanupError = backupCleanupErr?.message || String(backupCleanupErr);
+                    details.backupPath = privBak;
+                    message = `Failed to write signing key files (${err.message}); failed to remove private-key backup ${privBak}: ${details.backupCleanupError}`;
+                }
                 const payload = errOut(
                     err?.code === 'EEXIST'
                         ? 'KEY_FILE_EXISTS'
                         : err?.code === 'SYMLINK_REFUSED'
                           ? 'SYMLINK_REFUSED'
                           : 'IO_ERROR',
-                    `Failed to write signing key files: ${err.message}`,
-                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                    message,
+                    details
                 );
                 emitResponse(payload, flags.json, [], writeOut, writeErr);
                 return { exitCode: 1, payload };

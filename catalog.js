@@ -2810,6 +2810,151 @@ const JS_REGEX_PREFIX_KEYWORDS = new Set([
     'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do'
 ]);
 
+const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+function createJsSlashTracker() {
+    let lastSigChar = '';
+    let lastWord = '';
+    let prevWord = '';
+    let wordBuf = '';
+    let currentWordWasProp = false;
+    let lastWordWasProp = false;
+    let pendingPropAccess = false;
+    let lastWasArrow = false;
+    let lastWasUpdateOp = false;
+    let lastCloseWasControlParen = false;
+    let lastCloseWasBlockBrace = false;
+    /** @type {boolean[]} */
+    const parenStack = [];
+    /** @type {boolean[]} */
+    const braceStack = [];
+
+    const flushWord = () => {
+        if (wordBuf) {
+            prevWord = lastWord;
+            lastWord = wordBuf;
+            lastWordWasProp = currentWordWasProp;
+            wordBuf = '';
+            currentWordWasProp = false;
+        }
+    };
+
+    const resetNonValue = (sigChar) => {
+        lastSigChar = sigChar;
+        lastWord = '';
+        prevWord = '';
+        lastWordWasProp = false;
+        lastWasArrow = false;
+        lastWasUpdateOp = false;
+        lastCloseWasControlParen = false;
+        lastCloseWasBlockBrace = false;
+    };
+
+    return {
+        flushWord,
+        canStartRegex() {
+            flushWord();
+            if (lastWasUpdateOp) return false;
+            if (lastSigChar === '') return true;
+            if (lastSigChar === ')') return lastCloseWasControlParen;
+            if (lastSigChar === '}') return lastCloseWasBlockBrace;
+            if ('(,[=:{;!&|?+-*~^%>'.includes(lastSigChar)) return true;
+            return (
+                /[a-zA-Z_$]/.test(lastSigChar) &&
+                !lastWordWasProp &&
+                JS_REGEX_PREFIX_KEYWORDS.has(lastWord)
+            );
+        },
+        markRegex() {
+            pendingPropAccess = false;
+            resetNonValue('/');
+        },
+        markLiteral(sigChar) {
+            pendingPropAccess = false;
+            resetNonValue(sigChar);
+        },
+        markTemplateStart() {
+            pendingPropAccess = false;
+            resetNonValue('{');
+        },
+        markUpdateOp(sigChar) {
+            flushWord();
+            pendingPropAccess = false;
+            lastSigChar = sigChar;
+            lastWord = '';
+            prevWord = '';
+            lastWordWasProp = false;
+            lastWasArrow = false;
+            lastWasUpdateOp = true;
+            lastCloseWasControlParen = false;
+            lastCloseWasBlockBrace = false;
+        },
+        markArrow() {
+            flushWord();
+            pendingPropAccess = false;
+            lastSigChar = '>';
+            lastWord = '';
+            prevWord = '';
+            lastWordWasProp = false;
+            lastWasArrow = true;
+            lastWasUpdateOp = false;
+            lastCloseWasControlParen = false;
+            lastCloseWasBlockBrace = false;
+        },
+        pushChar(ch) {
+            if (/[a-zA-Z0-9_$.]/.test(ch)) {
+                if (!wordBuf) {
+                    currentWordWasProp = pendingPropAccess;
+                    pendingPropAccess = false;
+                }
+                wordBuf += ch;
+                lastSigChar = ch;
+                lastWasArrow = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
+                lastCloseWasBlockBrace = false;
+                return;
+            }
+            flushWord();
+            if (/\s/.test(ch)) return;
+            pendingPropAccess = ch === '.';
+            if (ch === '(') {
+                const isControl =
+                    !lastWordWasProp &&
+                    (JS_CONTROL_PAREN_KEYWORDS.has(lastWord) ||
+                        (lastWord === 'await' && prevWord === 'for'));
+                parenStack.push(isControl);
+                resetNonValue('(');
+                return;
+            }
+            if (ch === ')') {
+                const isControl = parenStack.length > 0 ? parenStack.pop() : false;
+                resetNonValue(')');
+                lastCloseWasControlParen = isControl;
+                return;
+            }
+            if (ch === '{') {
+                const isExprBrace =
+                    !lastWasArrow &&
+                    ('(,[=?:!&|+-*~^%<>'.includes(lastSigChar) ||
+                        (/[a-zA-Z_$]/.test(lastSigChar) &&
+                            !lastWordWasProp &&
+                            JS_REGEX_PREFIX_KEYWORDS.has(lastWord)));
+                braceStack.push(!isExprBrace);
+                resetNonValue('{');
+                return;
+            }
+            if (ch === '}') {
+                const isBlock = braceStack.length > 0 ? braceStack.pop() : true;
+                resetNonValue('}');
+                lastCloseWasBlockBrace = isBlock;
+                return;
+            }
+            resetNonValue(ch);
+        }
+    };
+}
+
 function inferIsPythonSource(code = '', filePath = '') {
     const fp = String(filePath || '').trim();
     if (/\.pyw?$/i.test(fp)) return true;
@@ -2857,18 +3002,9 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
     let out = '';
     const len = text.length;
     let i = 0;
-    let lastSigChar = '';
-    let lastWord = '';
-    let wordBuf = '';
+    const tracker = createJsSlashTracker();
 
     const templateBraceStack = [];
-
-    const flushWord = () => {
-        if (wordBuf) {
-            lastWord = wordBuf;
-            wordBuf = '';
-        }
-    };
 
     const scanTemplateBody = () => {
         while (i < len) {
@@ -2881,22 +3017,19 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                 out += '${';
                 i += 2;
                 templateBraceStack.push(0);
-                lastSigChar = '{';
-                lastWord = '';
+                tracker.markTemplateStart();
                 return;
             }
             if (text[i] === '`') {
                 out += '`';
                 i += 1;
-                lastSigChar = '`';
-                lastWord = '';
+                tracker.markLiteral('`');
                 return;
             }
             out += text[i];
             i += 1;
         }
-        lastSigChar = '`';
-        lastWord = '';
+        tracker.markLiteral('`');
     };
 
     while (i < len) {
@@ -2905,7 +3038,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         const next2 = text[i + 2] || '';
 
         if (!isPython && ch === '/' && next === '*') {
-            flushWord();
+            tracker.flushWord();
             i += 2;
             while (i < len && !(text[i] === '*' && text[i + 1] === '/')) {
                 if (text[i] === '\n') out += '\n';
@@ -2916,14 +3049,14 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         }
 
         if (!isPython && ch === '/' && next === '/') {
-            flushWord();
+            tracker.flushWord();
             i += 2;
             while (i < len && text[i] !== '\n') i += 1;
             continue;
         }
 
         if (isPython && ch === '#') {
-            flushWord();
+            tracker.flushWord();
             i += 1;
             while (i < len && text[i] !== '\n') i += 1;
             continue;
@@ -2936,7 +3069,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         }
 
         if (isPython && ((ch === "'" && next === "'" && next2 === "'") || (ch === '"' && next === '"' && next2 === '"'))) {
-            flushWord();
+            tracker.flushWord();
             const delim = ch;
             out += delim + delim + delim;
             i += 3;
@@ -2954,23 +3087,30 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                 out += text[i];
                 i += 1;
             }
-            lastSigChar = delim;
-            lastWord = '';
+            tracker.markLiteral(delim);
+            continue;
+        }
+
+        if (!isPython && ((ch === '+' && next === '+') || (ch === '-' && next === '-'))) {
+            tracker.markUpdateOp(ch);
+            out += ch + next;
+            i += 2;
+            continue;
+        }
+
+        if (!isPython && ch === '=' && next === '>') {
+            tracker.markArrow();
+            out += '=>';
+            i += 2;
             continue;
         }
 
         if (!isPython && ch === '/' && next !== '/' && next !== '*' && (i === 0 || text[i - 1] !== '<')) {
-            flushWord();
-            const canStartRegex =
-                lastSigChar === '' ||
-                '(,[=:{;!&|?+-*~^%>'.includes(lastSigChar) ||
-                (/[a-zA-Z_$]/.test(lastSigChar) && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
-            if (canStartRegex) {
+            if (tracker.canStartRegex()) {
                 const regexEnd = tryScanJsRegex(text, i);
                 if (regexEnd > i) {
                     out += text.slice(i, regexEnd);
-                    lastSigChar = '/';
-                    lastWord = '';
+                    tracker.markRegex();
                     i = regexEnd;
                     continue;
                 }
@@ -2978,7 +3118,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         }
 
         if (!isPython && ch === '`') {
-            flushWord();
+            tracker.flushWord();
             out += '`';
             i += 1;
             scanTemplateBody();
@@ -2986,7 +3126,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         }
 
         if (ch === "'" || ch === '"') {
-            flushWord();
+            tracker.flushWord();
             const quote = ch;
             out += quote;
             i += 1;
@@ -3005,30 +3145,28 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                     break;
                 }
             }
-            lastSigChar = quote;
-            lastWord = '';
+            tracker.markLiteral(quote);
             continue;
         }
 
         if (!isPython && templateBraceStack.length > 0) {
             if (ch === '{') {
-                flushWord();
                 templateBraceStack[templateBraceStack.length - 1] += 1;
-                lastSigChar = '{';
+                tracker.pushChar('{');
                 out += '{';
                 i += 1;
                 continue;
             }
             if (ch === '}') {
-                flushWord();
                 if (templateBraceStack[templateBraceStack.length - 1] > 0) {
                     templateBraceStack[templateBraceStack.length - 1] -= 1;
-                    lastSigChar = '}';
+                    tracker.pushChar('}');
                     out += '}';
                     i += 1;
                     continue;
                 }
                 templateBraceStack.pop();
+                tracker.markLiteral('}');
                 out += '}';
                 i += 1;
                 scanTemplateBody();
@@ -3036,16 +3174,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
             }
         }
 
-        if (/[a-zA-Z0-9_$.]/.test(ch)) {
-            wordBuf += ch;
-            lastSigChar = ch;
-        } else {
-            flushWord();
-            if (!/\s/.test(ch)) {
-                lastSigChar = ch;
-            }
-        }
-
+        tracker.pushChar(ch);
         out += ch;
         i += 1;
     }
@@ -3880,16 +4009,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
     const len = cleaned.length;
     let i = 0;
     const tplStack = [];
-    let lastSigChar = '';
-    let lastWord = '';
-    let wordBuf = '';
-
-    const flushWord = () => {
-        if (wordBuf) {
-            lastWord = wordBuf;
-            wordBuf = '';
-        }
-    };
+    const tracker = createJsSlashTracker();
 
     const scanTpl = () => {
         while (i < len) {
@@ -3902,22 +4022,19 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                 out += '${';
                 i += 2;
                 tplStack.push(0);
-                lastSigChar = '{';
-                lastWord = '';
+                tracker.markTemplateStart();
                 return;
             }
             if (cleaned[i] === '`') {
                 out += '`';
                 i += 1;
-                lastSigChar = '`';
-                lastWord = '';
+                tracker.markLiteral('`');
                 return;
             }
             out += cleaned[i] === '\n' ? '\n' : ' ';
             i += 1;
         }
-        lastSigChar = '`';
-        lastWord = '';
+        tracker.markLiteral('`');
     };
 
     while (i < len) {
@@ -3927,7 +4044,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             ((ch === "'" && cleaned[i + 1] === "'" && cleaned[i + 2] === "'") ||
                 (ch === '"' && cleaned[i + 1] === '"' && cleaned[i + 2] === '"'))
         ) {
-            flushWord();
+            tracker.flushWord();
             const d = ch;
             out += d + d + d;
             i += 3;
@@ -3945,8 +4062,19 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                 out += cleaned[i] === '\n' ? '\n' : ' ';
                 i += 1;
             }
-            lastSigChar = d;
-            lastWord = '';
+            tracker.markLiteral(d);
+            continue;
+        }
+        if (!isPython && ((ch === '+' && cleaned[i + 1] === '+') || (ch === '-' && cleaned[i + 1] === '-'))) {
+            tracker.markUpdateOp(ch);
+            out += ch + cleaned[i + 1];
+            i += 2;
+            continue;
+        }
+        if (!isPython && ch === '=' && cleaned[i + 1] === '>') {
+            tracker.markArrow();
+            out += '=>';
+            i += 2;
             continue;
         }
         if (
@@ -3956,12 +4084,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             cleaned[i + 1] !== '*' &&
             (i === 0 || cleaned[i - 1] !== '<')
         ) {
-            flushWord();
-            const canStartRegex =
-                lastSigChar === '' ||
-                '(,[=:{;!&|?+-*~^%>'.includes(lastSigChar) ||
-                (/[a-zA-Z_$]/.test(lastSigChar) && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
-            if (canStartRegex) {
+            if (tracker.canStartRegex()) {
                 const regexEnd = tryScanJsRegex(cleaned, i);
                 if (regexEnd > i) {
                     const closeSlash = cleaned.lastIndexOf('/', regexEnd - 1);
@@ -3970,15 +4093,14 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                     } else {
                         out += cleaned.slice(i, regexEnd);
                     }
-                    lastSigChar = '/';
-                    lastWord = '';
+                    tracker.markRegex();
                     i = regexEnd;
                     continue;
                 }
             }
         }
         if (!isPython && ch === '`') {
-            flushWord();
+            tracker.flushWord();
             out += '`';
             i += 1;
             scanTpl();
@@ -3986,23 +4108,22 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
         }
         if (!isPython && tplStack.length > 0) {
             if (ch === '{') {
-                flushWord();
                 tplStack[tplStack.length - 1] += 1;
-                lastSigChar = '{';
+                tracker.pushChar('{');
                 out += '{';
                 i += 1;
                 continue;
             }
             if (ch === '}') {
-                flushWord();
                 if (tplStack[tplStack.length - 1] > 0) {
                     tplStack[tplStack.length - 1] -= 1;
-                    lastSigChar = '}';
+                    tracker.pushChar('}');
                     out += '}';
                     i += 1;
                     continue;
                 }
                 tplStack.pop();
+                tracker.markLiteral('}');
                 out += '}';
                 i += 1;
                 scanTpl();
@@ -4010,7 +4131,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             }
         }
         if (ch === "'" || ch === '"') {
-            flushWord();
+            tracker.flushWord();
             const q = ch;
             const start = i + 1;
             let j = start;
@@ -4033,20 +4154,11 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                             out
                         )));
             out += q + (keepSpecifier ? inner : ' '.repeat(inner.length)) + (hasClosing ? q : '');
-            lastSigChar = q;
-            lastWord = '';
+            tracker.markLiteral(q);
             i = hasClosing ? j + 1 : j;
             continue;
         }
-        if (/[a-zA-Z0-9_$.]/.test(ch)) {
-            wordBuf += ch;
-            lastSigChar = ch;
-        } else {
-            flushWord();
-            if (!/\s/.test(ch)) {
-                lastSigChar = ch;
-            }
-        }
+        tracker.pushChar(ch);
         out += ch;
         i += 1;
     }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 
 import {
@@ -33,7 +34,7 @@ import {
 import { scaffoldProject } from './scaffold.js';
 import { verifyToolkitImportRatchet } from './scripts/verify-import-ratchet.js';
 import { scanTextForLeaks } from './scripts/verify-zero-leaks.js';
-import { extractRuntimeImports, findRuntimeCycleGroups, scanDirectoryImportGraph } from './ast.js';
+import { extractRuntimeImports, findRuntimeCycleGroups, scanDirectoryImportGraph, evaluateImportRatchet } from './ast.js';
 import { runCli } from './bin/krusch-lego.js';
 import { extractDiffTouchedFiles, parseDiffOldHunks, evaluateCoChangeRules } from './git-alignment.js';
 import { getArchetype, getLegoBrick, scoreLegoBrickCoverage } from './catalog.js';
@@ -1128,4 +1129,282 @@ test('R03 #7 catalog: generated cloudflare-worker GET /api/items unwraps key?.na
     assert.ok(typeof workerSource === 'string' && workerSource.length > 0);
     assert.ok(workerSource.includes('store.get(key?.name ?? key)'));
     assert.equal(workerSource.includes('store.get(key)'), false);
+});
+
+// ============================================================================
+// R04 Lens 4 Regression Tests
+// ============================================================================
+
+test('R04 #1 krusch-lego keygen --force: surfaces rollback failure and backup location when private-key restore fails', async () => {
+    await withTempDirAsync(async (dir) => {
+        const keyDir = path.join(dir, 'keys');
+        const initRes = await runCli(['keygen', '--out', keyDir, '--json'], { stdout: () => {}, stderr: () => {} });
+        assert.equal(initRes.exitCode, 0);
+        const privPath = path.join(keyDir, 'brick-signing.key.pem');
+        const pubPath = path.join(keyDir, 'brick-signing.pub.pem');
+        const origPriv = fs.readFileSync(privPath, 'utf8');
+        const origPub = fs.readFileSync(pubPath, 'utf8');
+
+        const origRename = fs.renameSync;
+        fs.renameSync = function patchedRename(oldPath, newPath) {
+            if (newPath === pubPath) {
+                const err = new Error('Public key locked');
+                err.code = 'EBUSY';
+                throw err;
+            }
+            if (typeof oldPath === 'string' && oldPath.endsWith('.bak') && newPath === privPath) {
+                const err = new Error('Rollback rename failed');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origRename.call(this, oldPath, newPath);
+        };
+
+        try {
+            const failRes = await runCli(['keygen', '--out', keyDir, '--force', '--json'], {
+                stdout: () => {},
+                stderr: () => {}
+            });
+            assert.equal(failRes.exitCode, 1);
+            assert.equal(failRes.payload.error.code, 'IO_ERROR');
+            const details = failRes.payload.error.details;
+            assert.equal(details.rollbackFailed, true);
+            assert.equal(details.incompleteState, true);
+            assert.ok(typeof details.backupPath === 'string' && details.backupPath.endsWith('.bak'));
+            assert.ok(failRes.payload.error.message.includes('rollback failed'));
+            assert.ok(failRes.payload.error.message.includes(details.backupPath));
+            // Original private key backup survives with original contents; public key unchanged
+            assert.equal(fs.readFileSync(details.backupPath, 'utf8'), origPriv);
+            assert.equal(fs.readFileSync(pubPath, 'utf8'), origPub);
+        } finally {
+            fs.renameSync = origRename;
+        }
+    });
+});
+
+test('R04 #2 krusch-lego keygen --force: cleans up .bak on backup chmod/write failures and fails non-zero when unlink fails after replacement', async () => {
+    await withTempDirAsync(async (dir) => {
+        // (a) chmodSync failure after creating .bak cleans up .bak
+        const keyDirA = path.join(dir, 'keys-a');
+        assert.equal((await runCli(['keygen', '--out', keyDirA, '--json'], { stdout: () => {}, stderr: () => {} })).exitCode, 0);
+        const privA = path.join(keyDirA, 'brick-signing.key.pem');
+        fs.chmodSync(privA, 0o640);
+        const origChmod = fs.chmodSync;
+        fs.chmodSync = function patchedChmod(p, mode) {
+            if (typeof p === 'string' && p.endsWith('.bak')) {
+                const err = new Error('chmod denied');
+                err.code = 'EPERM';
+                throw err;
+            }
+            return origChmod.call(this, p, mode);
+        };
+        try {
+            const resA = await runCli(['keygen', '--out', keyDirA, '--force', '--json'], { stdout: () => {}, stderr: () => {} });
+            assert.equal(resA.exitCode, 1);
+            assert.deepEqual(fs.readdirSync(keyDirA).sort(), ['brick-signing.key.pem', 'brick-signing.pub.pem']);
+        } finally {
+            fs.chmodSync = origChmod;
+        }
+
+        // (b) writeFileSync partially creates .bak then throws ENOSPC -> .bak cleaned up
+        const keyDirB = path.join(dir, 'keys-b');
+        assert.equal((await runCli(['keygen', '--out', keyDirB, '--json'], { stdout: () => {}, stderr: () => {} })).exitCode, 0);
+        const origWrite = fs.writeFileSync;
+        fs.writeFileSync = function patchedWrite(p, data, opts) {
+            if (typeof p === 'string' && p.endsWith('.bak')) {
+                origWrite.call(this, p, Buffer.from('PARTIAL'), opts);
+                const err = new Error('No space left on device');
+                err.code = 'ENOSPC';
+                throw err;
+            }
+            return origWrite.call(this, p, data, opts);
+        };
+        try {
+            const resB = await runCli(['keygen', '--out', keyDirB, '--force', '--json'], { stdout: () => {}, stderr: () => {} });
+            assert.equal(resB.exitCode, 1);
+            assert.deepEqual(fs.readdirSync(keyDirB).sort(), ['brick-signing.key.pem', 'brick-signing.pub.pem']);
+        } finally {
+            fs.writeFileSync = origWrite;
+        }
+
+        // (c) unlinkSync failure on .bak after replacement exits non-zero and reports surviving backup
+        const keyDirC = path.join(dir, 'keys-c');
+        assert.equal((await runCli(['keygen', '--out', keyDirC, '--json'], { stdout: () => {}, stderr: () => {} })).exitCode, 0);
+        const privC = path.join(keyDirC, 'brick-signing.key.pem');
+        const origPrivC = fs.readFileSync(privC, 'utf8');
+        const origUnlink = fs.unlinkSync;
+        fs.unlinkSync = function patchedUnlink(p) {
+            if (typeof p === 'string' && p.endsWith('.bak')) {
+                const err = new Error('Permission denied');
+                err.code = 'EPERM';
+                throw err;
+            }
+            return origUnlink.call(this, p);
+        };
+        try {
+            const resC = await runCli(['keygen', '--out', keyDirC, '--force', '--json'], { stdout: () => {}, stderr: () => {} });
+            assert.equal(resC.exitCode, 1);
+            assert.equal(resC.payload.error.code, 'IO_ERROR');
+            assert.equal(resC.payload.error.details.keysReplaced, true);
+            assert.equal(resC.payload.error.details.backupCleanupFailed, true);
+            assert.ok(resC.payload.error.details.backupPath.endsWith('.bak'));
+            assert.ok(resC.payload.error.message.includes(resC.payload.error.details.backupPath));
+            // Both new keys were replaced and original backup remains
+            assert.notEqual(fs.readFileSync(privC, 'utf8'), origPrivC);
+            assert.equal(fs.readFileSync(resC.payload.error.details.backupPath, 'utf8'), origPrivC);
+        } finally {
+            fs.unlinkSync = origUnlink;
+        }
+    });
+});
+
+test('R04 #3 blast-radius: local export aliases canonicalize to the same original local binding', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'shared.js'), 'export const x = 42;\nexport { x as alias };\n');
+        fs.writeFileSync(path.join(dir, 'b1.js'), "export { x } from './shared.js';\n");
+        fs.writeFileSync(path.join(dir, 'b2.js'), "export { alias as x } from './shared.js';\n");
+        fs.writeFileSync(path.join(dir, 'parent.js'), "export * from './b1.js';\nexport * from './b2.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        const parentSym = graph.symbolsByFile['parent.js'];
+        assert.ok(parentSym.exports.includes('x'), `expected x in ${JSON.stringify(parentSym.exports)}`);
+        assert.equal(parentSym.ambiguousExports, undefined);
+    });
+});
+
+test('R04 #4 blast-radius: cyclic named re-exports resolve without fabricating synthetic origins', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'shared.js'), 'export const x = 1;\n');
+        fs.writeFileSync(path.join(dir, 'a.js'), "export { x } from './shared.js';\nexport { y } from './b.js';\n");
+        fs.writeFileSync(path.join(dir, 'b.js'), "export { x as y } from './a.js';\n");
+        fs.writeFileSync(path.join(dir, 'c.js'), "export { x as y } from './shared.js';\n");
+        fs.writeFileSync(path.join(dir, 'combined.js'), "export * from './a.js';\nexport * from './c.js';\n");
+
+        // Pure unresolvable named cycle should not fabricate origins
+        fs.writeFileSync(path.join(dir, 'p.js'), "export { ghost } from './q.js';\n");
+        fs.writeFileSync(path.join(dir, 'q.js'), "export { ghost } from './p.js';\n");
+        fs.writeFileSync(path.join(dir, 'r.js'), "export * from './p.js';\nexport * from './q.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        const combinedSym = graph.symbolsByFile['combined.js'];
+        assert.ok(combinedSym.exports.includes('x'));
+        assert.ok(combinedSym.exports.includes('y'));
+        assert.equal(combinedSym.ambiguousExports, undefined);
+
+        const rSym = graph.symbolsByFile['r.js'];
+        assert.equal(rSym.exports.includes('ghost'), false);
+        assert.equal(rSym.ambiguousExports, undefined);
+    });
+});
+
+test('R04 #5 blast-radius: overlapping Fibonacci barrels above a cycle stay linear via SCC memoization', () => {
+    const buildAndMeasure = (depth) =>
+        withTempDir((dir) => {
+            fs.writeFileSync(path.join(dir, 'c1.js'), "export const cyc1 = 1;\nexport * from './c2.js';\n");
+            fs.writeFileSync(path.join(dir, 'c2.js'), "export const cyc2 = 2;\nexport * from './c1.js';\n");
+            fs.writeFileSync(path.join(dir, 'b0.js'), "export const s0 = 0;\nexport * from './c1.js';\n");
+            fs.writeFileSync(path.join(dir, 'b1.js'), "export const s1 = 1;\nexport * from './b0.js';\n");
+            for (let i = 2; i <= depth; i += 1) {
+                fs.writeFileSync(
+                    path.join(dir, `b${i}.js`),
+                    `export const s${i} = ${i};\nexport * from './b${i - 1}.js';\nexport * from './b${i - 2}.js';\n`
+                );
+            }
+            const t0 = performance.now();
+            const graph = extractRepoAstGraph(dir);
+            const elapsedMs = performance.now() - t0;
+            return { graph, elapsedMs };
+        });
+
+    const run24 = buildAndMeasure(24);
+    assert.ok(run24.elapsedMs < 250, `24 overlapping cyclic barrels should finish fast, took ${run24.elapsedMs.toFixed(1)}ms`);
+    const topSym = run24.graph.symbolsByFile['b24.js'];
+    assert.equal(topSym.ambiguousExports, undefined);
+    assert.ok(topSym.exports.includes('cyc1'));
+    assert.ok(topSym.exports.includes('cyc2'));
+    for (let i = 0; i <= 24; i += 1) {
+        assert.ok(topSym.exports.includes(`s${i}`), `b24.js should export s${i}`);
+    }
+    const b0Sym = run24.graph.symbolsByFile['b0.js'];
+    assert.equal(b0Sym.ambiguousExports, undefined);
+    assert.deepEqual(b0Sym.exports, ['cyc1', 'cyc2', 's0']);
+});
+
+test('R04 #6 ast: cross-realm Set and iterable ReadonlySet externalEdges filter cycles properly', () => {
+    const graph = {
+        'a.js': ['b.js'],
+        'b.js': ['a.js']
+    };
+    const crossRealmSet = vm.runInNewContext("new Set(['a.js -> b.js'])");
+    assert.equal(crossRealmSet instanceof Set, false);
+
+    assert.deepEqual(findRuntimeCycleGroups(graph, { externalEdges: crossRealmSet }), []);
+    const ratchetCross = evaluateImportRatchet({ graph, externalEdges: crossRealmSet });
+    assert.equal(ratchetCross.ok, true);
+    assert.deepEqual(ratchetCross.cycleGroups, []);
+
+    const customIterableSet = {
+        has: (v) => v === 'a.js -> b.js',
+        [Symbol.iterator]: function* () {
+            yield 'a.js -> b.js';
+        }
+    };
+    assert.deepEqual(findRuntimeCycleGroups(graph, { externalEdges: customIterableSet }), []);
+    const ratchetIter = evaluateImportRatchet({ graph, externalEdges: customIterableSet });
+    assert.equal(ratchetIter.ok, true);
+    assert.deepEqual(ratchetIter.cycleGroups, []);
+});
+
+test('R04 #7 catalog: control-flow parens, block braces, and postfix ++/-- classify slash accurately', () => {
+    const cases = [
+        {
+            name: 'if-condition regex with backtick',
+            code: "if (ok) /`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'block-closing brace regex with backtick',
+            code: "if (x) { a(); }\n/`/g.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'while-condition regex with backtick',
+            code: "while (ok) /`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'arrow block-closing brace regex with backtick',
+            code: "const f = () => {}\n/`/g.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'postfix increment division before require',
+            code: "let n = 4;\nconst v = n++ / require('@krusch/toolkit/pg').count;\nconsole.log(v);\n",
+            expectPg: true
+        },
+        {
+            name: 'postfix decrement division before require',
+            code: "let n = 4;\nconst v = n-- / require('@krusch/toolkit/pg').count;\nconsole.log(v);\n",
+            expectPg: true
+        },
+        {
+            name: 'obj.return property division before require',
+            code: "const v = obj.return / require('@krusch/toolkit/pg').count;\nconsole.log(v);\n",
+            expectPg: true
+        },
+        {
+            name: 'assignment regex containing require must stay excluded',
+            code: "const re = /require('@krusch\\/toolkit\\/pg')/g;\nmodule.exports = re;\n",
+            expectPg: false
+        }
+    ];
+
+    for (const tc of cases) {
+        const res = scoreLegoBrickCoverage([{ filePath: 'src/case.js', code: tc.code }]);
+        assert.equal(
+            res.data.sealedBrickIds.includes('pg'),
+            tc.expectPg,
+            `${tc.name}: expected pg=${tc.expectPg}, got ${JSON.stringify(res.data.sealedBrickIds)}`
+        );
+    }
 });

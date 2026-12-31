@@ -205,6 +205,7 @@ function parseFileSymbolsAndImports(source, relPath) {
     }
 
     const namedReExports = [];
+    const localExportAliases = new Map();
 
     // Named export lists: `export { a, b as c }` or `export { a } from './x.js'`
     for (const m of cleaned.matchAll(
@@ -230,6 +231,8 @@ function parseFileSymbolsAndImports(source, relPath) {
                         specifier: reExportSpec.trim()
                     });
                 }
+            } else if (!reExportSpec && localName && exportedAs && localName !== exportedAs) {
+                localExportAliases.set(exportedAs, localName);
             }
         }
         if (reExportSpec) {
@@ -290,6 +293,7 @@ function parseFileSymbolsAndImports(source, relPath) {
         exports: [...exportsSet].sort(),
         hasDefaultExport,
         namedReExports,
+        localExportAliases,
         starReExports,
         imports
     };
@@ -432,6 +436,8 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
     const starReExportsByFile = new Map();
     /** @type {Map<string, Map<string, Array<{ localName: string, specifier: string, targetFile: string | null }>>>} */
     const namedReExportsByFile = new Map();
+    /** @type {Map<string, Map<string, string>>} */
+    const localExportAliasesByFile = new Map();
     /** @type {Array<{ from: string, to: string, importedNames: string[] }>} */
     const edges = [];
     const seenEdgeKey = new Set();
@@ -442,6 +448,10 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             exports: parsed.exports,
             hasDefaultExport: parsed.hasDefaultExport
         };
+
+        if (parsed.localExportAliases && parsed.localExportAliases.size > 0) {
+            localExportAliasesByFile.set(relPath, parsed.localExportAliases);
+        }
 
         const namedReExports = parsed.namedReExports || [];
         if (namedReExports.length > 0) {
@@ -490,108 +500,233 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
     }
 
-    // Resolve transitive `export * from` and named re-export symbol bindings (cycle-guarded and
-    // memoized for acyclic subgraphs; `default` excluded per ESM spec for star re-exports; conflicting
-    // bindings from distinct canonical `(originFile, originSymbol)` origins become ambiguous unless
-    // disambiguated directly).
-    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string>, hitCycle: boolean }>} */
-    const resolvedMemo = new Map();
-
-    const resolveTransitiveExportBindings = (filePath, visiting = new Set()) => {
-        if (visiting.has(filePath)) {
-            return { bindings: new Map(), ambiguous: new Set(), hitCycle: true };
+    // Resolve transitive `export * from` and named re-export symbol bindings in O(V+E) using
+    // iterative Tarjan SCC condensation + monotonic per-SCC fixed-point iteration:
+    //   1. Every dependency SCC is finalized before any dependent SCC, so overlapping acyclic or
+    //      cyclic barrel hierarchies are memoized once and never re-traverse cycles.
+    //   2. Local export aliases (`export { x as alias }`) canonicalize to `${filePath}::${localName}`.
+    //   3. Within an SCC, cyclic named re-exports start empty (never synthesizing fake origins) and
+    //      converge to the exact canonical origin(s) across the cycle.
+    //   4. `default` is excluded per ESM spec for star re-exports; distinct canonical origins
+    //      become ambiguous unless disambiguated directly.
+    /** @type {Map<string, string[]>} */
+    const exportDepsByFile = new Map();
+    const sortedFiles = [...repoFileSet].sort();
+    for (const relPath of sortedFiles) {
+        const depSet = new Set();
+        for (const starTarget of starReExportsByFile.get(relPath) || []) {
+            if (repoFileSet.has(starTarget)) depSet.add(starTarget);
         }
-        const cached = resolvedMemo.get(filePath);
-        if (cached) {
-            return cached;
-        }
-        const nextVisiting = new Set(visiting);
-        nextVisiting.add(filePath);
-
-        const direct = symbolsByFile[filePath]?.exports || [];
-        const directSet = new Set(direct);
-        const namedReExportMap = namedReExportsByFile.get(filePath);
-        /** @type {Map<string, Set<string>>} */
-        const bindings = new Map();
-        /** @type {Set<string>} */
-        const ambiguous = new Set();
-        let hitCycle = false;
-
-        for (const sym of direct) {
-            const reEntries = namedReExportMap?.get(sym);
-            if (!reEntries || reEntries.length === 0) {
-                bindings.set(sym, new Set([`${filePath}::${sym}`]));
-                continue;
-            }
-            const origins = new Set();
-            let isAmb = false;
-            for (const entry of reEntries) {
-                if (entry.targetFile) {
-                    const sub = resolveTransitiveExportBindings(entry.targetFile, nextVisiting);
-                    if (sub.hitCycle) hitCycle = true;
-                    if (sub.ambiguous.has(entry.localName)) {
-                        isAmb = true;
-                        break;
+        const reMap = namedReExportsByFile.get(relPath);
+        if (reMap) {
+            for (const entries of reMap.values()) {
+                for (const entry of entries) {
+                    if (entry.targetFile && repoFileSet.has(entry.targetFile)) {
+                        depSet.add(entry.targetFile);
                     }
-                    const subOrigins = sub.bindings.get(entry.localName);
-                    if (subOrigins && subOrigins.size > 0) {
-                        for (const o of subOrigins) origins.add(o);
-                    } else {
-                        origins.add(`${entry.targetFile}::${entry.localName}`);
+                }
+            }
+        }
+        exportDepsByFile.set(relPath, [...depSet].sort());
+    }
+
+    /** @type {string[][]} */
+    const sccs = [];
+    let nextIndex = 0;
+    const indexMap = new Map();
+    const lowlink = new Map();
+    const onStack = new Set();
+    const tarjanStack = [];
+
+    for (const startFile of sortedFiles) {
+        if (indexMap.has(startFile)) continue;
+        const callStack = [{ node: startFile, neighbors: exportDepsByFile.get(startFile) || [], edgeIdx: 0 }];
+        indexMap.set(startFile, nextIndex);
+        lowlink.set(startFile, nextIndex);
+        nextIndex += 1;
+        tarjanStack.push(startFile);
+        onStack.add(startFile);
+
+        while (callStack.length > 0) {
+            const frame = callStack[callStack.length - 1];
+            if (frame.edgeIdx < frame.neighbors.length) {
+                const next = frame.neighbors[frame.edgeIdx];
+                frame.edgeIdx += 1;
+                if (!indexMap.has(next)) {
+                    indexMap.set(next, nextIndex);
+                    lowlink.set(next, nextIndex);
+                    nextIndex += 1;
+                    tarjanStack.push(next);
+                    onStack.add(next);
+                    callStack.push({ node: next, neighbors: exportDepsByFile.get(next) || [], edgeIdx: 0 });
+                } else if (onStack.has(next)) {
+                    lowlink.set(frame.node, Math.min(lowlink.get(frame.node), indexMap.get(next)));
+                }
+            } else {
+                callStack.pop();
+                if (callStack.length > 0) {
+                    const parent = callStack[callStack.length - 1];
+                    lowlink.set(parent.node, Math.min(lowlink.get(parent.node), lowlink.get(frame.node)));
+                }
+                if (lowlink.get(frame.node) === indexMap.get(frame.node)) {
+                    const component = [];
+                    while (tarjanStack.length > 0) {
+                        const member = tarjanStack.pop();
+                        onStack.delete(member);
+                        component.push(member);
+                        if (member === frame.node) break;
                     }
-                } else {
-                    origins.add(`external:${entry.specifier}::${entry.localName}`);
+                    component.sort();
+                    sccs.push(component);
                 }
             }
-            if (isAmb || origins.size > 1) {
-                ambiguous.add(sym);
-            } else if (origins.size === 1) {
-                bindings.set(sym, origins);
-            }
-        }
-
-        for (const starTarget of starReExportsByFile.get(filePath) || []) {
-            const sub = resolveTransitiveExportBindings(starTarget, nextVisiting);
-            if (sub.hitCycle) hitCycle = true;
-            for (const ambSym of sub.ambiguous) {
-                if (ambSym === 'default' || directSet.has(ambSym)) continue;
-                ambiguous.add(ambSym);
-                bindings.delete(ambSym);
-            }
-            for (const [sym, origins] of sub.bindings.entries()) {
-                if (sym === 'default' || directSet.has(sym) || ambiguous.has(sym)) continue;
-                let existing = bindings.get(sym);
-                if (!existing) {
-                    existing = new Set();
-                    bindings.set(sym, existing);
-                }
-                for (const origin of origins) {
-                    existing.add(origin);
-                }
-                if (existing.size > 1) {
-                    ambiguous.add(sym);
-                    bindings.delete(sym);
-                }
-            }
-        }
-
-        const result = { bindings, ambiguous, hitCycle };
-        if (!hitCycle) {
-            resolvedMemo.set(filePath, result);
-        }
-        return result;
-    };
-
-    const resolvedStarExports = new Map();
-    for (const relPath of repoFileSet) {
-        if (starReExportsByFile.has(relPath)) {
-            resolvedStarExports.set(relPath, resolveTransitiveExportBindings(relPath));
         }
     }
-    for (const [relPath, { bindings, ambiguous }] of resolvedStarExports.entries()) {
-        symbolsByFile[relPath].exports = [...bindings.keys()].sort();
-        if (ambiguous.size > 0) {
-            symbolsByFile[relPath].ambiguousExports = [...ambiguous].sort();
+
+    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string> }>} */
+    const resolvedState = new Map();
+    /** @type {Set<string>} */
+    const unresolvedCyclicBindings = new Set();
+
+    for (const scc of sccs) {
+        const sccSet = new Set(scc);
+        /** @type {Map<string, Set<string>>} */
+        const directSets = new Map();
+
+        for (const filePath of scc) {
+            const direct = symbolsByFile[filePath]?.exports || [];
+            directSets.set(filePath, new Set(direct));
+            const namedReExportMap = namedReExportsByFile.get(filePath);
+            const localAliases = localExportAliasesByFile.get(filePath);
+            /** @type {Map<string, Set<string>>} */
+            const bindings = new Map();
+            /** @type {Set<string>} */
+            const ambiguous = new Set();
+
+            for (const sym of direct) {
+                const reEntries = namedReExportMap?.get(sym);
+                if (!reEntries || reEntries.length === 0) {
+                    const canonicalLocal = localAliases?.get(sym) || sym;
+                    bindings.set(sym, new Set([`${filePath}::${canonicalLocal}`]));
+                }
+            }
+            resolvedState.set(filePath, { bindings, ambiguous });
+        }
+
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (const filePath of scc) {
+                const st = resolvedState.get(filePath);
+                const directSet = directSets.get(filePath);
+                const namedReExportMap = namedReExportsByFile.get(filePath);
+
+                if (namedReExportMap) {
+                    for (const [sym, reEntries] of namedReExportMap.entries()) {
+                        if (st.ambiguous.has(sym)) continue;
+                        let isAmb = false;
+                        const origins = new Set();
+                        for (const entry of reEntries) {
+                            if (entry.targetFile) {
+                                const sub = resolvedState.get(entry.targetFile);
+                                if (!sub) continue;
+                                if (sub.ambiguous.has(entry.localName)) {
+                                    isAmb = true;
+                                    break;
+                                }
+                                const subOrigins = sub.bindings.get(entry.localName);
+                                if (subOrigins && subOrigins.size > 0) {
+                                    for (const o of subOrigins) origins.add(o);
+                                } else if (
+                                    !sccSet.has(entry.targetFile) &&
+                                    !unresolvedCyclicBindings.has(`${entry.targetFile}::${entry.localName}`)
+                                ) {
+                                    origins.add(`${entry.targetFile}::${entry.localName}`);
+                                }
+                            } else {
+                                origins.add(`external:${entry.specifier}::${entry.localName}`);
+                            }
+                        }
+                        if (isAmb || origins.size > 1) {
+                            st.ambiguous.add(sym);
+                            st.bindings.delete(sym);
+                            changed = true;
+                        } else if (origins.size === 1) {
+                            let existing = st.bindings.get(sym);
+                            if (!existing) {
+                                existing = new Set();
+                                st.bindings.set(sym, existing);
+                                changed = true;
+                            }
+                            for (const o of origins) {
+                                if (!existing.has(o)) {
+                                    existing.add(o);
+                                    changed = true;
+                                }
+                            }
+                            if (existing.size > 1) {
+                                st.ambiguous.add(sym);
+                                st.bindings.delete(sym);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                for (const starTarget of starReExportsByFile.get(filePath) || []) {
+                    const sub = resolvedState.get(starTarget);
+                    if (!sub) continue;
+                    for (const ambSym of sub.ambiguous) {
+                        if (ambSym === 'default' || directSet.has(ambSym)) continue;
+                        if (!st.ambiguous.has(ambSym)) {
+                            st.ambiguous.add(ambSym);
+                            st.bindings.delete(ambSym);
+                            changed = true;
+                        }
+                    }
+                    for (const [sym, origins] of sub.bindings.entries()) {
+                        if (sym === 'default' || directSet.has(sym) || st.ambiguous.has(sym)) continue;
+                        let existing = st.bindings.get(sym);
+                        if (!existing) {
+                            existing = new Set();
+                            st.bindings.set(sym, existing);
+                        }
+                        for (const origin of origins) {
+                            if (!existing.has(origin)) {
+                                existing.add(origin);
+                                changed = true;
+                            }
+                        }
+                        if (existing.size > 1) {
+                            st.ambiguous.add(sym);
+                            st.bindings.delete(sym);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record any named re-exports left without a concrete origin inside this SCC so outer
+        // SCCs never fabricate synthetic `${targetFile}::${localName}` origins from pure cycles.
+        for (const filePath of scc) {
+            const namedReExportMap = namedReExportsByFile.get(filePath);
+            if (!namedReExportMap) continue;
+            const st = resolvedState.get(filePath);
+            for (const sym of namedReExportMap.keys()) {
+                if (!st.ambiguous.has(sym) && !st.bindings.has(sym)) {
+                    unresolvedCyclicBindings.add(`${filePath}::${sym}`);
+                }
+            }
+        }
+    }
+
+    for (const relPath of starReExportsByFile.keys()) {
+        const st = resolvedState.get(relPath);
+        if (!st) continue;
+        symbolsByFile[relPath].exports = [...st.bindings.keys()].sort();
+        if (st.ambiguous.size > 0) {
+            symbolsByFile[relPath].ambiguousExports = [...st.ambiguous].sort();
         }
     }
 

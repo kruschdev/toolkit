@@ -1492,6 +1492,15 @@ function normalizeGraphMap(graph) {
     return map;
 }
 
+function normalizeEdgeSet(raw) {
+    if (!raw || typeof raw === 'string') return null;
+    if (raw instanceof Set) return raw;
+    if (typeof raw[Symbol.iterator] === 'function') {
+        return new Set(raw);
+    }
+    return null;
+}
+
 /**
  * Find all runtime import cycles as deterministic strongly connected components (SCCs)
  * using iterative Tarjan's algorithm (safe for graphs of arbitrary depth).
@@ -1505,12 +1514,7 @@ export function findRuntimeCycleGroups(graph, options = {}) {
     const rawExternal =
         options?.externalEdges ??
         (graph && typeof graph === 'object' ? graph[EXTERNAL_EDGES_SYMBOL] : null);
-    const externalSet =
-        rawExternal instanceof Set
-            ? rawExternal
-            : Array.isArray(rawExternal)
-              ? new Set(rawExternal)
-              : null;
+    const externalSet = normalizeEdgeSet(rawExternal);
     const adj = normalizeGraphMap(graph);
     const nodes = [...adj.keys()].sort();
 
@@ -1607,10 +1611,7 @@ function compileNodeMatcher(matcher) {
  */
 export function evaluateLayerRules(graph, rules = [], options = {}) {
     const adj = normalizeGraphMap(graph);
-    const relSet =
-        options?.relativeEdges instanceof Set
-            ? options.relativeEdges
-            : new Set(Array.isArray(options?.relativeEdges) ? options.relativeEdges : []);
+    const relSet = normalizeEdgeSet(options?.relativeEdges) || new Set();
     const out = Object.create(null);
 
     for (const rule of rules) {
