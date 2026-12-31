@@ -979,3 +979,363 @@ test('R02 spec-verifier: decimal integer strings preserve exact BigInt precision
     });
     assert.equal(eq.committedCorrect, true);
 });
+
+// ---------------------------------------------------------------------------
+// R03 Regression Tests — Lens 3 Batch 3A
+// ---------------------------------------------------------------------------
+
+test('R03 grounded-harness P0 #1: mcp_server_tool named like server does not grant server-wide context', () => {
+    const res = validateGeminiStatelessToolHistory(
+        [
+            { type: 'function_call', name: 'search_tool_registry', id: 'cs_1', arguments: { query: 'billing' } },
+            {
+                type: 'function_result',
+                name: 'search_tool_registry',
+                call_id: 'cs_1',
+                result: [{ type: 'mcp_server_tool', name: 'billing', inputSchema: { type: 'object', properties: {} } }]
+            },
+            { type: 'mcp_server_tool_call', server_name: 'billing', name: 'refund', arguments: {} }
+        ],
+        { deferredMcpServerNames: ['billing'] }
+    );
+    assert.equal(res.valid, false);
+    assert.ok(res.defects.some((d) => d.code === 'MISSING_CIRCULATED_TOOL_CONTEXT' && d.toolName === 'billing:refund'));
+
+    const resServer = validateGeminiStatelessToolHistory(
+        [
+            { type: 'function_call', name: 'search_tool_registry', id: 'cs_2', arguments: { query: 'billing' } },
+            {
+                type: 'function_result',
+                name: 'search_tool_registry',
+                call_id: 'cs_2',
+                result: [{ type: 'mcp_server', name: 'billing' }]
+            },
+            { type: 'mcp_server_tool_call', server_name: 'billing', name: 'refund', arguments: {} }
+        ],
+        { deferredMcpServerNames: ['billing'] }
+    );
+    assert.equal(resServer.valid, true, JSON.stringify(resServer.defects));
+});
+
+test('R03 grounded-harness P1 #12: client search function_call without id/call_id emits MISSING_TOOL_SEARCH_RESULT', () => {
+    const res = validateGeminiStatelessToolHistory([
+        { type: 'function_call', name: 'search_tool_registry', arguments: { query: 'billing' } }
+    ]);
+    assert.equal(res.valid, false);
+    assert.ok(res.defects.some((d) => d.code === 'MISSING_TOOL_SEARCH_RESULT' && d.toolName === 'search_tool_registry'));
+});
+
+test('R03 grounded-harness P0 #5: concurrent reads without executionId suppress ambiguous memos unless digest uniquely resolves', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'race.md' }, { isMutating: false });
+    const r2 = loop.interceptToolCall('read_file', { path: 'race.md' }, { isMutating: false });
+
+    loop.recordToolOutcome(r1.data.callSignature, { ok: true, isMutating: false, preview: 'ambiguous-v2' });
+    loop.recordToolOutcome(r1.data.callSignature, { ok: true, isMutating: false, preview: 'ambiguous-v1' });
+
+    const afterAmbiguous = loop.interceptToolCall('read_file', { path: 'race.md' }, { isMutating: false });
+    assert.equal(afterAmbiguous.data.allowed, true);
+    assert.equal(afterAmbiguous.data.decision, 'ALLOW');
+
+    // Unique digest resolves the matching concurrent execution cleanly
+    const loop2 = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+    const d1 = loop2.interceptToolCall('read_file', { path: 'uniq.md' }, { isMutating: false, currentDigest: 'D1' });
+    const d2 = loop2.interceptToolCall('read_file', { path: 'uniq.md' }, { isMutating: false, currentDigest: 'D2' });
+    assert.notEqual(d1.data.executionId, d2.data.executionId);
+
+    loop2.recordToolOutcome(d2.data.callSignature, { ok: true, isMutating: false, currentDigest: 'D2', preview: 'body-d2' });
+    loop2.recordToolOutcome(d1.data.callSignature, { ok: true, isMutating: false, currentDigest: 'D1', preview: 'body-d1' });
+
+    const hitD2 = loop2.interceptToolCall('read_file', { path: 'uniq.md' }, { isMutating: false, currentDigest: 'D2' });
+    assert.equal(hitD2.data.decision, 'MEMOIZED_PRIOR_READ');
+    assert.equal(hitD2.data.cachedPreview, 'body-d2');
+});
+
+test('R03 grounded-harness P1 #6: NOT_APPLIED reconciliation requires read started strictly after uncertaintySeq', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    // Pre-write read started BEFORE unknown commit
+    const preRead = loop.interceptToolCall('read_file', { path: 'state.json' }, { isMutating: false });
+    const w = loop.interceptToolCall('write_file', { path: 'state.json', content: 'next' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+
+    // Pre-write read completing after timeout must NOT unlock unknown commit
+    loop.recordToolOutcome(preRead.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: preRead.data.executionId,
+        reconciledOutcome: 'NOT_APPLIED',
+        reconciledCallSignature: w.data.callSignature
+    });
+    assert.equal(
+        loop.interceptToolCall('write_file', { path: 'state.json', content: 'next' }, { isMutating: true }).data.decision,
+        'HOLD_UNKNOWN_COMMIT'
+    );
+
+    // Post-uncertainty read DOES unlock unknown commit
+    const postRead = loop.interceptToolCall('read_file', { path: 'state.json' }, { isMutating: false });
+    loop.recordToolOutcome(postRead.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: postRead.data.executionId,
+        reconciledOutcome: 'NOT_APPLIED',
+        reconciledCallSignature: w.data.callSignature
+    });
+    assert.equal(
+        loop.interceptToolCall('write_file', { path: 'state.json', content: 'next' }, { isMutating: true }).data.allowed,
+        true
+    );
+});
+
+test('R03 grounded-harness P1 #7: ALREADY_APPLIED promotion clears read memos, memo versions, and obsolete read failures', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const rCached = loop.interceptToolCall('read_file', { path: 'memo.txt' }, { isMutating: false });
+    loop.recordToolOutcome(rCached.data.callSignature, { ok: true, isMutating: false, preview: 'old-memo' });
+    const rFailed = loop.interceptToolCall('bash', { command: 'npm test' }, { isMutating: false });
+    loop.recordToolOutcome(rFailed.data.callSignature, { ok: false, isMutating: false, verificationPassed: false });
+
+    const w = loop.interceptToolCall('write_file', { path: 'memo.txt', content: 'new' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+
+    const rRecon = loop.interceptToolCall('read_file', { path: 'memo.txt' }, { isMutating: false });
+    loop.recordToolOutcome(rRecon.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: rRecon.data.executionId,
+        reconciledOutcome: 'ALREADY_APPLIED',
+        reconciledCallSignature: w.data.callSignature
+    });
+
+    const reRead = loop.interceptToolCall('read_file', { path: 'memo.txt' }, { isMutating: false });
+    assert.equal(reRead.data.allowed, true);
+    assert.equal(reRead.data.decision, 'ALLOW');
+
+    const reTest = loop.interceptToolCall('bash', { command: 'npm test' }, { isMutating: false });
+    assert.equal(reTest.data.allowed, true);
+    assert.equal(reTest.data.decision, 'ALLOW');
+});
+
+test('R03 grounded-harness P1 #8: explicit verificationPassed: false on write and ALREADY_APPLIED returns FORCE_VERIFY', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+    const w = loop.interceptToolCall('write_file', { path: 'a.js', content: 'v1' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, { ok: true, isMutating: true, verificationPassed: false });
+
+    const stopWrite = loop.verifyStop({ stopRequested: true, pendingDiffsCount: 0, assistantText: 'Done.' });
+    assert.equal(stopWrite.data.allowStop, false);
+    assert.equal(stopWrite.data.action, 'FORCE_VERIFY');
+
+    const loop2 = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+    const w2 = loop2.interceptToolCall('write_file', { path: 'b.js', content: 'v1' }, { isMutating: true });
+    loop2.recordToolOutcome(w2.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+    const recon = loop2.interceptToolCall('read_file', { path: 'b.js' }, { isMutating: false });
+    loop2.recordToolOutcome(recon.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: recon.data.executionId,
+        reconciledOutcome: 'ALREADY_APPLIED',
+        reconciledCallSignature: w2.data.callSignature,
+        verificationPassed: false
+    });
+    const stopRecon = loop2.verifyStop({ stopRequested: true, pendingDiffsCount: 0, assistantText: 'Done.' });
+    assert.equal(stopRecon.data.allowStop, false);
+    assert.equal(stopRecon.data.action, 'FORCE_VERIFY');
+});
+
+test('R03 grounded-harness P1 #9: stale reads do not update verification status or failedCallPreviews', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const oldPass = loop.interceptToolCall('bash', { command: 'npm test' }, { isMutating: false });
+    const oldFail = loop.interceptToolCall('read_file', { path: 'stale.txt' }, { isMutating: false });
+    const w = loop.interceptToolCall('write_file', { path: 'stale.txt', content: 'new' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, { ok: true, isMutating: true });
+
+    // Stale verification pass started before mutation must NOT clear unverified state
+    loop.recordToolOutcome(oldPass.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: oldPass.data.executionId,
+        verificationPassed: true
+    });
+    const stopRes = loop.verifyStop({ stopRequested: true, pendingDiffsCount: 0, assistantText: 'Done.' });
+    assert.equal(stopRes.data.allowStop, false);
+    assert.equal(stopRes.data.action, 'FORCE_VERIFY');
+
+    // Stale failed read started before mutation must NOT poison failedCallPreviews
+    loop.recordToolOutcome(oldFail.data.callSignature, {
+        ok: false,
+        isMutating: false,
+        executionId: oldFail.data.executionId,
+        preview: 'stale-err'
+    });
+    const freshRead = loop.interceptToolCall('read_file', { path: 'stale.txt' }, { isMutating: false });
+    assert.equal(freshRead.data.allowed, true);
+    assert.equal(freshRead.data.decision, 'ALLOW');
+});
+
+test('R03 grounded-harness P1 #10: consumed, unknown, and mismatched executionIds are rejected safely', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'one.txt' }, { isMutating: false });
+    const r2 = loop.interceptToolCall('read_file', { path: 'two.txt' }, { isMutating: false });
+
+    // Mismatched signature must NOT consume r2's execution metadata
+    const mismatch = loop.recordToolOutcome(r1.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r2.data.executionId,
+        preview: 'wrong-owner'
+    });
+    assert.equal(mismatch.data.rejected, true);
+    assert.equal(mismatch.data.status, 'STALE_EXECUTION_IGNORED');
+
+    // r2 can still be completed by its rightful owner
+    const r2Ok = loop.recordToolOutcome(r2.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r2.data.executionId,
+        preview: 'right-owner'
+    });
+    assert.equal(r2Ok.data.ok, true);
+
+    // Replaying consumed executionId must be rejected and never overwrite memo
+    const r1Ok = loop.recordToolOutcome(r1.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r1.data.executionId,
+        preview: 'fresh-one'
+    });
+    assert.equal(r1Ok.data.ok, true);
+    const replay = loop.recordToolOutcome(r1.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r1.data.executionId,
+        preview: 'stale-replay'
+    });
+    assert.equal(replay.data.rejected, true);
+    assert.equal(replay.data.status, 'STALE_EXECUTION_IGNORED');
+
+    const memoHit = loop.interceptToolCall('read_file', { path: 'one.txt' }, { isMutating: false });
+    assert.equal(memoHit.data.decision, 'MEMOIZED_PRIOR_READ');
+    assert.equal(memoHit.data.cachedPreview, 'fresh-one');
+
+    // Unknown executionId must be rejected without touching state
+    const unknown = loop.recordToolOutcome(r1.data.callSignature, {
+        ok: false,
+        isMutating: false,
+        executionId: 'exec_does_not_exist'
+    });
+    assert.equal(unknown.data.rejected, true);
+});
+
+test('R03 grounded-harness P1 #11: reading D1 over Turn-0 baseline D0 memoizes D1', () => {
+    const loop = createGroundedHarnessLoop({
+        model: 'gemini-4-argon',
+        fileDigests: { 'a.js': 'D0' }
+    });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'a.js' }, { isMutating: false, currentDigest: 'D1' });
+    assert.equal(r1.data.allowed, true);
+    loop.recordToolOutcome(r1.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r1.data.executionId,
+        currentDigest: 'D1',
+        preview: 'content-d1'
+    });
+
+    const rRepeat = loop.interceptToolCall('read_file', { path: 'a.js' }, { isMutating: false, currentDigest: 'D1' });
+    assert.equal(rRepeat.data.allowed, false);
+    assert.equal(rRepeat.data.decision, 'MEMOIZED_PRIOR_READ');
+    assert.equal(rRepeat.data.cachedPreview, 'content-d1');
+});
+
+test('R03 modular-rsi P0 #3: hydrating 130,000 incoming attempts merges without stack overflow', () => {
+    const manyAttempts = new Array(130000);
+    for (let i = 0; i < manyAttempts.length; i += 1) {
+        manyAttempts[i] = { round: 1, sample: i, what: `a${i}` };
+    }
+    const sim = createSelfImprovementMemory({
+        problems: [
+            { id: 'P1', name: 'Bulk Problem', opened_round: 1, attempts: [{ round: 0, sample: 0, what: 'seed' }] },
+            { id: 'P2', name: 'Bulk Problem', opened_round: 1, attempts: manyAttempts }
+        ]
+    });
+    assert.equal(sim.getProblem('P1').attempts.length, 130001);
+});
+
+test('R03 modular-rsi P1 #13: chained merges P1 -> P2 -> P3 preserve saved P2@R1.1 across toJSON round-trip', () => {
+    // Non-colliding P3
+    const sim = createSelfImprovementMemory();
+    const p1 = sim.recordAttempt({ rootCause: 'Alpha', round: 1, sample: 1, what: 'from-p1' }).problemId;
+    const p2 = sim.recordAttempt({ rootCause: 'Beta', round: 1, sample: 0, what: 'from-p2' }).problemId;
+    const p3 = sim.recordAttempt({ rootCause: 'Gamma', round: 2, sample: 0, what: 'from-p3' }).problemId;
+
+    sim.mergeProblems(p1, p2);
+    const saved = sim.getAttempt(`${p1}@R1.1`)?.attemptId;
+    assert.equal(saved, `${p2}@R1.1`);
+
+    sim.mergeProblems(p2, p3);
+    assert.equal(sim.getAttempt(saved)?.attempt.what, 'from-p1');
+
+    const reloaded = createSelfImprovementMemory(JSON.parse(JSON.stringify(sim.toJSON())));
+    assert.equal(reloaded.getAttempt(saved)?.attempt.what, 'from-p1');
+    assert.equal(reloaded.getAttempt(`${p1}@R1.1`)?.attempt.what, 'from-p1');
+
+    // Colliding P3 still preserves P2@R1.1 alias and distinct P3@R1.1 origin
+    const simCol = createSelfImprovementMemory();
+    const c1 = simCol.recordAttempt({ rootCause: 'C1', round: 1, sample: 1, what: 'c1' }).problemId;
+    const c2 = simCol.recordAttempt({ rootCause: 'C2', round: 1, sample: 0, what: 'c2' }).problemId;
+    const c3 = simCol.recordAttempt({ rootCause: 'C3', round: 1, sample: 1, what: 'c3' }).problemId;
+
+    simCol.mergeProblems(c1, c2);
+    const savedCol = simCol.getAttempt(`${c1}@R1.1`)?.attemptId;
+    assert.equal(savedCol, `${c2}@R1.1`);
+    simCol.mergeProblems(c2, c3);
+
+    const reloadedCol = createSelfImprovementMemory(JSON.parse(JSON.stringify(simCol.toJSON())));
+    assert.equal(reloadedCol.getAttempt(savedCol)?.attempt.what, 'c1');
+    assert.equal(reloadedCol.getAttempt(`${c1}@R1.1`)?.attempt.what, 'c1');
+    assert.equal(reloadedCol.getAttempt(`${c3}@R1.1`)?.attempt.what, 'c3');
+});
+
+test('R03 modular-rsi P1 #14: sanitizeSpliceSeedMessages rejects duplicate tool_call ids', () => {
+    const out = localizeTrajectorySplicePoint({
+        oraclePassed: false,
+        turns: [
+            {
+                toolCalls: [{ name: 'bad_tool', hasError: true, error: 'boom' }],
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Run checks' },
+                    {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [
+                            { id: 't1', function: { name: 'check_a', arguments: '{}' } },
+                            { id: 't1', function: { name: 'check_b', arguments: '{}' } }
+                        ]
+                    },
+                    { role: 'tool', tool_call_id: 't1', content: 'ok' }
+                ]
+            }
+        ]
+    });
+    assert.deepEqual(out.seedMessages.map((m) => m.role), ['user']);
+});
+
+test('R03 spec-verifier P1 #16: exact decimal comparison distinguishes 9007199254740992.5 vs 9007199254740992.0', async () => {
+    const neq = await gradeRolloutWithTruthSplit({
+        reply: '\\boxed{9007199254740992.5}',
+        reference: '9007199254740992.0',
+        rulesOnly: true
+    });
+    assert.equal(neq.committedCorrect, false);
+
+    const eq = await gradeRolloutWithTruthSplit({
+        reply: '\\boxed{1.500e2}',
+        reference: '150.0',
+        rulesOnly: true
+    });
+    assert.equal(eq.committedCorrect, true);
+});

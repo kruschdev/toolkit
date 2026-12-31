@@ -125,8 +125,11 @@ Current State: ${JSON.stringify(context.state || {}, null, 2)}`;
                 if (sig === undefined || sig === null) return true;
                 if (sig instanceof RegExp) {
                     const testRe = sig.global || sig.sticky
-                        ? new RegExp(sig.source, sig.flags.replace(/[gy]/g, ''))
+                        ? new RegExp(sig.source, sig.flags)
                         : sig;
+                    if (testRe.global || testRe.sticky) {
+                        testRe.lastIndex = 0;
+                    }
                     return testRe.test(obsText);
                 }
                 const trimmed = String(sig).trim();

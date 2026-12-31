@@ -959,6 +959,35 @@ function defaultCompareCommittedAnswers(committed, reference) {
     if (intA !== null && intRef !== null) {
         return BigInt(intA) === BigInt(intRef);
     }
+    const parseExactDecimal = (val) => {
+        const match = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(val);
+        if (!match) return null;
+        const sign = match[1] === '-' ? -1n : 1n;
+        const intPart = match[2] || '0';
+        const fracPart = match[3] ?? match[4] ?? '';
+        const exp = match[5] ? Number(match[5]) : 0;
+        if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+        const rawDigits = `${intPart}${fracPart}`.replace(/0+$/, '');
+        if (!rawDigits || /^0+$/.test(rawDigits)) return { coeff: 0n, scale: 0 };
+        const trimmedTrailingZeros = intPart.length + fracPart.length - rawDigits.length;
+        let coeff = BigInt(rawDigits);
+        let scale = fracPart.length - trimmedTrailingZeros - exp;
+        if (scale < 0) {
+            if (-scale > 2000) return null;
+            coeff *= 10n ** BigInt(-scale);
+            scale = 0;
+        }
+        if (scale > 2000) return null;
+        return { coeff: sign * coeff, scale };
+    };
+    const decA = parseExactDecimal(normA);
+    const decRef = parseExactDecimal(normRef);
+    if (decA !== null && decRef !== null) {
+        const maxScale = Math.max(decA.scale, decRef.scale);
+        const scaledA = decA.coeff * (10n ** BigInt(maxScale - decA.scale));
+        const scaledRef = decRef.coeff * (10n ** BigInt(maxScale - decRef.scale));
+        return scaledA === scaledRef;
+    }
     const numA = Number(normA);
     const numRef = Number(normRef);
     if (Number.isFinite(numA) && Number.isFinite(numRef)) {

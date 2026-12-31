@@ -981,6 +981,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     const defects = [];
     const loadedSet = new Set();
     const loadedMcpSet = new Set();
+    const loadedMcpServerSet = new Set();
     const seenSearchCallIds = new Set();
     const pendingSearchCalls = new Map();
     const seenClientSearchCallIds = new Set();
@@ -1008,7 +1009,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
             const loadedName = extractToolIdentifier(entry);
             if (!loadedName) continue;
             if (entryType === 'mcp_server') {
-                loadedMcpSet.add(loadedName);
+                loadedMcpServerSet.add(loadedName);
             } else if (entryServer || entryType === 'mcp_server_tool' || isExplicitRemote) {
                 loadedMcpSet.add(loadedName.includes(':') || !entryServer ? loadedName : `${entryServer}:${loadedName}`);
             } else if (isExplicitLocal || (isClientMode && (entryType === 'function' || (entry.parameters && typeof entry.parameters === 'object' && !Array.isArray(entry.parameters))))) {
@@ -1091,19 +1092,25 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
             const fnName = String(step.name ?? '').trim();
             if (stepType === 'function_call' && clientSearchNames.has(fnName)) {
                 const callId = String(step.id ?? step.call_id ?? '').trim();
-                if (callId) {
-                    if (seenClientSearchCallIds.has(callId)) {
-                        defects.push({
-                            code: 'DUPLICATE_TOOL_SEARCH_CALL_ID',
-                            stepIndex: idx,
-                            stepType,
-                            toolName: fnName,
-                            detail: `Duplicate client tool search call id "${callId}" at index ${idx}.`
-                        });
-                    } else {
-                        seenClientSearchCallIds.add(callId);
-                        pendingClientSearchCalls.set(callId, { idx, name: fnName });
-                    }
+                if (!callId) {
+                    defects.push({
+                        code: 'MISSING_TOOL_SEARCH_RESULT',
+                        stepIndex: idx,
+                        stepType,
+                        toolName: fnName,
+                        detail: `Client tool search call "${fnName}" at index ${idx} has no correlatable "id" or "call_id"; its result cannot be matched on replay.`
+                    });
+                } else if (seenClientSearchCallIds.has(callId)) {
+                    defects.push({
+                        code: 'DUPLICATE_TOOL_SEARCH_CALL_ID',
+                        stepIndex: idx,
+                        stepType,
+                        toolName: fnName,
+                        detail: `Duplicate client tool search call id "${callId}" at index ${idx}.`
+                    });
+                } else {
+                    seenClientSearchCallIds.add(callId);
+                    pendingClientSearchCalls.set(callId, { idx, name: fnName });
                 }
             } else if (stepType === 'function_result' && clientSearchNames.has(fnName)) {
                 const callId = String(step.call_id ?? step.id ?? '').trim();
@@ -1148,7 +1155,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
                 (fnName && deferredSet.has(fnName))
             );
             const isLoaded = serverName
-                ? (loadedMcpSet.has(qualifiedName) || loadedMcpSet.has(serverName))
+                ? (loadedMcpSet.has(qualifiedName) || loadedMcpServerSet.has(serverName))
                 : (loadedMcpSet.has(qualifiedName) || loadedSet.has(fnName));
             if (requiresSearch && !isLoaded) {
                 defects.push({
@@ -1184,7 +1191,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
 
     return {
         valid: defects.length === 0,
-        loadedToolNames: Array.from(new Set([...loadedSet, ...loadedMcpSet])),
+        loadedToolNames: Array.from(new Set([...loadedSet, ...loadedMcpSet, ...loadedMcpServerSet])),
         defects
     };
 }
@@ -3683,6 +3690,7 @@ export function createGroundedHarnessLoop(options = {}) {
     const pendingCalls = new Map();
     const pendingExecutions = new Map();
     const memoVersions = new Map();
+    const observedFileDigests = new Map();
     let executionSeq = 0;
     let lastMutationSeq = 0;
     const mutatedPaths = new Set();
@@ -4298,9 +4306,46 @@ export function createGroundedHarnessLoop(options = {}) {
     ) {
         const sig = String(callSignature ?? '').trim();
         const explicitExecId = typeof executionId === 'string' && executionId.trim() ? executionId.trim() : '';
+        const explicitOutcomeDigest = currentDigest ?? fileDigest ?? digest;
+        const cleanExplicitOutcomeDigest = (typeof explicitOutcomeDigest === 'string' && explicitOutcomeDigest.trim())
+            ? explicitOutcomeDigest.trim()
+            : null;
         let pendingMeta = null;
-        if (explicitExecId && pendingExecutions.has(explicitExecId)) {
-            pendingMeta = pendingExecutions.get(explicitExecId);
+        let ambiguousConcurrent = false;
+        let ambiguousQueueMutating = null;
+        let ambiguousQueueTargetPath = '';
+        if (explicitExecId) {
+            const candidateMeta = pendingExecutions.get(explicitExecId);
+            const ownerMismatch = Boolean(
+                candidateMeta && sig && candidateMeta.callSignature && candidateMeta.callSignature !== sig
+            );
+            if (!candidateMeta || ownerMismatch) {
+                const rejectReason = ownerMismatch
+                    ? `Rejected outcome for "${sig}": executionId "${explicitExecId}" belongs to "${candidateMeta.callSignature}".`
+                    : `Rejected outcome for "${sig}": executionId "${explicitExecId}" is unknown or already consumed.`;
+                return okEnvelope(
+                    'grounded.outcome',
+                    rejectReason,
+                    {
+                        callSignature: sig,
+                        executionId: explicitExecId,
+                        ok: false,
+                        rejected: true,
+                        reason: rejectReason,
+                        status: 'STALE_EXECUTION_IGNORED',
+                        unknownCommit: false,
+                        isMutating: Boolean(isMutating),
+                        timedOut: false,
+                        committedReads: stats.committedReads,
+                        committedMutations: stats.committedMutations,
+                        pendingDiffsCount,
+                        latestVerificationPassed,
+                        stalledStreak: mutationStallState.stalledStreak,
+                        bestPassedCases: mutationStallState.bestPassedCases
+                    }
+                );
+            }
+            pendingMeta = candidateMeta;
             pendingExecutions.delete(explicitExecId);
             const queueKey = pendingMeta.callSignature || sig;
             const q = queueKey ? pendingCalls.get(queueKey) : null;
@@ -4311,22 +4356,60 @@ export function createGroundedHarnessLoop(options = {}) {
             }
         } else if (sig && pendingCalls.has(sig)) {
             const q = pendingCalls.get(sig);
-            if (Array.isArray(q) && q.length > 0) {
+            if (Array.isArray(q) && q.length === 1) {
                 pendingMeta = q.shift();
                 if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
-                if (q.length === 0) pendingCalls.delete(sig);
+                pendingCalls.delete(sig);
+            } else if (Array.isArray(q) && q.length > 1) {
+                const matchingByDigest = cleanExplicitOutcomeDigest
+                    ? q.filter((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest)
+                    : [];
+                if (matchingByDigest.length === 1) {
+                    pendingMeta = matchingByDigest[0];
+                    if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
+                    const pos = q.indexOf(pendingMeta);
+                    if (pos !== -1) q.splice(pos, 1);
+                    if (q.length === 0) pendingCalls.delete(sig);
+                } else {
+                    ambiguousConcurrent = true;
+                    ambiguousQueueMutating = q.some((m) => m?.isMutating);
+                    ambiguousQueueTargetPath = q[0]?.targetPath ?? '';
+                }
             }
         }
         const effectiveMutating = typeof isMutating === 'boolean'
             ? isMutating
-            : Boolean(pendingMeta?.isMutating);
-        const resolvedTargetPath = normalizeTrackablePath(explicitTargetPath ?? pendingMeta?.targetPath ?? '');
+            : Boolean(pendingMeta?.isMutating ?? ambiguousQueueMutating);
+        const resolvedTargetPath = normalizeTrackablePath(
+            explicitTargetPath ?? pendingMeta?.targetPath ?? ambiguousQueueTargetPath ?? ''
+        );
 
         const isTimedOut = Boolean(timedOut);
         const explicitUnknownCommit = Boolean(unknownCommit);
         const effectiveOk = isTimedOut || explicitUnknownCommit ? false : Boolean(ok);
         const isUnknownCommit = !effectiveOk && effectiveMutating && (isTimedOut || explicitUnknownCommit);
         const outcomeStatus = effectiveOk ? 'COMMITTED' : (isUnknownCommit ? 'UNKNOWN_COMMIT' : 'FAILED');
+
+        const baselineFileDigest = resolvedTargetPath ? deltaTracker.getFileDigest(resolvedTargetPath) : null;
+        const observedFileEntry = resolvedTargetPath ? (observedFileDigests.get(resolvedTargetPath) ?? null) : null;
+        const memoDigest = cleanExplicitOutcomeDigest || pendingMeta?.currentDigest || observedFileEntry?.digest || baselineFileDigest;
+        const existingVer = sig ? memoVersions.get(sig) : null;
+        const startedBeforeMutation = Boolean(pendingMeta?.seq !== undefined && pendingMeta.seq < lastMutationSeq);
+        const staleVsObservedDigest = Boolean(
+            observedFileEntry?.digest &&
+            memoDigest &&
+            memoDigest !== observedFileEntry.digest &&
+            (pendingMeta?.seq !== undefined && observedFileEntry.seq !== undefined
+                ? pendingMeta.seq <= observedFileEntry.seq
+                : true)
+        );
+        const staleVsNewerMemo = Boolean(
+            existingVer && (
+                (pendingMeta?.seq !== undefined && existingVer.seq !== undefined && pendingMeta.seq < existingVer.seq) ||
+                (existingVer.digest && observedFileEntry?.digest && existingVer.digest === observedFileEntry.digest && memoDigest !== observedFileEntry.digest)
+            )
+        );
+        const isStaleReadOutcome = !effectiveMutating && (startedBeforeMutation || staleVsObservedDigest || staleVsNewerMemo);
 
         if (sig && !isUnknownCommit) {
             executedSignatures.add(sig);
@@ -4366,7 +4449,7 @@ export function createGroundedHarnessLoop(options = {}) {
                         failedCallPreviews.delete(failedKey);
                     }
                 }
-                if (typeof verificationPassed !== 'boolean') {
+                if (verificationPassed !== true) {
                     latestVerificationPassed = false;
                     mutatedSinceVerification = true;
                 }
@@ -4380,6 +4463,7 @@ export function createGroundedHarnessLoop(options = {}) {
                 }
                 if (resolvedTargetPath) {
                     mutatedPaths.add(resolvedTargetPath);
+                    observedFileDigests.delete(resolvedTargetPath);
                     deltaTracker.recordFileDigest(resolvedTargetPath, null);
                 }
             } else {
@@ -4403,53 +4487,63 @@ export function createGroundedHarnessLoop(options = {}) {
                         targetReconSig ||
                         (unknownCommitWrites.size === 1 ? Array.from(unknownCommitWrites.keys())[0] : '');
                     if (promoteSig && unknownCommitWrites.has(promoteSig)) {
+                        const promotedEntry = unknownCommitWrites.get(promoteSig);
                         unknownCommitWrites.delete(promoteSig);
                         stats.committedMutations += 1;
                         lastMutationSeq = ++executionSeq;
+                        deltaTracker.clearReadMemo();
+                        memoVersions.clear();
+                        for (const [failedKey, failedEntry] of failedCallPreviews.entries()) {
+                            if (!failedEntry?.isMutating || failedEntry?.isVerification) {
+                                failedCallPreviews.delete(failedKey);
+                            }
+                        }
+                        if (promotedEntry?.targetPath) {
+                            observedFileDigests.delete(promotedEntry.targetPath);
+                            deltaTracker.recordFileDigest(promotedEntry.targetPath, null);
+                        }
                         executedSignatures.add(promoteSig);
                         committedWriteCounts.set(
                             promoteSig,
                             (committedWriteCounts.get(promoteSig) || 0) + 1
                         );
-                        if (typeof verificationPassed !== 'boolean') {
+                        if (verificationPassed !== true) {
                             latestVerificationPassed = false;
                             mutatedSinceVerification = true;
                         }
                     }
                 } else if (effectiveRecon === 'NOT_APPLIED' && !isMetaRead) {
+                    const canReconcileEntry = (ucEntry) => (
+                        !ucEntry ||
+                        ucEntry.uncertaintySeq === undefined ||
+                        (pendingMeta?.seq !== undefined && pendingMeta.seq > ucEntry.uncertaintySeq)
+                    );
                     if (targetReconSig) {
-                        if (unknownCommitWrites.has(targetReconSig)) {
-                            unknownCommitWrites.get(targetReconSig).reconciledByRead = true;
+                        const ucEntry = unknownCommitWrites.get(targetReconSig);
+                        if (ucEntry && canReconcileEntry(ucEntry)) {
+                            ucEntry.reconciledByRead = true;
                         }
                     } else if (unknownCommitWrites.size === 1) {
                         for (const ucEntry of unknownCommitWrites.values()) {
-                            ucEntry.reconciledByRead = true;
+                            if (canReconcileEntry(ucEntry)) {
+                                ucEntry.reconciledByRead = true;
+                            }
                         }
                     }
                 }
-                if (sig) {
-                    const explicitOutcomeDigest = currentDigest ?? fileDigest ?? digest;
-                    const currentFileDigest = resolvedTargetPath ? deltaTracker.getFileDigest(resolvedTargetPath) : null;
-                    const memoDigest = (typeof explicitOutcomeDigest === 'string' && explicitOutcomeDigest.trim())
-                        ? explicitOutcomeDigest.trim()
-                        : (pendingMeta?.currentDigest || currentFileDigest);
-                    const completionSeq = pendingMeta?.seq ?? ++executionSeq;
-                    const existingVer = memoVersions.get(sig);
-                    const startedBeforeMutation = pendingMeta?.seq !== undefined && pendingMeta.seq < lastMutationSeq;
-                    const staleVsFileDigest = Boolean(currentFileDigest && memoDigest && memoDigest !== currentFileDigest);
-                    const staleVsNewerMemo = Boolean(
-                        existingVer && (
-                            (pendingMeta?.seq !== undefined && existingVer.seq !== undefined && pendingMeta.seq < existingVer.seq) ||
-                            (existingVer.digest && currentFileDigest && existingVer.digest === currentFileDigest && memoDigest !== currentFileDigest)
-                        )
-                    );
-                    if (!startedBeforeMutation && !staleVsFileDigest && !staleVsNewerMemo) {
+                if (sig && !ambiguousConcurrent) {
+                    const readStartedBeforeMutation = Boolean(pendingMeta?.seq !== undefined && pendingMeta.seq < lastMutationSeq);
+                    if (!readStartedBeforeMutation && !staleVsObservedDigest && !staleVsNewerMemo) {
+                        const completionSeq = pendingMeta?.seq ?? ++executionSeq;
                         deltaTracker.recordReadMemo(sig, {
                             preview: String(preview ?? ''),
                             result,
                             digest: memoDigest
                         });
                         memoVersions.set(sig, { digest: memoDigest, seq: completionSeq });
+                        if (resolvedTargetPath && memoDigest) {
+                            observedFileDigests.set(resolvedTargetPath, { digest: memoDigest, seq: completionSeq });
+                        }
                     }
                 }
             }
@@ -4457,19 +4551,21 @@ export function createGroundedHarnessLoop(options = {}) {
             const deltaNum = Number(pendingDiffsDelta || 0);
             if (Number.isFinite(deltaNum) && deltaNum !== 0) {
                 pendingDiffsCount = Math.max(0, pendingDiffsCount + deltaNum);
-                if (deltaNum > 0 && typeof verificationPassed !== 'boolean') {
+                if (deltaNum > 0 && verificationPassed !== true) {
                     latestVerificationPassed = false;
                     mutatedSinceVerification = true;
                 }
             }
         } else if (isUnknownCommit && sig) {
             stats.unknownCommits += 1;
-            lastMutationSeq = ++executionSeq;
+            const uncertaintySeq = ++executionSeq;
+            lastMutationSeq = uncertaintySeq;
             failedCallPreviews.delete(sig);
             deltaTracker.clearReadMemo();
             memoVersions.clear();
             if (resolvedTargetPath) {
                 mutatedPaths.add(resolvedTargetPath);
+                observedFileDigests.delete(resolvedTargetPath);
                 deltaTracker.recordFileDigest(resolvedTargetPath, null);
             }
             const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
@@ -4477,9 +4573,11 @@ export function createGroundedHarnessLoop(options = {}) {
                 preview: failPreview,
                 result: formattedTimeout ?? result,
                 timedOut: isTimedOut,
-                reconciledByRead: false
+                reconciledByRead: false,
+                uncertaintySeq,
+                targetPath: resolvedTargetPath || null
             });
-        } else if (sig) {
+        } else if (sig && !isStaleReadOutcome) {
             const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
             failedCallPreviews.set(sig, {
                 preview: failPreview,
@@ -4490,7 +4588,8 @@ export function createGroundedHarnessLoop(options = {}) {
             });
         }
 
-        if (typeof verificationPassed === 'boolean') {
+        const shouldUpdateVerification = typeof verificationPassed === 'boolean' && !isStaleReadOutcome && !startedBeforeMutation;
+        if (shouldUpdateVerification) {
             latestVerificationPassed = verificationPassed;
             if (verificationPassed) {
                 mutatedSinceVerification = false;
@@ -4501,8 +4600,8 @@ export function createGroundedHarnessLoop(options = {}) {
         const hasPassedCasesSignal = parseOptionalNonNegativeInt(passedCases) !== null;
         if (
             (effectiveOk && effectiveMutating) ||
-            typeof verificationPassed === 'boolean' ||
-            hasPassedCasesSignal
+            shouldUpdateVerification ||
+            (hasPassedCasesSignal && !isStaleReadOutcome && !startedBeforeMutation)
         ) {
             mutationStallState = evaluateMutationStallGuard({
                 priorState: mutationStallState,

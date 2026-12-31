@@ -598,21 +598,70 @@ export function createVldScalingEngine(config = {}) {
                 if (value === null || typeof value !== 'object') return value;
                 if (seen.has(value)) return seen.get(value);
                 if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-                    return Buffer.from(value);
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen);
+                    const bufCopy = Buffer.from(clonedBuf, value.byteOffset, value.byteLength);
+                    seen.set(value, bufCopy);
+                    return bufCopy;
                 }
                 if (value instanceof Date) {
-                    return new Date(value.getTime());
+                    const dateCopy = new Date(value.getTime());
+                    seen.set(value, dateCopy);
+                    return dateCopy;
                 }
                 if (value instanceof RegExp) {
                     const re = new RegExp(value.source, value.flags);
                     re.lastIndex = value.lastIndex;
+                    seen.set(value, re);
                     return re;
                 }
                 if (value instanceof ArrayBuffer) {
-                    return value.slice(0);
+                    const abCopy = value.slice(0);
+                    seen.set(value, abCopy);
+                    return abCopy;
+                }
+                if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+                    const sabCopy = value.slice(0);
+                    seen.set(value, sabCopy);
+                    return sabCopy;
                 }
                 if (ArrayBuffer.isView(value)) {
-                    return new value.constructor(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen);
+                    const viewCopy = value instanceof DataView
+                        ? new DataView(clonedBuf, value.byteOffset, value.byteLength)
+                        : new value.constructor(clonedBuf, value.byteOffset, value.byteLength / value.BYTES_PER_ELEMENT);
+                    seen.set(value, viewCopy);
+                    return viewCopy;
+                }
+                if (typeof URL !== 'undefined' && value instanceof URL) {
+                    const urlCopy = new URL(value.href);
+                    seen.set(value, urlCopy);
+                    return urlCopy;
+                }
+                if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) {
+                    const paramsCopy = new URLSearchParams(value.toString());
+                    seen.set(value, paramsCopy);
+                    return paramsCopy;
+                }
+                if (value instanceof String) {
+                    const strCopy = new String(value.valueOf());
+                    seen.set(value, strCopy);
+                    return strCopy;
+                }
+                if (value instanceof Number) {
+                    const numCopy = new Number(value.valueOf());
+                    seen.set(value, numCopy);
+                    return numCopy;
+                }
+                if (value instanceof Boolean) {
+                    const boolCopy = new Boolean(value.valueOf());
+                    seen.set(value, boolCopy);
+                    return boolCopy;
+                }
+                const objTag = Object.prototype.toString.call(value);
+                if (objTag === '[object BigInt]' || objTag === '[object Symbol]') {
+                    const boxedCopy = Object(value.valueOf());
+                    seen.set(value, boxedCopy);
+                    return boxedCopy;
                 }
                 if (value instanceof Map) {
                     const mapCopy = new Map();

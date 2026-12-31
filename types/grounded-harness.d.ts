@@ -299,7 +299,7 @@ export interface ReadMemoCheckResult {
     callSignature: string;
     preview: string | null;
     result: unknown;
-    digest: string | null;
+    digest?: string | null;
     hits: number;
     recordedAtMs: number | null;
 }
@@ -308,7 +308,7 @@ export interface ReadMemoStoredEntry {
     callSignature: string;
     preview: string;
     result: unknown;
-    digest: string | null;
+    digest?: string | null;
     hits: number;
     recordedAtMs: number;
 }
@@ -336,7 +336,7 @@ export interface DeltaContextTracker {
         chunks?: ReadonlyArray<TChunk>,
         options?: { recordSeen?: boolean }
     ) => DeltaFilterResult<TChunk>;
-    getFileDigest: (relPath: string) => string | null;
+    getFileDigest?: (relPath: string) => string | null;
     hasSeenFileDigest: (relPath: string, digest?: string | null) => boolean;
     recordFileDigest: (relPath: string, digest: string | null) => boolean;
     checkReadMemo: (callSignature: string, expectedDigest?: string | null) => ReadMemoCheckResult;

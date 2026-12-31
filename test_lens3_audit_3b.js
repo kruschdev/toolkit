@@ -665,3 +665,118 @@ test('R02 evaluator: unwraps chatJson returnFullResponse payload for plausibilit
         await mock.close();
     }
 });
+
+// ---------------------------------------------------------------------------
+// R03 Regression Tests — Lens 3 Batch 3B
+// ---------------------------------------------------------------------------
+
+test('R03 skillopt P0 #2: searches ALL editable segments for exact match before fuzzy fallback', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skillopt-r03-'));
+    const filePath = path.join(tmpDir, 'SKILL.md');
+    try {
+        const initial = [
+            'Keep  rule',
+            '<!-- SLOW_UPDATE_START -->',
+            'PROTECTED',
+            '<!-- SLOW_UPDATE_END -->',
+            'Keep rule'
+        ].join('\n');
+        await fs.writeFile(filePath, initial, 'utf8');
+
+        const updated = await applySkillPatch(filePath, [
+            { op: 'delete', target: 'Keep rule' }
+        ]);
+        assert.ok(updated.includes('Keep  rule'));
+        assert.ok(updated.includes('PROTECTED'));
+        assert.ok(!updated.endsWith('Keep rule'));
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R03 vld-scaling P0 #4 & P1 #15: preserves shared backing buffers, Map keys, URL, URLSearchParams, and boxed primitives', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+    const parent = new Uint8Array([10, 20, 30, 40]);
+    const view = parent.subarray(1, 3);
+    const dv = new DataView(parent.buffer, 0, 4);
+    const rawBuf = Buffer.from(parent.buffer, 0, 4);
+    const metaMap = new Map([[parent, 'parent-entry'], [rawBuf, 'buf-entry']]);
+
+    const initialState = {
+        parent,
+        view,
+        dv,
+        rawBuf,
+        metaMap,
+        url: new URL('https://example.com/path?a=1#frag'),
+        params: new URLSearchParams('k=v1&k=v2'),
+        str: new String('hello'),
+        num: new Number(42),
+        bool: new Boolean(true)
+    };
+
+    let passCount = 0;
+    const res = await engine.executeVldPipeline(
+        initialState,
+        [(s) => {
+            passCount += 1;
+            if (passCount === 2) {
+                s.view[0] = 77;
+            }
+            return s;
+        }],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            scoreFn: (_s, pass) => (pass === 1 ? 1.0 : 0.1),
+            regressionTolerance: 0.05
+        }
+    );
+    const restored = res.finalState;
+
+    // Shared backing buffer preserved across clones and isolated from original
+    assert.equal(restored.parent[1], 20);
+    restored.view[0] = 99;
+    assert.equal(restored.parent[1], 99);
+    assert.equal(restored.dv.getUint8(1), 99);
+    assert.equal(restored.rawBuf[1], 99);
+    // Original mutated on pass 2 (77), proving restored is an independent cloned backing buffer
+    assert.equal(parent[1], 77);
+
+    // Map keyed by original typed array / Buffer resolves restored keys
+    assert.equal(restored.metaMap.get(restored.parent), 'parent-entry');
+    assert.equal(restored.metaMap.get(restored.rawBuf), 'buf-entry');
+
+    // Internal-slot native objects remain functional
+    assert.equal(restored.url.href, 'https://example.com/path?a=1#frag');
+    assert.deepEqual(restored.params.getAll('k'), ['v1', 'v2']);
+    assert.equal(restored.str.valueOf(), 'hello');
+    assert.equal(restored.num.valueOf(), 42);
+    assert.equal(restored.bool.valueOf(), true);
+});
+
+test('R03 second-thought P1 #17: preserves sticky RegExp flag so /ready/y rejects "not ready"', async () => {
+    const engine = createSecondThoughtEngine();
+    const stickyRe = /ready/y;
+
+    const miss = await engine.executeWithSecondThought({
+        action: { name: 'check_sticky_miss' },
+        executorFn: async () => 'not ready',
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: stickyRe, reasoning: 'must match at index 0', nextAction: { name: 'go' } }
+        })
+    });
+    assert.equal(miss.matchedBranch, 'DIVERGENT');
+    assert.equal(miss.speculationHit, false);
+
+    const hit = await engine.executeWithSecondThought({
+        action: { name: 'check_sticky_hit' },
+        executorFn: async () => 'ready now',
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: stickyRe, reasoning: 'matches at index 0', nextAction: { name: 'go' } }
+        })
+    });
+    assert.equal(hit.matchedBranch, 'SUCCESS');
+    assert.equal(hit.speculationHit, true);
+    assert.equal(stickyRe.lastIndex, 0);
+});

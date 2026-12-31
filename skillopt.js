@@ -51,14 +51,28 @@ export async function applySkillPatch(filePath, edits) {
             } else {
                 let segApplied = false;
                 let firstSegErr = null;
+                // Pass 1: search ALL editable segments for exact matches before fuzzy fallback
                 for (const seg of segments) {
                     if (seg.protected) continue;
                     try {
-                        seg.text = executeEditOp(seg.text, edit);
+                        seg.text = executeEditOp(seg.text, edit, { exactOnly: true });
                         segApplied = true;
                         break;
                     } catch (segErr) {
                         if (!firstSegErr) firstSegErr = segErr;
+                    }
+                }
+                // Pass 2: permit fuzzy whitespace fallback only if no segment matched exactly
+                if (!segApplied) {
+                    for (const seg of segments) {
+                        if (seg.protected) continue;
+                        try {
+                            seg.text = executeEditOp(seg.text, edit, { exactOnly: false });
+                            segApplied = true;
+                            break;
+                        } catch (segErr) {
+                            if (!firstSegErr) firstSegErr = segErr;
+                        }
                     }
                 }
                 if (!segApplied) {
@@ -85,7 +99,7 @@ export async function applySkillPatch(filePath, edits) {
  * Internal helper to dispatch edit operations.
  * @private
  */
-function executeEditOp(content, edit) {
+function executeEditOp(content, edit, { exactOnly = false } = {}) {
     const { op, target, content: newContent } = edit;
     
     switch (op) {
@@ -98,6 +112,7 @@ function executeEditOp(content, edit) {
                 const insertPos = index + target.length;
                 return content.slice(0, insertPos) + "\n" + newContent + content.slice(insertPos);
             }
+            if (exactOnly) throw new Error(`Target not found for insert_after: "${target}"`);
             // Fallback to fuzzy regex match
             const escapedTarget = target.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const targetRegex = new RegExp(escapedTarget.replace(/\s+/g, '\\s+'));
@@ -110,6 +125,7 @@ function executeEditOp(content, edit) {
             if (content.includes(target)) {
                 return content.replace(target, () => newContent);
             }
+            if (exactOnly) throw new Error(`Target not found for replace: "${target}"`);
             // Fallback to fuzzy regex match
             const escapedTarget = target.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const targetRegex = new RegExp(escapedTarget.replace(/\s+/g, '\\s+'));
@@ -120,6 +136,7 @@ function executeEditOp(content, edit) {
             if (content.includes(target)) {
                 return content.replace(target, '');
             }
+            if (exactOnly) throw new Error(`Target not found for delete: "${target}"`);
             // Fallback to fuzzy regex match
             const escapedTarget = target.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const targetRegex = new RegExp(escapedTarget.replace(/\s+/g, '\\s+'));

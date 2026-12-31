@@ -159,36 +159,25 @@ export interface RecordPageVideoOptions {
     connectFn?: (opts: Record<string, any>) => Promise<any>;
 }
 
-export type RecordPageVideoResult =
-    | {
-        ok: true;
-        url: string;
-        outputPath: string;
-        frames: number;
-        durationSeconds: number;
-        fps: number;
-        width: number;
-        height: number;
-        angleBackend: string;
-        consoleErrors: string[];
-        pageErrors: string[];
-        unseekableVideos: string[];
-    }
-    | {
-        ok: false;
-        url: string;
-        outputPath: string;
-        error: string;
-        frames: number;
-        durationSeconds: number;
-        fps: number;
-        width: number;
-        height: number;
-        angleBackend: string;
-        consoleErrors: string[];
-        pageErrors: string[];
-        unseekableVideos: string[];
-    };
+export interface RecordPageVideoResult {
+    ok: boolean;
+    url: string;
+    outputPath: string;
+    error?: string;
+    frames: number;
+    durationSeconds: number;
+    fps: number;
+    width: number;
+    height: number;
+    angleBackend: string;
+    consoleErrors: string[];
+    pageErrors: string[];
+    unseekableVideos: string[];
+}
+
+export type RecordPageVideoDiscriminatedResult =
+    | (RecordPageVideoResult & { ok: true })
+    | (RecordPageVideoResult & { ok: false; error: string });
 
 export declare function attachBrowserLifecycleGuard<T = any>(
     browser: T,
@@ -618,6 +607,10 @@ export declare class HydraWorldModelEngine {
             | ActionFlowSequence
             | ReadonlyArray<ActionFlowVector | Record<string, any>>
             | { vectors: ReadonlyArray<ActionFlowVector | Record<string, any>>; [key: string]: any }
+    ): Record<string, any>;
+    predictForward(
+        initialState: Record<string, any>,
+        actionFlow: Record<string, any>
     ): Record<string, any>;
     extractInverseActionFlow(demonstration: Record<string, any>): ActionFlowSequence;
     [key: string]: any;

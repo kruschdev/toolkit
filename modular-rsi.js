@@ -304,6 +304,9 @@ export function createSelfImprovementMemory(initialState = {}) {
             ...(typeof raw.originAttemptId === 'string' && raw.originAttemptId.trim()
                 ? { originAttemptId: raw.originAttemptId.trim() }
                 : {}),
+            ...(Array.isArray(raw.aliasAttemptIds) && raw.aliasAttemptIds.length > 0
+                ? { aliasAttemptIds: uniqueStringList(raw.aliasAttemptIds) }
+                : {}),
             timestamp: raw.timestamp ? String(raw.timestamp) : new Date().toISOString()
         };
     }
@@ -351,7 +354,9 @@ export function createSelfImprovementMemory(initialState = {}) {
                     }
                     return srcAttempt;
                 });
-                target.attempts.push(...mergedIncoming);
+                for (let i = 0; i < mergedIncoming.length; i += 1) {
+                    target.attempts.push(mergedIncoming[i]);
+                }
                 if (
                     Number.isInteger(rawProblem.last_used_round) ||
                     Number.isInteger(rawProblem.usage_count)
@@ -516,6 +521,11 @@ export function createSelfImprovementMemory(initialState = {}) {
                 if (!targetByKey.has(key)) targetByKey.set(key, []);
                 targetByKey.get(key).push(existingAttempt);
             }
+            const sourceCountByKey = new Map();
+            for (const srcAttempt of sourceEntry.attempts) {
+                const key = `${srcAttempt.round}.${srcAttempt.sample}`;
+                sourceCountByKey.set(key, (sourceCountByKey.get(key) || 0) + 1);
+            }
             const mergedSourceAttempts = sourceEntry.attempts.map((srcAttempt) => {
                 const key = `${srcAttempt.round}.${srcAttempt.sample}`;
                 const colliding = targetByKey.get(key);
@@ -526,12 +536,26 @@ export function createSelfImprovementMemory(initialState = {}) {
                         }
                     }
                 }
-                return srcAttempt.originAttemptId
-                    ? srcAttempt
-                    : {
+                const sourceCoordId = `${sourceEntry.id}@R${srcAttempt.round}.${srcAttempt.sample}`;
+                if (!srcAttempt.originAttemptId) {
+                    return {
                         ...srcAttempt,
-                        originAttemptId: `${sourceEntry.id}@R${srcAttempt.round}.${srcAttempt.sample}`
+                        originAttemptId: sourceCoordId
                     };
+                }
+                if (
+                    sourceCountByKey.get(key) === 1 &&
+                    srcAttempt.originAttemptId.toLowerCase() !== sourceCoordId.toLowerCase()
+                ) {
+                    const prevAliases = Array.isArray(srcAttempt.aliasAttemptIds) ? srcAttempt.aliasAttemptIds : [];
+                    if (!prevAliases.some((id) => id.toLowerCase() === sourceCoordId.toLowerCase())) {
+                        return {
+                            ...srcAttempt,
+                            aliasAttemptIds: [...prevAliases, sourceCoordId]
+                        };
+                    }
+                }
+                return srcAttempt;
             });
             targetEntry.attempts = [...targetEntry.attempts, ...mergedSourceAttempts].sort(
                 (a, b) => (a.round - b.round) || (a.sample - b.sample)
@@ -587,19 +611,24 @@ export function createSelfImprovementMemory(initialState = {}) {
             const sample = Number(match[3]);
             const p = problems.find((item) => item.id === resolvedPid);
             if (!p) return null;
+            const sameCoord = p.attempts.filter((a) => a.round === round && a.sample === sample);
             const reqKey = `${rawPid}@R${round}.${sample}`.toLowerCase();
             const byOrigin = p.attempts.find(
                 (a) => typeof a.originAttemptId === 'string' && a.originAttemptId.toLowerCase() === reqKey
             );
+            const byAlias = !byOrigin
+                ? p.attempts.find(
+                    (a) => Array.isArray(a.aliasAttemptIds) && a.aliasAttemptIds.some(
+                        (aliasId) => typeof aliasId === 'string' && aliasId.toLowerCase() === reqKey
+                    )
+                )
+                : null;
             const found = byOrigin
-                || p.attempts.find((a) => !a.originAttemptId && a.round === round && a.sample === sample)
-                || (resolvedPid === rawPid ? p.attempts.find((a) => a.round === round && a.sample === sample) : null);
+                || byAlias
+                || sameCoord.find((a) => !a.originAttemptId)
+                || (sameCoord.length === 1 ? sameCoord[0] : null);
             if (!found) return null;
-            const collisionCount = p.attempts.reduce(
-                (n, a) => n + (a.round === found.round && a.sample === found.sample ? 1 : 0),
-                0
-            );
-            const resolvedAttemptId = collisionCount > 1
+            const resolvedAttemptId = sameCoord.length > 1
                 ? (found.originAttemptId || `${p.id}@R${found.round}.${found.sample}`)
                 : `${p.id}@R${found.round}.${found.sample}`;
             return {
@@ -2258,8 +2287,11 @@ function sanitizeSpliceSeedMessages(messages) {
             const expectedIds = isPrevAssistantToolCall
                 ? prev.tool_calls.map((tc) => (typeof tc?.id === 'string' ? tc.id.trim() : ''))
                 : [];
-            const hasValidExpectedIds = expectedIds.length > 0 && expectedIds.every(Boolean);
             const expectedSet = new Set(expectedIds);
+            const hasValidExpectedIds =
+                expectedIds.length > 0 &&
+                expectedIds.every(Boolean) &&
+                expectedSet.size === expectedIds.length;
             const seenResponded = new Set();
             let allMatched = hasValidExpectedIds;
             if (allMatched) {
