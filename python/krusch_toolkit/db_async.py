@@ -893,13 +893,18 @@ async def _maybe_await(value: Any, *, shielded: bool = False) -> Any:
             return await value
         fut = value if isinstance(value, asyncio.Future) else asyncio.ensure_future(value)
         fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        cancelled_exc: asyncio.CancelledError | None = None
         while not fut.done():
             try:
-                return await asyncio.shield(fut)
-            except asyncio.CancelledError:
+                await asyncio.shield(fut)
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
                 if fut.done():
                     break
-        return fut.result() if not fut.cancelled() else None
+        result = fut.result() if not fut.cancelled() else None
+        if cancelled_exc is not None:
+            raise cancelled_exc
+        return result
     return await value
 
 

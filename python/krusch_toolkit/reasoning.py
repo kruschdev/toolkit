@@ -13,12 +13,17 @@ logger = logging.getLogger(__name__)
 _engine_cache: Dict[Tuple[Optional[str], str], Any] = {}
 
 
-def _normalize_engine_key(checkpoint_path: Optional[str], device: str) -> Tuple[Optional[str], str]:
+def _resolve_checkpoint_path(checkpoint_path: Optional[str]) -> Optional[str]:
     if checkpoint_path is None:
-        norm_ckpt = None
-    else:
-        raw_ckpt = str(checkpoint_path).strip()
-        norm_ckpt = os.path.normpath(raw_ckpt) if raw_ckpt else None
+        return None
+    raw_ckpt = str(checkpoint_path).strip()
+    if not raw_ckpt:
+        return None
+    return os.path.realpath(os.path.abspath(os.path.expanduser(raw_ckpt)))
+
+
+def _normalize_engine_key(checkpoint_path: Optional[str], device: str) -> Tuple[Optional[str], str]:
+    norm_ckpt = _resolve_checkpoint_path(checkpoint_path)
     norm_device = str(device or "auto").strip().lower() or "auto"
     return (norm_ckpt, norm_device)
 
@@ -27,7 +32,8 @@ def get_engine(checkpoint_path: Optional[str] = None, device: str = "auto"):
     """
     Lazy initializer for the Pre-Reasoning ReasoningEngine.
     """
-    key = _normalize_engine_key(checkpoint_path, device)
+    resolved_ckpt = _resolve_checkpoint_path(checkpoint_path)
+    key = _normalize_engine_key(resolved_ckpt, device)
     if key in _engine_cache:
         return _engine_cache[key]
 
@@ -38,7 +44,7 @@ def get_engine(checkpoint_path: Optional[str] = None, device: str = "auto"):
         raise RuntimeError("pre-reasoning package not found in current environment") from e
 
     try:
-        engine = load_pre_reasoning(checkpoint_path=checkpoint_path, device=device)
+        engine = load_pre_reasoning(checkpoint_path=resolved_ckpt, device=device)
         _engine_cache[key] = engine
         return engine
     except Exception as e:

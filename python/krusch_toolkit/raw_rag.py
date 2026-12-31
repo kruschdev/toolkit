@@ -273,7 +273,7 @@ def chunk_conversation_windows(
     for display-time turn expansion and causal phase filtering.
     """
     if not turns:
-        return {"serialized_turns": [], "windows": [], "total_tokens": 0}
+        return {"serialized_turns": [], "windows": [], "total_tokens": 0, "turn_token_spans": {}}
 
     win_tokens = max(16, int(window_tokens) if window_tokens and window_tokens > 0 else 256)
     ov_tokens = min(max(0, int(overlap_tokens)), win_tokens // 2)
@@ -303,6 +303,8 @@ def chunk_conversation_windows(
     window_index = 0
     global_token_offset = 0
 
+    turn_token_spans: dict[int, tuple[int, int]] = {}
+
     for seg_turns in segments:
         pieces: list[str] = []
         turn_char_spans: list[tuple[int, int, int]] = []
@@ -323,6 +325,19 @@ def chunk_conversation_windows(
         seg_tokens = tokenize_with_offsets(seg_stream)
         if not seg_tokens:
             continue
+
+        tok_cursor = 0
+        num_seg_tokens = len(seg_tokens)
+        for t_idx, span_start, span_end in turn_char_spans:
+            while tok_cursor < num_seg_tokens and seg_tokens[tok_cursor]["end"] <= span_start:
+                tok_cursor += 1
+            first_tok = tok_cursor
+            while tok_cursor < num_seg_tokens and seg_tokens[tok_cursor]["start"] < span_end:
+                tok_cursor += 1
+            if tok_cursor > first_tok:
+                turn_token_spans[t_idx] = (global_token_offset + first_tok, global_token_offset + tok_cursor)
+            else:
+                turn_token_spans[t_idx] = (global_token_offset + first_tok, global_token_offset + first_tok)
 
         start_tok = 0
         while start_tok < len(seg_tokens):
@@ -373,6 +388,7 @@ def chunk_conversation_windows(
         "serialized_turns": serialized_turns,
         "windows": windows,
         "total_tokens": global_token_offset,
+        "turn_token_spans": turn_token_spans,
     }
 
 
@@ -667,6 +683,21 @@ def normalize_append_only_write_op(
     }
 
 
+def _resolve_explicit_add_id(proposal: Mapping[str, Any] | None) -> tuple[bool, Any]:
+    """Resolve an explicit ADD record id using `is not None` so falsy ids like `0` are preserved."""
+    prop = proposal or {}
+    raw_id = prop.get("new_id")
+    if raw_id is None:
+        raw_id = prop.get("newId")
+    if raw_id is not None:
+        return True, raw_id
+    if str(prop.get("action") or "").strip().upper() == "ADD":
+        raw_id = prop.get("id")
+        if raw_id is not None:
+            return True, raw_id
+    return False, None
+
+
 def audit_mutation_stream(
     decisions: Sequence[Mapping[str, Any]] | None = None,
     *,
@@ -706,13 +737,12 @@ def audit_mutation_stream(
                 noop_or_malformed_count += 1
 
         if norm["action"] == "ADD":
-            new_id = item.get("new_id") or item.get("newId")
-            if new_id is None:
-                if raw_action == "ADD" and item.get("id") is not None:
-                    new_id = item.get("id")
-                else:
-                    new_id = f"mem_{next_id}"
-                    next_id += 1
+            has_explicit_id, explicit_id = _resolve_explicit_add_id(item)
+            if has_explicit_id:
+                new_id = explicit_id
+            else:
+                new_id = f"mem_{next_id}"
+                next_id += 1
             store.append(
                 {
                     "id": str(new_id),
@@ -1325,12 +1355,61 @@ class RawRagIndex:
         self.reranker_model = reranker_model
 
         self._raw_turns: list[dict[str, Any] | str] = []
+        self._turn_is_sidecar: list[bool] = []
+        self._next_turn_seq: int = 0
         self._serialized_turns: list[dict[str, Any]] = []
+        self._turn_token_spans: dict[int, tuple[int, int]] = {}
         self._windows: list[dict[str, Any]] = []
         self._vector_by_hash: dict[str, list[float]] = {}
         self._sidecar_records: list[dict[str, Any]] = []
         self._tombstoned_turn_ids: set[str] = set()
+        self._tombstoned_sidecar_ids: set[str] = set()
         self._mutation_log: list[dict[str, Any]] = []
+
+    def _all_reserved_ids(self) -> set[str]:
+        reserved: set[str] = set(self._tombstoned_turn_ids) | set(self._tombstoned_sidecar_ids)
+        for rec in self._sidecar_records:
+            reserved.add(str(rec["id"]))
+        for ser in self._serialized_turns:
+            reserved.add(str(ser["turn_id"]))
+        return reserved
+
+    def _extract_turn_id(self, turn: dict[str, Any] | str) -> str | None:
+        if not isinstance(turn, Mapping):
+            return None
+        raw_id = turn.get("turn_id")
+        if raw_id is None:
+            raw_id = turn.get("turnId")
+        if raw_id is None:
+            raw_id = turn.get("id")
+        return str(raw_id) if raw_id is not None else None
+
+    def _stamp_turn_with_stable_id(
+        self,
+        turn: dict[str, Any] | str,
+        reserved: set[str],
+        next_seq: int,
+    ) -> tuple[dict[str, Any] | str, int]:
+        existing_id = self._extract_turn_id(turn)
+        if existing_id is not None:
+            reserved.add(existing_id)
+            return turn, next_seq
+        while f"turn_{next_seq}" in reserved:
+            next_seq += 1
+        stable_id = f"turn_{next_seq}"
+        display_num = next_seq + 1
+        next_seq += 1
+        reserved.add(stable_id)
+        if isinstance(turn, Mapping):
+            stamped = dict(turn)
+            stamped["turn_id"] = stable_id
+            return stamped, next_seq
+        return {
+            "turn_id": stable_id,
+            "date": "unknown",
+            "speaker": f"Turn {display_num}",
+            "content": str(turn).strip(),
+        }, next_seq
 
     def _snapshot_turn(self, turn: dict[str, Any] | str) -> dict[str, Any] | str:
         if isinstance(turn, Mapping):
@@ -1386,8 +1465,12 @@ class RawRagIndex:
             domain=self.domain,
         )
 
-    def add_turns(self, new_turns: Sequence[dict[str, Any] | str]) -> dict[str, Any]:
-        """Append verbatim turns and incrementally embed only newly formed windows (`0` LLM calls)."""
+    def _add_turns_internal(
+        self,
+        new_turns: Sequence[dict[str, Any] | str],
+        *,
+        is_sidecar: bool = False,
+    ) -> dict[str, Any]:
         if not new_turns:
             return {
                 "added_turns": 0,
@@ -1395,8 +1478,15 @@ class RawRagIndex:
                 "total_windows": len(self._windows),
                 "llm_ingestion_calls": 0,
             }
-        snapshotted = [self._snapshot_turn(t) for t in new_turns]
+        reserved = self._all_reserved_ids()
+        staged_next_seq = self._next_turn_seq
+        snapshotted: list[dict[str, Any] | str] = []
+        for t in new_turns:
+            snap = self._snapshot_turn(t)
+            stamped, staged_next_seq = self._stamp_turn_with_stable_id(snap, reserved, staged_next_seq)
+            snapshotted.append(stamped)
         staged_raw_turns = [*self._raw_turns, *snapshotted]
+        staged_origins = [*self._turn_is_sidecar, *([is_sidecar] * len(snapshotted))]
         chunked = chunk_conversation_windows(
             staged_raw_turns,
             window_tokens=self.window_tokens,
@@ -1406,7 +1496,10 @@ class RawRagIndex:
         )
         new_vectors = self._compute_missing_vectors(chunked["windows"], self._vector_by_hash)
         self._raw_turns = staged_raw_turns
+        self._turn_is_sidecar = staged_origins
+        self._next_turn_seq = staged_next_seq
         self._serialized_turns = chunked["serialized_turns"]
+        self._turn_token_spans = chunked["turn_token_spans"]
         self._windows = chunked["windows"]
         if new_vectors:
             self._vector_by_hash.update(new_vectors)
@@ -1416,6 +1509,10 @@ class RawRagIndex:
             "total_windows": len(self._windows),
             "llm_ingestion_calls": 0,
         }
+
+    def add_turns(self, new_turns: Sequence[dict[str, Any] | str]) -> dict[str, Any]:
+        """Append verbatim turns and incrementally embed only newly formed windows (`0` LLM calls)."""
+        return self._add_turns_internal(new_turns, is_sidecar=False)
 
     def apply_write_proposal(
         self,
@@ -1431,14 +1528,8 @@ class RawRagIndex:
         )
 
         if norm["action"] == "ADD":
-            existing_ids = {str(r["id"]) for r in self._sidecar_records}
-            raw_id = proposal.get("new_id")
-            if raw_id is None:
-                raw_id = proposal.get("newId")
-            explicit_id_provided = raw_id is not None
-            if raw_id is None and str(proposal.get("action") or "").strip().upper() == "ADD":
-                raw_id = proposal.get("id")
-                explicit_id_provided = raw_id is not None
+            existing_ids = self._all_reserved_ids()
+            explicit_id_provided, raw_id = _resolve_explicit_add_id(proposal)
             if explicit_id_provided:
                 record_id = str(raw_id)
                 if record_id in existing_ids:
@@ -1461,7 +1552,7 @@ class RawRagIndex:
                 if norm["supersedes_id"]
                 else entry["text"]
             )
-            self.add_turns(
+            self._add_turns_internal(
                 [
                     {
                         "turn_id": record_id,
@@ -1470,18 +1561,26 @@ class RawRagIndex:
                         "content": content,
                         "phase": entry["phase"],
                     }
-                ]
+                ],
+                is_sidecar=True,
             )
             self._sidecar_records.append(entry)
-            self._mutation_log.append(norm)
+            self._mutation_log.append({**norm, "record_id": record_id})
         elif norm["action"] == "COMPLIANCE_TOMBSTONE" and norm["target_id"]:
             target_id = str(norm["target_id"])
             staged_raw_turns: list[dict[str, Any] | str] = []
+            staged_origins: list[bool] = []
             for idx, turn in enumerate(self._raw_turns):
-                ser_id = serialize_conversation_turn(turn, idx)["turn_id"]
-                if ser_id == target_id:
+                ser_id = (
+                    self._serialized_turns[idx]["turn_id"]
+                    if idx < len(self._serialized_turns)
+                    else serialize_conversation_turn(turn, idx)["turn_id"]
+                )
+                is_sidecar = self._turn_is_sidecar[idx] if idx < len(self._turn_is_sidecar) else False
+                if is_sidecar and ser_id == target_id:
                     continue
                 staged_raw_turns.append(turn)
+                staged_origins.append(is_sidecar)
             chunked = chunk_conversation_windows(
                 staged_raw_turns,
                 window_tokens=self.window_tokens,
@@ -1492,9 +1591,12 @@ class RawRagIndex:
             new_vectors = self._compute_missing_vectors(chunked["windows"], self._vector_by_hash)
             active_hashes = {w["content_hash"] for w in chunked["windows"]}
             merged_vectors = {**self._vector_by_hash, **new_vectors}
+            self._tombstoned_sidecar_ids.add(target_id)
             self._tombstoned_turn_ids.add(target_id)
             self._raw_turns = staged_raw_turns
+            self._turn_is_sidecar = staged_origins
             self._serialized_turns = chunked["serialized_turns"]
+            self._turn_token_spans = chunked["turn_token_spans"]
             self._windows = chunked["windows"]
             self._vector_by_hash = {
                 h: v for h, v in merged_vectors.items() if h in active_hashes
@@ -1503,9 +1605,15 @@ class RawRagIndex:
                 if str(rec["id"]) == target_id:
                     rec["deleted"] = True
                     rec["text"] = ""
-            self._mutation_log.append(norm)
+            for log_entry in self._mutation_log:
+                if str(log_entry.get("record_id") or "") == target_id or (
+                    log_entry.get("action") == "NONE" and str(log_entry.get("target_id") or "") == target_id
+                ):
+                    log_entry["text"] = ""
+                    log_entry["redacted"] = True
+            self._mutation_log.append({**norm, "record_id": target_id})
         else:
-            self._mutation_log.append(norm)
+            self._mutation_log.append({**norm, "record_id": norm.get("target_id")})
 
         return norm
 
@@ -1546,7 +1654,18 @@ class RawRagIndex:
                 t_idx
                 for t_idx in orig_indices
                 if 0 <= t_idx < len(self._serialized_turns)
-                and self._serialized_turns[t_idx]["turn_id"] not in self._tombstoned_turn_ids
+                and not (
+                    (
+                        t_idx < len(self._turn_is_sidecar)
+                        and self._turn_is_sidecar[t_idx]
+                        and self._serialized_turns[t_idx]["turn_id"] in self._tombstoned_sidecar_ids
+                    )
+                    or (
+                        (t_idx >= len(self._turn_is_sidecar) or not self._turn_is_sidecar[t_idx])
+                        and self._serialized_turns[t_idx]["turn_id"] in self._tombstoned_turn_ids
+                        and self._serialized_turns[t_idx]["turn_id"] not in self._tombstoned_sidecar_ids
+                    )
+                )
                 and (
                     max_phase is None
                     or self._serialized_turns[t_idx]["phase"] is None
@@ -1563,8 +1682,41 @@ class RawRagIndex:
             if len(eligible_indices) == len(orig_indices):
                 visible.append(copy.deepcopy(win))
             else:
-                eligible_turns = [self._serialized_turns[i] for i in eligible_indices]
-                b_text = "\n".join(t["serialized"] for t in eligible_turns)
+                win_start = int(win.get("start_token", 0))
+                win_end = int(win.get("end_token", win_start + int(win.get("token_count", 0))))
+                clipped_pieces: list[str] = []
+                clipped_indices: list[int] = []
+                eligible_turns: list[dict[str, Any]] = []
+                b_token_count = 0
+                for i in eligible_indices:
+                    turn_obj = self._serialized_turns[i]
+                    t_text = turn_obj["serialized"]
+                    span = self._turn_token_spans.get(i)
+                    if span is None:
+                        clipped_pieces.append(t_text)
+                        clipped_indices.append(i)
+                        eligible_turns.append(turn_obj)
+                        b_token_count += estimate_token_count(t_text)
+                        continue
+                    t_start, t_end = span
+                    clip_start = max(win_start, t_start)
+                    clip_end = min(win_end, t_end)
+                    if clip_end <= clip_start:
+                        continue
+                    t_toks = tokenize_with_offsets(t_text)
+                    rel_start = clip_start - t_start
+                    rel_end = min(clip_end - t_start, len(t_toks))
+                    if rel_end <= rel_start or rel_start >= len(t_toks):
+                        continue
+                    s_char = t_toks[rel_start]["start"]
+                    e_char = t_toks[rel_end - 1]["end"]
+                    clipped_pieces.append(t_text[s_char:e_char])
+                    clipped_indices.append(i)
+                    eligible_turns.append(turn_obj)
+                    b_token_count += rel_end - rel_start
+                if not clipped_pieces:
+                    continue
+                b_text = "\n".join(clipped_pieces)
                 b_hash = hashlib.sha256(b_text.encode("utf-8")).hexdigest()
                 b_phases = [t["phase"] for t in eligible_turns if t["phase"] is not None]
                 b_timestamps = [t["timestamp"] for t in eligible_turns if t["timestamp"] is not None]
@@ -1572,8 +1724,8 @@ class RawRagIndex:
                     **copy.deepcopy(win),
                     "text": b_text,
                     "content_hash": b_hash,
-                    "token_count": estimate_token_count(b_text),
-                    "turn_indices": list(eligible_indices),
+                    "token_count": b_token_count,
+                    "turn_indices": list(clipped_indices),
                     "turn_ids": [t["turn_id"] for t in eligible_turns],
                     "min_phase": min(b_phases) if b_phases else None,
                     "max_phase": max(b_phases) if b_phases else None,

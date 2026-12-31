@@ -627,3 +627,171 @@ def test_mcp_registry_returns_defensive_deep_copies() -> None:
     assert ext_def is not None
     ext_def["inputSchema"]["properties"]["x"]["type"] = "MUTATED"
     assert registry.get_tool_definition("extra_op")["inputSchema"]["properties"]["x"]["type"] == "integer"
+
+
+# ── 11. R02 Regression Tests (Batch 5A: db_async.py, schema.py) ─────────────
+
+
+def test_async_session_scope_reraises_cancel_during_normal_close() -> None:
+    events: list[str] = []
+
+    class SlowCloseSession:
+        async def commit(self) -> None:
+            events.append("commit")
+
+        async def rollback(self) -> None:
+            events.append("rollback")
+
+        async def close(self) -> None:
+            events.append("close_start")
+            await asyncio.sleep(0.03)
+            events.append("close_end")
+
+    async def runner() -> None:
+        closing = asyncio.Event()
+
+        class NotifyingSlowCloseSession(SlowCloseSession):
+            async def close(self) -> None:
+                events.append("close_start")
+                closing.set()
+                await asyncio.sleep(0.03)
+                events.append("close_end")
+
+        async def work() -> None:
+            async with async_session_scope(lambda: NotifyingSlowCloseSession()):
+                pass
+
+        task = asyncio.create_task(work())
+        await closing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(runner())
+    assert events == ["commit", "close_start", "close_end"]
+
+
+def test_schema_r02_nested_combinators_additional_props_cardinality_and_large_multiple_of() -> None:
+    # P0 #2: nested object declarations across allOf branches merge recursively before stripping unknown keys
+    nested_all_of = {
+        "type": "object",
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "cfg": {"type": "object", "properties": {"a": {"type": "integer"}}}
+                },
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "cfg": {"type": "object", "properties": {"b": {"type": "integer"}}}
+                },
+            },
+        ],
+    }
+    res_nested = validate_json_schema(
+        nested_all_of,
+        {"cfg": {"a": 1, "b": 2, "extra": 99}, "outer_extra": 1},
+        strip_unknown=True,
+    )
+    assert res_nested["ok"] is True
+    assert res_nested["data"] == {"cfg": {"a": 1, "b": 2}}
+
+    # Also root property + allOf branch on same nested object
+    root_plus_all_of = {
+        "type": "object",
+        "properties": {
+            "cfg": {"type": "object", "properties": {"a": {"type": "integer"}}}
+        },
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "cfg": {"type": "object", "properties": {"b": {"type": "integer"}}}
+                },
+            }
+        ],
+    }
+    res_root_nested = validate_json_schema(
+        root_plus_all_of,
+        {"cfg": {"a": 1, "b": 2, "extra": 99}},
+        strip_unknown=True,
+    )
+    assert res_root_nested["ok"] is True
+    assert res_root_nested["data"] == {"cfg": {"a": 1, "b": 2}}
+
+    # P0 #3: schema-valued additionalProperties preserves validated keys & coerced values through combinators
+    add_props_all_of = {
+        "type": "object",
+        "allOf": [{"type": "object", "additionalProperties": {"type": "integer"}}],
+    }
+    res_add = validate_json_schema(
+        add_props_all_of,
+        {"a": "1", "b": "2"},
+        coerce=True,
+        strip_unknown=True,
+    )
+    assert res_add["ok"] is True
+    assert res_add["data"] == {"a": 1, "b": 2}
+
+    add_props_any_of = {
+        "type": "object",
+        "anyOf": [{"type": "object", "additionalProperties": {"type": "integer"}}],
+    }
+    res_add_any = validate_json_schema(
+        add_props_any_of,
+        {"a": "1", "b": "2"},
+        coerce=True,
+        strip_unknown=True,
+    )
+    assert res_add_any["ok"] is True
+    assert res_add_any["data"] == {"a": 1, "b": 2}
+
+    # P1 #5: minProperties/maxProperties inside combinator branch ignore outer preserved keys
+    min_branch_schema = {
+        "type": "object",
+        "properties": {"extra": {"type": "integer"}},
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "minProperties": 2,
+            }
+        ],
+    }
+    res_min_branch = validate_json_schema(min_branch_schema, {"x": 1, "extra": 2}, strip_unknown=True)
+    assert res_min_branch["ok"] is False
+
+    max_branch_schema = {
+        "type": "object",
+        "properties": {"extra": {"type": "integer"}},
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "maxProperties": 1,
+            }
+        ],
+    }
+    res_max_branch = validate_json_schema(max_branch_schema, {"x": 1, "extra": 2}, strip_unknown=True)
+    assert res_max_branch["ok"] is True
+    assert res_max_branch["data"] == {"x": 1, "extra": 2}
+
+    # P1 #6: large integer multipleOf does not hit default 28-digit Decimal DivisionImpossible
+    big_ok = validate_json_schema({"type": "integer", "multipleOf": 1}, 10**30)
+    assert big_ok["ok"] is True
+    assert big_ok["data"] == 10**30
+
+    big_even_ok = validate_json_schema({"type": "number", "multipleOf": 2.0}, 10**30)
+    assert big_even_ok["ok"] is True
+
+    big_odd_bad = validate_json_schema({"type": "number", "multipleOf": 2.0}, (10**30) + 1)
+    assert big_odd_bad["ok"] is False
+    assert big_odd_bad["error"]["details"]["issues"][0]["code"] == "MULTIPLE_OF"
+
+    big_half_ok = validate_json_schema({"type": "number", "multipleOf": 0.5}, 10**30)
+    assert big_half_ok["ok"] is True
+
+    assert validate_json_schema({"type": "number", "multipleOf": 0.1}, 0.3)["ok"] is True
+    assert validate_json_schema({"type": "number", "multipleOf": 0.5}, 1.2)["ok"] is False

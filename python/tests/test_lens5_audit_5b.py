@@ -627,6 +627,8 @@ def test_quality_gates_large_int_bounds_preserved_exact() -> None:
 
 
 def test_reasoning_get_engine_cache_keyed_by_checkpoint_and_device() -> None:
+    from pathlib import Path
+
     created: list[tuple[str | None, str]] = []
 
     fake_mod = types.ModuleType("pre_reasoning")
@@ -636,18 +638,49 @@ def test_reasoning_get_engine_cache_keyed_by_checkpoint_and_device() -> None:
         return {"ckpt": checkpoint_path, "device": device}
 
     fake_mod.get_engine = _fake_loader
-    reasoning._engine_cache.clear()
-    with patch.dict(sys.modules, {"pre_reasoning": fake_mod}):
+    expected_a = str(Path("a").resolve())
+    expected_b = str(Path("b").resolve())
+    with patch.dict(reasoning._engine_cache, {}, clear=True), patch.dict(
+        sys.modules, {"pre_reasoning": fake_mod}
+    ):
         eng_a = reasoning.get_engine("a", device="cpu")
         eng_b = reasoning.get_engine("b", device="cpu")
         eng_a_again = reasoning.get_engine("a", device="cpu")
         eng_a_cuda = reasoning.get_engine("a", device="cuda")
 
-    assert eng_a["ckpt"] == "a"
-    assert eng_b["ckpt"] == "b"
+    assert eng_a["ckpt"] == expected_a
+    assert eng_b["ckpt"] == expected_b
     assert eng_a_again is eng_a
     assert eng_a_cuda is not eng_a
     assert len(created) == 3
+
+
+def test_reasoning_relative_checkpoint_paths_isolated_across_cwds(tmp_path, monkeypatch) -> None:
+    created: list[tuple[str | None, str]] = []
+    fake_mod = types.ModuleType("pre_reasoning")
+
+    def _fake_loader(checkpoint_path=None, device="auto"):
+        created.append((checkpoint_path, device))
+        return {"ckpt": checkpoint_path, "device": device}
+
+    fake_mod.get_engine = _fake_loader
+    dir1 = tmp_path / "dir1"
+    dir2 = tmp_path / "dir2"
+    dir1.mkdir()
+    dir2.mkdir()
+    sentinel = object()
+
+    with patch.dict(reasoning._engine_cache, {("__sentinel__", "cpu"): sentinel}, clear=True), patch.dict(
+        sys.modules, {"pre_reasoning": fake_mod}
+    ):
+        monkeypatch.chdir(dir1)
+        eng_1 = reasoning.get_engine("model.pt", device="cpu")
+        monkeypatch.chdir(dir2)
+        eng_2 = reasoning.get_engine("model.pt", device="cpu")
+        assert eng_1 is not eng_2
+        assert eng_1["ckpt"] == str((dir1 / "model.pt").resolve())
+        assert eng_2["ckpt"] == str((dir2 / "model.pt").resolve())
+        assert len(created) == 2
 
 
 # ── 6. swarm/{db_bridge,architect,director}.py ───────────────────────────────
@@ -857,3 +890,322 @@ def test_swarm_director_sole_persistence_owner_and_test_mode_no_commit() -> None
             assert asyncio.run(director.run_swarm_lifecycle("goal", test_mode=False)) is True
             assert mock_commit.call_count == 1
             assert mock_draft.call_args.kwargs.get("commit") is False
+
+
+# ── 7. R02 Regression Tests (Batch 5B: raw_rag, decide, architect, director) ─
+
+
+def test_raw_rag_r02_stable_turn_ids_unified_reservation_and_sidecar_provenance() -> None:
+    index = raw_rag.create_raw_rag_index(offline=True, isolate_phases=False, window_tokens=128, overlap_tokens=16)
+    index.add_turns(["raw zero", "raw one", {"turn_id": "rec_1", "content": "RawTurnSentinel_KeepMe"}])
+
+    # Auto turn IDs are stamped stably onto turns and never renumber onto tombstoned IDs
+    assert index._serialized_turns[0]["turn_id"] == "turn_0"
+    assert index._serialized_turns[1]["turn_id"] == "turn_1"
+
+    # Unified ID reservation rejects explicit sidecar ADD colliding with raw turn_id ("rec_1" or "turn_0")
+    with pytest.raises(ValueError, match="Duplicate sidecar record id"):
+        index.apply_write_proposal({"action": "ADD", "id": "rec_1", "text": "colliding sidecar"})
+    with pytest.raises(ValueError, match="Duplicate sidecar record id"):
+        index.apply_write_proposal({"action": "ADD", "id": "turn_0", "text": "colliding raw auto id"})
+
+    # Auto-assigned sidecar skips "rec_1" because raw turn already owns it
+    index.apply_write_proposal({"action": "ADD", "text": "auto sidecar note"})
+    assert index._sidecar_records[0]["id"] == "rec_2"
+
+    # Even if a colliding sidecar record is injected alongside a raw turn sharing id "rec_1",
+    # erasing the sidecar removes ONLY the sidecar turn and leaves the raw turn intact.
+    index._raw_turns.append({"turn_id": "rec_1", "date": "unknown", "speaker": "MemoryNote", "content": "SidecarOnlySecret"})
+    index._turn_is_sidecar.append(True)
+    index._sidecar_records.append({"id": "rec_1", "text": "SidecarOnlySecret", "supersedes_id": None})
+    chunked = raw_rag.chunk_conversation_windows(
+        index._raw_turns,
+        window_tokens=index.window_tokens,
+        overlap_tokens=index.overlap_tokens,
+        isolate_phases=index.isolate_phases,
+        id_prefix=index.id_prefix,
+    )
+    index._serialized_turns = chunked["serialized_turns"]
+    index._turn_token_spans = chunked["turn_token_spans"]
+    index._windows = chunked["windows"]
+    index._embed_missing_windows()
+
+    norm = index.apply_write_proposal(
+        {"action": "DELETE", "target_id": "rec_1"},
+        explicit_compliance_erase=True,
+    )
+    assert norm["action"] == "COMPLIANCE_TOMBSTONE"
+    assert all("SidecarOnlySecret" not in str(t) for t in index._raw_turns)
+    assert any("RawTurnSentinel_KeepMe" in str(t) for t in index._raw_turns)
+    res = index.retrieve("RawTurnSentinel_KeepMe")
+    assert "RawTurnSentinel_KeepMe" in res["context_text"]
+
+
+def test_raw_rag_r02_erasure_redacts_mutation_log_and_preserves_audit_metadata() -> None:
+    index = raw_rag.create_raw_rag_index(offline=True)
+    index.apply_write_proposal({"action": "ADD", "id": "sec_1", "text": "TopSecretErasable_777"})
+    # Duplicate proposal creates a NONE entry referencing sec_1
+    dup = index.apply_write_proposal({"action": "ADD", "text": "TopSecretErasable_777"})
+    assert dup["reason"] == "NOOP_IDENTICAL_TEXT"
+    index.apply_write_proposal({"action": "ADD", "id": "pub_1", "text": "PublicNote_888"})
+
+    erased = index.apply_write_proposal(
+        {"action": "DELETE", "target_id": "sec_1"},
+        explicit_compliance_erase=True,
+    )
+    assert erased["action"] == "COMPLIANCE_TOMBSTONE"
+    assert all("TopSecretErasable_777" not in str(m) for m in index._mutation_log)
+    # Audit metadata retained
+    sec_entries = [m for m in index._mutation_log if m.get("record_id") == "sec_1" or m.get("target_id") == "sec_1"]
+    assert len(sec_entries) >= 3
+    assert any(m.get("redacted") is True and m.get("action") == "ADD" and m.get("text") == "" for m in sec_entries)
+    assert any(m.get("action") == "COMPLIANCE_TOMBSTONE" for m in sec_entries)
+    # Unrelated record remains intact
+    assert any(m.get("record_id") == "pub_1" and m.get("text") == "PublicNote_888" for m in index._mutation_log)
+
+
+def test_raw_rag_r02_falsy_id_zero_parity_between_audit_and_index() -> None:
+    decisions = [
+        {"action": "ADD", "new_id": 0, "text": "ZeroIdFact_42"},
+        {"action": "DELETE", "target_id": 0},
+    ]
+    report = raw_rag.audit_mutation_stream(decisions, explicit_compliance_erase=True)
+    assert report["effective_mutation_count"] == 1
+    assert report["noop_or_malformed_mutation_count"] == 0
+
+    index = raw_rag.create_raw_rag_index(offline=True)
+    add_res = index.apply_write_proposal(decisions[0], explicit_compliance_erase=True)
+    assert add_res["action"] == "ADD"
+    assert index._sidecar_records[0]["id"] == "0"
+    del_res = index.apply_write_proposal(decisions[1], explicit_compliance_erase=True)
+    assert del_res["action"] == "COMPLIANCE_TOMBSTONE"
+    assert del_res["effective_write"] is True
+    assert all("ZeroIdFact_42" not in str(m) for m in index._mutation_log)
+
+
+def test_raw_rag_r02_boundary_window_clips_turn_to_original_window_bounds() -> None:
+    index = raw_rag.create_raw_rag_index(
+        offline=True,
+        isolate_phases=False,
+        window_tokens=40,
+        overlap_tokens=8,
+    )
+    long_phase1 = " ".join(f"w{i}" for i in range(180))
+    index.add_turns(
+        [
+            {"turn_id": "p1", "phase": 1, "timestamp": 1000.0, "content": long_phase1},
+            {"turn_id": "p2", "phase": 2, "timestamp": 2000.0, "content": "FutureLeak_999 tail content"},
+        ]
+    )
+    # Find the boundary window overlapping both p1 and p2
+    boundary_wins = [w for w in index._windows if set(w["turn_indices"]) == {0, 1}]
+    assert boundary_wins, "expected a multi-turn boundary window"
+    bw = boundary_wins[0]
+    p1_span = index._turn_token_spans[0]
+    expected_p1_tokens = min(bw["end_token"], p1_span[1]) - max(bw["start_token"], p1_span[0])
+    assert expected_p1_tokens < 40
+
+    res = index.retrieve("w175", max_phase=1, turn_expansion=False)
+    assert "FutureLeak_999" not in res["context_text"]
+    matched_bw = [w for w in res["selected_windows"] if w["window_id"] == bw["window_id"]]
+    assert matched_bw
+    assert matched_bw[0]["token_count"] == expected_p1_tokens
+    assert raw_rag.estimate_token_count(matched_bw[0]["text"]) == expected_p1_tokens
+
+
+def test_decide_r02_mock_llm_key_and_no_caching_transient_fallback() -> None:
+    decider = decide_mod.System1Decider(max_cache_size=8)
+    with patch.dict("os.environ", {"MOCK_LLM": "1", "CI": "", "MOCK_LLM_FORCE_DETERMINISTIC": ""}, clear=False):
+        k_mock = decider._make_key("doc", "q?", ("YES", "NO"), {"http_post": None})
+        res_mock = decider.decide("doc", "q?")
+        assert res_mock["mode"] == "deterministic_fallback"
+        assert k_mock in decider._cache
+
+    with patch.dict("os.environ", {"MOCK_LLM": "0", "CI": "", "MOCK_LLM_FORCE_DETERMINISTIC": ""}, clear=False):
+        k_live = decider._make_key("doc", "q?", ("YES", "NO"), {"http_post": None})
+        assert k_mock != k_live
+
+    # Transient failure on a live call must NOT be cached under the live key
+    attempts = {"count": 0}
+
+    def _flaky_post(_url, _payload, _timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ConnectionError("transient blip")
+        return {
+            "choices": [
+                {
+                    "message": {"content": "YES"},
+                    "logprobs": {"content": [{"top_logprobs": [{"token": "YES", "logprob": -0.01}]}]},
+                }
+            ]
+        }
+
+    live_decider = decide_mod.System1Decider(max_cache_size=8, http_post=_flaky_post)
+    with patch.dict("os.environ", {"MOCK_LLM": "0", "CI": "", "MOCK_LLM_FORCE_DETERMINISTIC": ""}, clear=False):
+        r1 = live_decider.decide("doc", "q?")
+        assert r1["mode"] == "deterministic_fallback"
+        assert len(live_decider._cache) == 0
+
+        r2 = live_decider.decide("doc", "q?")
+        assert r2["mode"] == "logprobs"
+        assert r2["cached"] is False
+        assert attempts["count"] == 2
+
+        r3 = live_decider.decide("doc", "q?")
+        assert r3["cached"] is True
+        assert attempts["count"] == 2
+
+
+def test_swarm_architect_r02_wrong_shape_json_retries_and_commit_failure_propagates() -> None:
+    with patch.dict(sys.modules, _make_swarm_optional_stubs()):
+        architect = importlib.import_module("krusch_toolkit.swarm.architect")
+        importlib.reload(architect)
+        from krusch_toolkit.swarm.blueprint_schema import ContextualConstraint
+
+        valid_bp = {
+            "task_goal": "Goal",
+            "phase_graph": [{"phase_order": 0, "phase_name": "p1", "components": []}],
+            "global_constraints": [],
+        }
+        responses = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="call_list",
+                                    function=SimpleNamespace(arguments="[{}]"),
+                                )
+                            ],
+                        )
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            role="assistant",
+                            content="[{}]",
+                            tool_calls=None,
+                        )
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="call_ok",
+                                    function=SimpleNamespace(arguments=json.dumps(valid_bp)),
+                                )
+                            ],
+                        )
+                    )
+                ]
+            ),
+        ]
+
+        class _SeqClient:
+            def __init__(self, **_kwargs):
+                self._i = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **_kwargs):
+                out = responses[self._i]
+                self._i += 1
+                return out
+
+            async def close(self):
+                return None
+
+        with patch.object(architect, "AsyncOpenAI", _SeqClient), patch.object(
+            architect.psdd_engine, "evaluate_blueprint", return_value={"status": "SAFE"}
+        ), patch.object(architect.db_bridge, "commit_blueprint", return_value=True):
+            bp = asyncio.run(
+                architect.draft_architecture(
+                    "Goal",
+                    [ContextualConstraint(source_persona="sec", rule="no leaks")],
+                    {"api_url": "http://example.invalid/v1"},
+                    max_retries=3,
+                    commit=False,
+                )
+            )
+            assert bp is not None
+
+        # commit=True returning False must propagate failure (return None)
+        class _AlwaysOkClient:
+            def __init__(self, **_kwargs):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **_kwargs):
+                return responses[2]
+
+            async def close(self):
+                return None
+
+        with patch.object(architect, "AsyncOpenAI", _AlwaysOkClient), patch.object(
+            architect.psdd_engine, "evaluate_blueprint", return_value={"status": "SAFE"}
+        ), patch.object(architect.db_bridge, "commit_blueprint", return_value=False) as mock_commit:
+            failed = asyncio.run(
+                architect.draft_architecture(
+                    "Goal",
+                    [ContextualConstraint(source_persona="sec", rule="no leaks")],
+                    {"api_url": "http://example.invalid/v1"},
+                    commit=True,
+                )
+            )
+            assert mock_commit.call_count == 1
+            assert failed is None
+
+
+def test_swarm_director_r02_env_precedence_and_test_mode_skips_init_db() -> None:
+    with patch.dict(sys.modules, _make_swarm_optional_stubs()):
+        architect = importlib.import_module("krusch_toolkit.swarm.architect")
+        director = importlib.import_module("krusch_toolkit.swarm.director")
+        importlib.reload(architect)
+        importlib.reload(director)
+        from krusch_toolkit.swarm.blueprint_schema import BlueprintState
+
+        fake_bp = BlueprintState(task_goal="goal", phase_graph=[], global_constraints=[])
+
+        with patch.dict(
+            "os.environ",
+            {"OLLAMA_OPENAI_URL": "http://env-host:11434/v1/chat/completions", "AGENT_API_KEY": "env-key-1"},
+            clear=False,
+        ), patch.object(director, "load_project_config", return_value={}), patch.object(
+            director.db_bridge, "init_db"
+        ) as mock_init_db, patch.object(
+            director, "generate_constraints", new=AsyncMock(return_value=[])
+        ), patch.object(
+            director, "draft_architecture", new=AsyncMock(return_value=fake_bp)
+        ) as mock_draft, patch.object(
+            director.db_bridge, "commit_blueprint", return_value=True
+        ) as mock_commit:
+            assert asyncio.run(director.run_swarm_lifecycle("goal", test_mode=True)) is True
+            assert mock_init_db.call_count == 0
+            assert mock_commit.call_count == 0
+            llm_cfg = mock_draft.call_args.args[2]
+            assert llm_cfg["agent_base_url"] == "http://env-host:11434/v1"
+            assert llm_cfg["agent_api_key"] == "env-key-1"
+
+            # Explicit config overrides env vars
+            with patch.object(
+                director,
+                "load_project_config",
+                return_value={"ai_api_url": "http://cfg-host:9999/v1/chat/completions", "ai_api_key": "cfg-key"},
+            ):
+                assert asyncio.run(director.run_swarm_lifecycle("goal", test_mode=False)) is True
+                assert mock_init_db.call_count == 1
+                assert mock_commit.call_count == 1
+                cfg_llm = mock_draft.call_args.args[2]
+                assert cfg_llm["agent_base_url"] == "http://cfg-host:9999/v1"
+                assert cfg_llm["agent_api_key"] == "cfg-key"

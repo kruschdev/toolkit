@@ -905,6 +905,16 @@ class System1Decider:
         self.default_kwargs = default_kwargs
         self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 
+    def _is_effective_fallback(self, merged: Dict[str, Any]) -> bool:
+        raw_fallback = bool(merged.get("fallback", False))
+        mock_llm_active = bool(merged.get("http_post") is None and os.environ.get("MOCK_LLM") == "1")
+        return bool(
+            raw_fallback
+            or os.environ.get("MOCK_LLM_FORCE_DETERMINISTIC") == "1"
+            or (merged.get("http_post") is None and os.environ.get("CI") == "true")
+            or mock_llm_active
+        )
+
     def _make_key(self, state: Any, question: str, choices: Sequence[str], merged: Dict[str, Any]) -> str:
         raw_provider = merged.get("provider")
         raw_endpoint = merged.get("endpoint")
@@ -921,11 +931,8 @@ class System1Decider:
             resolved_endpoint = raw_endpoint or os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
             resolved_model = merged.get("model") or os.environ.get("OLLAMA_FAST_MODEL", "qwen2.5-coder:7b")
         raw_fallback = bool(merged.get("fallback", False))
-        effective_fallback = bool(
-            raw_fallback
-            or os.environ.get("MOCK_LLM_FORCE_DETERMINISTIC") == "1"
-            or (merged.get("http_post") is None and os.environ.get("CI") == "true")
-        )
+        mock_llm_active = bool(merged.get("http_post") is None and os.environ.get("MOCK_LLM") == "1")
+        effective_fallback = self._is_effective_fallback(merged)
         raw = _safe_serialize_state(
             {
                 "state": state,
@@ -935,6 +942,7 @@ class System1Decider:
                 "model": resolved_model,
                 "endpoint": resolved_endpoint,
                 "fallback": raw_fallback,
+                "mock_llm": mock_llm_active,
                 "effective_fallback": effective_fallback,
             },
             {},
@@ -951,6 +959,7 @@ class System1Decider:
         merged = {**self.default_kwargs, **kwargs}
         default_choices = merged.pop("choices", ("YES", "NO"))
         resolved_choices = default_choices if choices is None else choices
+        effective_fallback = self._is_effective_fallback(merged)
         key = self._make_key(state, question, resolved_choices, merged)
         if self.max_cache_size > 0 and key in self._cache:
             self._cache.move_to_end(key)
@@ -960,7 +969,8 @@ class System1Decider:
             return hit
 
         res = decide(state=state, question=question, choices=resolved_choices, **merged)
-        if self.max_cache_size > 0:
+        is_transient_fallback = res.get("mode") == "deterministic_fallback" and not effective_fallback
+        if self.max_cache_size > 0 and not is_transient_fallback:
             if key in self._cache:
                 self._cache.pop(key, None)
             elif len(self._cache) >= self.max_cache_size:

@@ -136,16 +136,17 @@ async def draft_architecture(
                             json_str = match.group(1)
 
                         parsed = json.loads(json_str)
-                        if "arguments" in parsed:
-                            args = parsed["arguments"]
-                            if isinstance(args, str):
-                                args = json.loads(args)
-                        elif "phase_graph" in parsed:
-                            args = parsed
+                        if isinstance(parsed, dict):
+                            if "arguments" in parsed:
+                                args = parsed["arguments"]
+                                if isinstance(args, str):
+                                    args = json.loads(args)
+                            elif "phase_graph" in parsed:
+                                args = parsed
                     except Exception as e:
                         logger.warning(f"[Architect] Attempted to parse raw text as tool call but failed: {e}")
 
-                if args:
+                if isinstance(args, dict) and args:
                     try:
                         # Re-inject constraints since they are globally mandated upstream
                         args['global_constraints'] = [c.model_dump() for c in constraints]
@@ -167,7 +168,10 @@ async def draft_architecture(
                         if commit:
                             task_id_hash = hashlib.sha256(goal.encode("utf-8")).hexdigest()[:8]
                             blueprint_json = blueprint.model_dump_json()
-                            db_bridge.commit_blueprint(f"task_{task_id_hash}", blueprint_json)
+                            committed = db_bridge.commit_blueprint(f"task_{task_id_hash}", blueprint_json)
+                            if not committed:
+                                logger.error(f"[Architect] Failed to commit verified blueprint task_{task_id_hash}.")
+                                return None
 
                         return blueprint
                     else:
