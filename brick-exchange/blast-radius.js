@@ -204,6 +204,8 @@ function parseFileSymbolsAndImports(source, relPath) {
         exportsSet.add('default');
     }
 
+    const namedReExports = [];
+
     // Named export lists: `export { a, b as c }` or `export { a } from './x.js'`
     for (const m of cleaned.matchAll(
         /\bexport\s*\{([^}]+)\}(?:\s*from\s*['"]([^'"]+)['"])?/g
@@ -219,7 +221,16 @@ function parseFileSymbolsAndImports(source, relPath) {
             const exportedAs = (segments[1] || segments[0]).trim();
             if (exportedAs === 'default') hasDefaultExport = true;
             if (exportedAs) exportsSet.add(exportedAs);
-            if (reExportSpec && localName) importedFromReExport.push(localName);
+            if (reExportSpec && localName) {
+                importedFromReExport.push(localName);
+                if (exportedAs) {
+                    namedReExports.push({
+                        exportedName: exportedAs,
+                        localName,
+                        specifier: reExportSpec.trim()
+                    });
+                }
+            }
         }
         if (reExportSpec) {
             imports.push({ specifier: reExportSpec, importedNames: importedFromReExport });
@@ -278,6 +289,7 @@ function parseFileSymbolsAndImports(source, relPath) {
     return {
         exports: [...exportsSet].sort(),
         hasDefaultExport,
+        namedReExports,
         starReExports,
         imports
     };
@@ -414,10 +426,12 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
     }
 
     const repoFileSet = new Set(fileContents.keys());
-    /** @type {Record<string, { exports: string[], hasDefaultExport: boolean }>} */
+    /** @type {Record<string, { exports: string[], hasDefaultExport: boolean, ambiguousExports?: string[] }>} */
     const symbolsByFile = {};
     /** @type {Map<string, string[]>} */
     const starReExportsByFile = new Map();
+    /** @type {Map<string, Map<string, Array<{ localName: string, specifier: string, targetFile: string | null }>>>} */
+    const namedReExportsByFile = new Map();
     /** @type {Array<{ from: string, to: string, importedNames: string[] }>} */
     const edges = [];
     const seenEdgeKey = new Set();
@@ -428,6 +442,22 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             exports: parsed.exports,
             hasDefaultExport: parsed.hasDefaultExport
         };
+
+        const namedReExports = parsed.namedReExports || [];
+        if (namedReExports.length > 0) {
+            /** @type {Map<string, Array<{ localName: string, specifier: string, targetFile: string | null }>>} */
+            const reMap = new Map();
+            for (const nr of namedReExports) {
+                const targetFile = resolveRelativeImportTarget(relPath, nr.specifier, repoFileSet);
+                let list = reMap.get(nr.exportedName);
+                if (!list) {
+                    list = [];
+                    reMap.set(nr.exportedName, list);
+                }
+                list.push({ localName: nr.localName, specifier: nr.specifier, targetFile });
+            }
+            namedReExportsByFile.set(relPath, reMap);
+        }
 
         const resolvedStars = [];
         for (const starSpec of parsed.starReExports || []) {
@@ -460,28 +490,69 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
     }
 
-    // Resolve transitive `export * from` symbol bindings (cycle-guarded; `default` excluded per ESM spec;
-    // conflicting bindings from multiple star-exported origins become ambiguous unless disambiguated directly).
+    // Resolve transitive `export * from` and named re-export symbol bindings (cycle-guarded and
+    // memoized for acyclic subgraphs; `default` excluded per ESM spec for star re-exports; conflicting
+    // bindings from distinct canonical `(originFile, originSymbol)` origins become ambiguous unless
+    // disambiguated directly).
+    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string>, hitCycle: boolean }>} */
+    const resolvedMemo = new Map();
+
     const resolveTransitiveExportBindings = (filePath, visiting = new Set()) => {
         if (visiting.has(filePath)) {
-            return { bindings: new Map(), ambiguous: new Set() };
+            return { bindings: new Map(), ambiguous: new Set(), hitCycle: true };
+        }
+        const cached = resolvedMemo.get(filePath);
+        if (cached) {
+            return cached;
         }
         const nextVisiting = new Set(visiting);
         nextVisiting.add(filePath);
 
         const direct = symbolsByFile[filePath]?.exports || [];
         const directSet = new Set(direct);
+        const namedReExportMap = namedReExportsByFile.get(filePath);
         /** @type {Map<string, Set<string>>} */
         const bindings = new Map();
         /** @type {Set<string>} */
         const ambiguous = new Set();
+        let hitCycle = false;
 
         for (const sym of direct) {
-            bindings.set(sym, new Set([`${filePath}::${sym}`]));
+            const reEntries = namedReExportMap?.get(sym);
+            if (!reEntries || reEntries.length === 0) {
+                bindings.set(sym, new Set([`${filePath}::${sym}`]));
+                continue;
+            }
+            const origins = new Set();
+            let isAmb = false;
+            for (const entry of reEntries) {
+                if (entry.targetFile) {
+                    const sub = resolveTransitiveExportBindings(entry.targetFile, nextVisiting);
+                    if (sub.hitCycle) hitCycle = true;
+                    if (sub.ambiguous.has(entry.localName)) {
+                        isAmb = true;
+                        break;
+                    }
+                    const subOrigins = sub.bindings.get(entry.localName);
+                    if (subOrigins && subOrigins.size > 0) {
+                        for (const o of subOrigins) origins.add(o);
+                    } else {
+                        origins.add(`${entry.targetFile}::${entry.localName}`);
+                    }
+                } else {
+                    origins.add(`external:${entry.specifier}::${entry.localName}`);
+                }
+            }
+            if (isAmb || origins.size > 1) {
+                ambiguous.add(sym);
+            } else if (origins.size === 1) {
+                bindings.set(sym, origins);
+            }
         }
 
         for (const starTarget of starReExportsByFile.get(filePath) || []) {
             const sub = resolveTransitiveExportBindings(starTarget, nextVisiting);
+            if (sub.hitCycle) hitCycle = true;
             for (const ambSym of sub.ambiguous) {
                 if (ambSym === 'default' || directSet.has(ambSym)) continue;
                 ambiguous.add(ambSym);
@@ -504,7 +575,11 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             }
         }
 
-        return { bindings, ambiguous };
+        const result = { bindings, ambiguous, hitCycle };
+        if (!hitCycle) {
+            resolvedMemo.set(filePath, result);
+        }
+        return result;
     };
 
     const resolvedStarExports = new Map();

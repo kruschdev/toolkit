@@ -962,3 +962,170 @@ test('R02 #15 polyglot-audit: Rust lifetime annotations do not swallow subsequen
         'should strip comment after Rust lifetime and escaped char literal'
     );
 });
+
+// ============================================================================
+// R03 Lens 4 Regression Tests
+// ============================================================================
+
+test('R03 #1 krusch-lego keygen --force: rolls back private key if public key rename throws EBUSY and cleans backups on success', async () => {
+    await withTempDirAsync(async (dir) => {
+        const keyDir = path.join(dir, 'keys');
+        const initRes = await runCli(['keygen', '--out', keyDir, '--json'], { stdout: () => {}, stderr: () => {} });
+        assert.equal(initRes.exitCode, 0);
+        const privPath = path.join(keyDir, 'brick-signing.key.pem');
+        const pubPath = path.join(keyDir, 'brick-signing.pub.pem');
+        const origPriv = fs.readFileSync(privPath, 'utf8');
+        const origPub = fs.readFileSync(pubPath, 'utf8');
+
+        const origRename = fs.renameSync;
+        let renameCount = 0;
+        fs.renameSync = function patchedRename(oldPath, newPath) {
+            renameCount += 1;
+            if (newPath === pubPath) {
+                const err = new Error('Resource busy or locked');
+                err.code = 'EBUSY';
+                throw err;
+            }
+            return origRename.call(this, oldPath, newPath);
+        };
+
+        try {
+            const failRes = await runCli(['keygen', '--out', keyDir, '--force', '--json'], {
+                stdout: () => {},
+                stderr: () => {}
+            });
+            assert.equal(failRes.exitCode, 1);
+            assert.equal(failRes.payload.error.code, 'IO_ERROR');
+            assert.equal(renameCount, 3); // privTmp->priv, pubTmp->pub (EBUSY), privBak->priv (rollback)
+            // Both keys stay matched and intact
+            assert.equal(fs.readFileSync(privPath, 'utf8'), origPriv);
+            assert.equal(fs.readFileSync(pubPath, 'utf8'), origPub);
+            // No leftover .tmp or .bak files
+            assert.deepEqual(fs.readdirSync(keyDir).sort(), ['brick-signing.key.pem', 'brick-signing.pub.pem']);
+        } finally {
+            fs.renameSync = origRename;
+        }
+
+        // Subsequent successful --force replaces both keys and leaves no backup file behind
+        const okRes = await runCli(['keygen', '--out', keyDir, '--force', '--json'], {
+            stdout: () => {},
+            stderr: () => {}
+        });
+        assert.equal(okRes.exitCode, 0);
+        assert.notEqual(fs.readFileSync(privPath, 'utf8'), origPriv);
+        assert.notEqual(fs.readFileSync(pubPath, 'utf8'), origPub);
+        assert.deepEqual(fs.readdirSync(keyDir).sort(), ['brick-signing.key.pem', 'brick-signing.pub.pem']);
+    });
+});
+
+test('R03 #2 blast-radius: named re-exports from same canonical origin are not falsely ambiguous when star-exported together', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'shared.js'), 'export const x = 1;\nexport const y = 2;\n');
+        fs.writeFileSync(path.join(dir, 'shared2.js'), 'export const z = 3;\n');
+        fs.writeFileSync(
+            path.join(dir, 'a.js'),
+            "export { x } from './shared.js';\nexport { y as aliased } from './shared.js';\nexport { z as conflict } from './shared.js';\n"
+        );
+        fs.writeFileSync(
+            path.join(dir, 'b.js'),
+            "export { x } from './shared.js';\nexport { y as aliased } from './shared.js';\nexport { z as conflict } from './shared2.js';\n"
+        );
+        fs.writeFileSync(path.join(dir, 'barrel.js'), "export * from './a.js';\nexport * from './b.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        const barrelSym = graph.symbolsByFile['barrel.js'];
+        assert.ok(barrelSym.exports.includes('x'));
+        assert.ok(barrelSym.exports.includes('aliased'));
+        assert.deepEqual(barrelSym.ambiguousExports, ['conflict']);
+        assert.equal(barrelSym.exports.includes('conflict'), false);
+    });
+});
+
+test('R03 #3 blast-radius: 20 cumulative star-export barrels complete quickly via memoization', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'b0.js'), 'export const s0 = 0;\n');
+        fs.writeFileSync(path.join(dir, 'b1.js'), "export const s1 = 1;\nexport * from './b0.js';\n");
+        for (let i = 2; i <= 20; i += 1) {
+            fs.writeFileSync(
+                path.join(dir, `b${i}.js`),
+                `export const s${i} = ${i};\nexport * from './b${i - 1}.js';\nexport * from './b${i - 2}.js';\n`
+            );
+        }
+
+        const start = performance.now();
+        const graph = extractRepoAstGraph(dir);
+        const elapsedMs = performance.now() - start;
+
+        assert.ok(elapsedMs < 2000, `20 cumulative barrels should resolve fast, took ${elapsedMs.toFixed(1)}ms`);
+        const topSym = graph.symbolsByFile['b20.js'];
+        assert.equal(topSym.ambiguousExports, undefined);
+        for (let i = 0; i <= 20; i += 1) {
+            assert.ok(topSym.exports.includes(`s${i}`), `b20.js should export s${i}`);
+        }
+    });
+});
+
+test('R03 #4 & #5 types: ast externalEdges and brick-exchange ambiguousExports pass strict tsc', () => {
+    withTempDir((dir) => {
+        const probe = path.join(dir, 'r03-types-check.ts');
+        fs.writeFileSync(
+            probe,
+            [
+                `import { scanDirectoryImportGraph, findRuntimeCycleGroups, evaluateImportRatchet, type ScannedImportGraph } from '${path.resolve('types/ast.d.ts').replace(/\.d\.ts$/, '')}';`,
+                `import { extractRepoAstGraph } from '${path.resolve('types/brick-exchange.d.ts').replace(/\.d\.ts$/, '')}';`,
+                `const scanned: ScannedImportGraph = scanDirectoryImportGraph({ rootDir: '.' });`,
+                `const ext: Set<string> = scanned.externalEdges;`,
+                `const extRo: ReadonlySet<string> = ext;`,
+                `const cycles1 = findRuntimeCycleGroups(scanned.graph, { externalEdges: ext });`,
+                `const cycles2 = findRuntimeCycleGroups(scanned.graph, { externalEdges: extRo });`,
+                `const report = evaluateImportRatchet({ graph: scanned.graph, externalEdges: extRo });`,
+                `const astGraph = extractRepoAstGraph('.');`,
+                `const amb: string[] | undefined = astGraph.symbolsByFile['barrel.js']?.ambiguousExports;`,
+                `void [cycles1, cycles2, report, amb];`
+            ].join('\n')
+        );
+        const tscBin = path.resolve('node_modules/.bin/tsc');
+        execFileSync(
+            tscBin,
+            ['--noEmit', '--strict', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', '--target', 'ES2022', '--skipLibCheck', probe],
+            { stdio: 'pipe' }
+        );
+    });
+});
+
+test('R03 #6 catalog: backtick inside regex literal does not swallow subsequent require(@krusch/toolkit/pg)', () => {
+    const res = scoreLegoBrickCoverage([
+        {
+            filePath: 'src/re.js',
+            code: [
+                'const re = /`/g;',
+                "const db = require('@krusch/toolkit/pg');",
+                'module.exports = { re, db };'
+            ].join('\n')
+        }
+    ]);
+    assert.ok(res.data.sealedBrickIds.includes('pg'), `expected pg in ${JSON.stringify(res.data.sealedBrickIds)}`);
+    assert.equal(res.data.sealedTouchpoints, 1);
+
+    // A require inside a regex literal body must NOT be counted as a real import
+    const fakeRegex = scoreLegoBrickCoverage([
+        {
+            filePath: 'src/fake.js',
+            code: "const re = /require('@krusch\\/toolkit\\/pg')/g;\nmodule.exports = re;\n"
+        }
+    ]);
+    assert.equal(fakeRegex.data.sealedTouchpoints, 0);
+    assert.deepEqual(fakeRegex.data.sealedBrickIds, []);
+});
+
+test('R03 #7 catalog: generated cloudflare-worker GET /api/items unwraps key?.name ?? key', () => {
+    const workerBp = getArchetype('cloudflare-worker');
+    assert.ok(workerBp);
+    const rendered = workerBp.renderFiles({ projectName: 'kv-unwrap-demo', port: 8787 });
+    const workerSource = Array.isArray(rendered)
+        ? rendered.find((f) => f.path.endsWith('src/worker.js'))?.content
+        : rendered['src/worker.js'];
+    assert.ok(typeof workerSource === 'string' && workerSource.length > 0);
+    assert.ok(workerSource.includes('store.get(key?.name ?? key)'));
+    assert.equal(workerSource.includes('store.get(key)'), false);
+});

@@ -41,6 +41,7 @@ export interface ImportRatchetBaseline {
 export interface EvaluateImportRatchetInput {
     graph: DependencyGraphInput;
     relativeEdges?: ReadonlySet<string> | ReadonlyArray<string>;
+    externalEdges?: Set<string> | ReadonlySet<string> | ReadonlyArray<string>;
     rules?: ReadonlyArray<ImportLayerRule>;
     baseline?: ImportRatchetBaseline;
     includeSelfLoops?: boolean;
@@ -67,6 +68,7 @@ export interface ScanDirectoryImportGraphOptions {
 export interface ScannedImportGraph {
     graph: Map<string, string[]>;
     relativeEdges: Set<string>;
+    externalEdges: Set<string>;
     files: string[];
 }
 
@@ -77,7 +79,10 @@ export declare function extractRuntimeImports(
 
 export declare function findRuntimeCycleGroups(
     graph: DependencyGraphInput,
-    options?: { includeSelfLoops?: boolean }
+    options?: {
+        includeSelfLoops?: boolean;
+        externalEdges?: Set<string> | ReadonlySet<string> | ReadonlyArray<string>;
+    }
 ): string[][];
 
 export declare function evaluateLayerRules(

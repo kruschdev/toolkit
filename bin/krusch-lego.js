@@ -848,8 +848,12 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
             const privTmp = `${privPath}.${nonce}.tmp`;
             const pubTmp = `${pubPath}.${nonce}.tmp`;
+            const privBak = `${privPath}.${nonce}.bak`;
             let wrotePrivTmp = false;
             let wrotePubTmp = false;
+            let backedUpPriv = false;
+            let privExistedBefore = false;
+            let renamedPriv = false;
             try {
                 fs.mkdirSync(outDir, { recursive: true });
                 if (flags.force) {
@@ -864,16 +868,56 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                         symErr.code = 'SYMLINK_REFUSED';
                         throw symErr;
                     }
+                    if (recheckPriv.exists) {
+                        const oldPrivStat = fs.lstatSync(privPath);
+                        if (oldPrivStat.isSymbolicLink()) {
+                            const symErr = new Error('Destination became a symbolic link during key generation');
+                            symErr.code = 'SYMLINK_REFUSED';
+                            throw symErr;
+                        }
+                        const oldPrivBytes = fs.readFileSync(privPath);
+                        const oldPrivMode = oldPrivStat.mode & 0o777;
+                        fs.writeFileSync(privBak, oldPrivBytes, { mode: 0o600, flag: 'wx' });
+                        if (oldPrivMode && oldPrivMode !== 0o600) {
+                            fs.chmodSync(privBak, oldPrivMode);
+                        }
+                        backedUpPriv = true;
+                        privExistedBefore = true;
+                    }
                     fs.renameSync(privTmp, privPath);
                     wrotePrivTmp = false;
+                    renamedPriv = true;
                     fs.renameSync(pubTmp, pubPath);
                     wrotePubTmp = false;
+                    if (backedUpPriv) {
+                        try {
+                            fs.unlinkSync(privBak);
+                        } catch {}
+                        backedUpPriv = false;
+                    }
                 } else {
                     fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600, flag: 'wx' });
                     wrotePriv = true;
                     fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: 'wx' });
                 }
             } catch (err) {
+                if (renamedPriv) {
+                    if (backedUpPriv) {
+                        try {
+                            fs.renameSync(privBak, privPath);
+                            backedUpPriv = false;
+                        } catch {}
+                    } else if (!privExistedBefore) {
+                        try {
+                            fs.unlinkSync(privPath);
+                        } catch {}
+                    }
+                }
+                if (backedUpPriv && !renamedPriv) {
+                    try {
+                        fs.unlinkSync(privBak);
+                    } catch {}
+                }
                 if (wrotePrivTmp) {
                     try {
                         fs.unlinkSync(privTmp);

@@ -450,7 +450,7 @@ export declare function extractRepoAstGraph(
     options?: { overlayEdits?: Record<string, string>; maxFiles?: number }
 ): {
     files: string[];
-    symbolsByFile: Record<string, { exports: string[]; hasDefaultExport: boolean }>;
+    symbolsByFile: Record<string, { exports: string[]; hasDefaultExport: boolean; ambiguousExports?: string[] }>;
     edges: Array<{ from: string; to: string; importedNames: string[] }>;
 };
 export declare function analyzeBrickBlastRadius(options: {

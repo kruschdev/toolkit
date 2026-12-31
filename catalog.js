@@ -2601,7 +2601,7 @@ export function buildWorker({ serviceName = '${slug}' } = {}) {
                 }
                 const items = [];
                 for (const key of listed.keys) {
-                    const item = await store.get(key);
+                    const item = await store.get(key?.name ?? key);
                     if (item) items.push(item);
                 }
                 return ok(\`Returned \${items.length} item(s)\`, { items });
@@ -3880,6 +3880,16 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
     const len = cleaned.length;
     let i = 0;
     const tplStack = [];
+    let lastSigChar = '';
+    let lastWord = '';
+    let wordBuf = '';
+
+    const flushWord = () => {
+        if (wordBuf) {
+            lastWord = wordBuf;
+            wordBuf = '';
+        }
+    };
 
     const scanTpl = () => {
         while (i < len) {
@@ -3892,16 +3902,22 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                 out += '${';
                 i += 2;
                 tplStack.push(0);
+                lastSigChar = '{';
+                lastWord = '';
                 return;
             }
             if (cleaned[i] === '`') {
                 out += '`';
                 i += 1;
+                lastSigChar = '`';
+                lastWord = '';
                 return;
             }
             out += cleaned[i] === '\n' ? '\n' : ' ';
             i += 1;
         }
+        lastSigChar = '`';
+        lastWord = '';
     };
 
     while (i < len) {
@@ -3911,6 +3927,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             ((ch === "'" && cleaned[i + 1] === "'" && cleaned[i + 2] === "'") ||
                 (ch === '"' && cleaned[i + 1] === '"' && cleaned[i + 2] === '"'))
         ) {
+            flushWord();
             const d = ch;
             out += d + d + d;
             i += 3;
@@ -3928,9 +3945,40 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                 out += cleaned[i] === '\n' ? '\n' : ' ';
                 i += 1;
             }
+            lastSigChar = d;
+            lastWord = '';
             continue;
         }
+        if (
+            !isPython &&
+            ch === '/' &&
+            cleaned[i + 1] !== '/' &&
+            cleaned[i + 1] !== '*' &&
+            (i === 0 || cleaned[i - 1] !== '<')
+        ) {
+            flushWord();
+            const canStartRegex =
+                lastSigChar === '' ||
+                '(,[=:{;!&|?+-*~^%>'.includes(lastSigChar) ||
+                (/[a-zA-Z_$]/.test(lastSigChar) && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
+            if (canStartRegex) {
+                const regexEnd = tryScanJsRegex(cleaned, i);
+                if (regexEnd > i) {
+                    const closeSlash = cleaned.lastIndexOf('/', regexEnd - 1);
+                    if (closeSlash > i) {
+                        out += '/' + ' '.repeat(closeSlash - i - 1) + cleaned.slice(closeSlash, regexEnd);
+                    } else {
+                        out += cleaned.slice(i, regexEnd);
+                    }
+                    lastSigChar = '/';
+                    lastWord = '';
+                    i = regexEnd;
+                    continue;
+                }
+            }
+        }
         if (!isPython && ch === '`') {
+            flushWord();
             out += '`';
             i += 1;
             scanTpl();
@@ -3938,14 +3986,18 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
         }
         if (!isPython && tplStack.length > 0) {
             if (ch === '{') {
+                flushWord();
                 tplStack[tplStack.length - 1] += 1;
+                lastSigChar = '{';
                 out += '{';
                 i += 1;
                 continue;
             }
             if (ch === '}') {
+                flushWord();
                 if (tplStack[tplStack.length - 1] > 0) {
                     tplStack[tplStack.length - 1] -= 1;
+                    lastSigChar = '}';
                     out += '}';
                     i += 1;
                     continue;
@@ -3958,6 +4010,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             }
         }
         if (ch === "'" || ch === '"') {
+            flushWord();
             const q = ch;
             const start = i + 1;
             let j = start;
@@ -3980,8 +4033,19 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                             out
                         )));
             out += q + (keepSpecifier ? inner : ' '.repeat(inner.length)) + (hasClosing ? q : '');
+            lastSigChar = q;
+            lastWord = '';
             i = hasClosing ? j + 1 : j;
             continue;
+        }
+        if (/[a-zA-Z0-9_$.]/.test(ch)) {
+            wordBuf += ch;
+            lastSigChar = ch;
+        } else {
+            flushWord();
+            if (!/\s/.test(ch)) {
+                lastSigChar = ch;
+            }
         }
         out += ch;
         i += 1;
