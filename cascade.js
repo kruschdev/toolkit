@@ -295,6 +295,7 @@ export function createTierCircuitBreaker(options = {}) {
     const clock = typeof nowFn === 'function' ? nowFn : Date.now;
     const states = new Map();
     let nextGeneration = 0;
+    let evictionWatermark = 0;
 
     const ensureCapacityForKey = (key) => {
         if (states.has(key)) return true;
@@ -316,7 +317,12 @@ export function createTierCircuitBreaker(options = {}) {
                 }
             }
             if (victimKey !== undefined) {
+                const evicted = states.get(victimKey);
                 states.delete(victimKey);
+                if (evicted && typeof evicted.generation === 'number' && evicted.generation > nextGeneration) {
+                    nextGeneration = evicted.generation;
+                }
+                evictionWatermark = ++nextGeneration;
             } else {
                 return false;
             }
@@ -411,7 +417,7 @@ export function createTierCircuitBreaker(options = {}) {
                 allowed: true,
                 state: 'CLOSED',
                 probe: false,
-                generation: entry ? entry.generation : 0,
+                generation: entry ? entry.generation : evictionWatermark,
             };
         }
 
@@ -448,7 +454,7 @@ export function createTierCircuitBreaker(options = {}) {
             return { allowed: true, state: 'HALF_OPEN', probe: true, generation: entry.generation };
         }
 
-        return { allowed: true, state: 'CLOSED', probe: false, generation: entry.generation ?? 0 };
+        return { allowed: true, state: 'CLOSED', probe: false, generation: entry.generation ?? evictionWatermark };
     };
 
     const recordSuccess = (tierId, expectedGeneration = undefined) => {
@@ -460,7 +466,7 @@ export function createTierCircuitBreaker(options = {}) {
                 // Stale success from an older circuit generation must not close a newer OPEN/HALF_OPEN state
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== 0) {
+            if (!existing && expectedGeneration !== evictionWatermark) {
                 return getState(key);
             }
         }
@@ -487,7 +493,7 @@ export function createTierCircuitBreaker(options = {}) {
                 // Ignore stale failures from any older circuit generation (including after recovery to CLOSED)
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== 0) {
+            if (!existing && expectedGeneration !== evictionWatermark) {
                 return getState(key);
             }
         }
@@ -501,7 +507,7 @@ export function createTierCircuitBreaker(options = {}) {
             openedAt: null,
             lastError: null,
             halfOpenInFlight: false,
-            generation: 0,
+            generation: evictionWatermark,
         };
 
         const nextFailures = base.failures + 1;

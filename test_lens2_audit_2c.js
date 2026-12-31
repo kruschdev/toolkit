@@ -669,5 +669,137 @@ describe('Lens 2 Batch 2C Regressions', () => {
             assert.equal(byEntity.host_ip, 'dated_newer');
             assert.equal(byEntity.port, 'dated_port');
         });
+
+        it('R03 memory-invalidation: preserves explicit timestamp: 0 over created_at during entity dedup', () => {
+            const pool = [
+                { id: 'ts_zero', entity: 'gateway', timestamp: 0, created_at: '2026-01-01T00:00:00Z', content: 'epoch' },
+                { id: 'ts_2025', entity: 'gateway', timestamp: '2025-01-01T00:00:00Z', content: 'modern' }
+            ];
+            const filtered = filterActiveMemories(pool, { dedupByEntity: true });
+            assert.deepEqual(filtered.map((m) => m.id), ['ts_2025']);
+
+            const engine = new MemoryInvalidationEngine(pool);
+            const active = engine.getActiveMemories({ dedupByEntity: true });
+            assert.deepEqual(active.map((m) => m.id), ['ts_2025']);
+        });
+
+        it('R03 raw-rag: pre-reserves explicit turnIds before auto ID allocation and rejects duplicate/colliding IDs', async () => {
+            const index = createRawRagIndex({ offline: true, windowTokens: 128, overlapTokens: 16 });
+            await index.addTurns([
+                'auto-allocated first turn',
+                { turnId: 'turn_0', content: 'explicit-turn-zero-marker' }
+            ]);
+            const snap = index.exportSnapshot();
+            const ids = snap.serializedTurns.map((t) => t.turnId);
+            assert.equal(new Set(ids).size, 2);
+            assert.ok(ids.includes('turn_0'));
+            assert.ok(ids.includes('turn_1'));
+
+            // Erasing explicit turn_0 must leave the auto-allocated turn intact
+            await index.applyWriteProposal(
+                { action: 'DELETE', targetId: 'turn_0' },
+                { explicitComplianceErase: true }
+            );
+            const afterErase = await index.retrieve('auto-allocated explicit-turn-zero-marker');
+            assert.match(afterErase.contextText, /auto-allocated first turn/);
+            assert.doesNotMatch(afterErase.contextText, /explicit-turn-zero-marker/);
+
+            // Duplicate explicit IDs within a batch reject atomically
+            const countBefore = index.getStats().turnCount;
+            await assert.rejects(
+                () => index.addTurns([
+                    { turnId: 'dup_id', content: 'first dup' },
+                    { turnId: 'dup_id', content: 'second dup' }
+                ]),
+                /Duplicate turnId/i
+            );
+            assert.equal(index.getStats().turnCount, countBefore);
+
+            // Colliding with existing live or erased ID rejects atomically
+            await assert.rejects(
+                () => index.addTurns([{ turnId: 'turn_1', content: 'collides live' }]),
+                /Turn ID collision/i
+            );
+            await assert.rejects(
+                () => index.addTurns([{ turnId: 'turn_0', content: 'collides erased' }]),
+                /Turn ID collision/i
+            );
+            assert.equal(index.getStats().turnCount, countBefore);
+        });
+
+        it('R03 raw-rag: rejects case-insensitive ADD id collisions via normalized originalAction', async () => {
+            const index = createRawRagIndex({ offline: true });
+            await index.addTurns([{ turnId: 'existing_1', content: 'original record' }]);
+            await assert.rejects(
+                () => index.applyWriteProposal({ action: 'add', id: 'existing_1', text: 'lowercase collision' }),
+                /collision/i
+            );
+            await assert.rejects(
+                () => index.applyWriteProposal({ action: ' Add ', id: 'existing_1', text: 'trimmed collision' }),
+                /collision/i
+            );
+        });
+
+        it('R03 raw-rag: clones turnIndices and turnIds across snapshots, rerankers, and return values', async () => {
+            const index = createRawRagIndex({
+                offline: true,
+                isolatePhases: false,
+                windowTokens: 256,
+                overlapTokens: 32
+            });
+            await index.addTurns([
+                { turnId: 'p1_safe', phase: 1, content: 'SAFE_PHASE_ONE_ALPHA' },
+                { turnId: 'p2_secret', phase: 2, content: 'SECRET_PHASE_TWO_OMEGA' }
+            ]);
+
+            const firstRes = await index.retrieve('SAFE_PHASE_ONE_ALPHA', {
+                rerankerFn: async (_q, cand) => {
+                    cand.turnIndices.push(1, 999);
+                    cand.turnIds.push('p2_secret', 'injected');
+                    return 0.9;
+                }
+            });
+            assert.ok(firstRes.selectedWindows.length >= 1);
+            firstRes.selectedWindows[0].turnIndices.length = 0;
+            firstRes.selectedWindows[0].turnIds.push('caller_mutated');
+
+            const phase1Res = await index.retrieve('SAFE_PHASE_ONE_ALPHA SECRET_PHASE_TWO_OMEGA', {
+                maxPhase: 1
+            });
+            assert.match(phase1Res.contextText, /SAFE_PHASE_ONE_ALPHA/);
+            assert.doesNotMatch(phase1Res.contextText, /SECRET_PHASE_TWO_OMEGA/);
+            assert.ok(!phase1Res.selectedWindows[0].turnIds.includes('injected'));
+            assert.ok(!phase1Res.selectedWindows[0].turnIds.includes('caller_mutated'));
+        });
+
+        it('R03 raw-rag: discontinuous cutoff boundary window reports actual [minStartToken, maxEndToken) span', async () => {
+            const index = createRawRagIndex({
+                offline: true,
+                isolatePhases: false,
+                windowTokens: 256,
+                overlapTokens: 32
+            });
+            await index.addTurns([
+                { turnId: 't0', phase: 1, content: 'alpha one two' },
+                { turnId: 't1', phase: 2, content: 'blocked middle secret tokens here' },
+                { turnId: 't2', phase: 1, content: 'gamma three four' }
+            ]);
+            const snap = index.exportSnapshot();
+            const tokCounts = snap.serializedTurns.map((t) => tokenizeWithOffsets(t.serialized).length);
+            const expectedEnd = tokCounts[0] + tokCounts[1] + tokCounts[2];
+            const expectedRetained = tokCounts[0] + tokCounts[2];
+
+            const res = await index.retrieve('alpha gamma', {
+                maxPhase: 1,
+                turnExpansion: false
+            });
+            const boundaryWin = res.selectedWindows.find((w) => w.windowId.endsWith('_cutoff'));
+            assert.ok(boundaryWin, 'expected cutoff boundary window');
+            assert.equal(boundaryWin.startToken, 0);
+            assert.equal(boundaryWin.endToken, expectedEnd);
+            assert.equal(boundaryWin.tokenCount, expectedRetained);
+            assert.ok(boundaryWin.endToken > boundaryWin.startToken + boundaryWin.tokenCount);
+            assert.doesNotMatch(res.contextText, /blocked middle secret/);
+        });
     });
 });

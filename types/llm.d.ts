@@ -3,7 +3,7 @@ export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
 
 export interface LLMChatMessage {
     role: 'system' | 'user' | 'assistant' | 'tool' | (string & {});
-    content: string;
+    content: string | null;
     tool_calls?: Array<{
         id?: string;
         type?: string;
@@ -136,8 +136,15 @@ export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options?: ChatOptions
+    options?: Omit<ChatOptions, 'returnFullResponse'> & { returnFullResponse?: false }
 ): Promise<TResult>;
+
+export declare function chatJson<TResult = Record<string, any>>(
+    systemPrompt: string,
+    userMessage: string,
+    config: LLMConfig,
+    options: ChatOptions
+): Promise<TResult | (ChatFullResponse & { parsed: TResult })>;
 
 export declare function resolveGeminiToolConfig(
     config?: Partial<LLMConfig> & Record<string, unknown>,

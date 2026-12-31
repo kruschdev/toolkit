@@ -1217,3 +1217,74 @@ test('R02 easi: streamContentEditableChunks fails cleanly when preflight baselin
     );
     assert.equal(typeCalls, 0);
 });
+
+test('R03 easi: uploadFileViaChooser uses first non-empty trimmed alias and rejects contradicting filename aliases', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-upload-'));
+    try {
+        const filePath = path.join(tmpDir, 'report.png');
+        const payload = Buffer.from('0123456789');
+        fs.writeFileSync(filePath, payload);
+
+        const makeClient = (entry) => {
+            let calls = 0;
+            return createEasiClient({
+                caller: async (toolName) => {
+                    if (toolName === 'list_files') {
+                        calls += 1;
+                        if (calls === 1) return { ok: true, structured: { files: [] } };
+                        if (calls === 2) return { ok: true, structured: { files: [entry] } };
+                        return { ok: true, structured: { files: [entry], chooser: { request: 'req-ok' } } };
+                    }
+                    if (toolName === 'send_file') {
+                        return { ok: true, structured: { url: 'http://127.0.0.1:9999/put' } };
+                    }
+                    return { ok: true, structured: {} };
+                }
+            });
+        };
+
+        // First non-empty trimmed alias matches uploaded fileName
+        const okClient = makeClient({ id: 51, name: '   ', filename: ' report.png ', size: payload.length });
+        const okRes = await uploadFileViaChooser(okClient, {
+            session: 's1',
+            filePath,
+            putFn: async () => 'OK',
+            pollIntervalMs: 0,
+            sleepFn: async () => {}
+        });
+        assert.equal(okRes.fileId, 51);
+
+        // Contradicting aliases must be rejected even if the first alias matches fileName
+        const conflictEntries = [
+            { id: 52, name: 'report.png', filename: 'other.png', size: payload.length },
+            { id: 53, name: '', filename: 'report.png', fileName: 'other.png', size: payload.length },
+            { id: 54, name: 'other.png', fileName: 'other.png', size: payload.length }
+        ];
+        for (const badEntry of conflictEntries) {
+            await assert.rejects(
+                () => uploadFileViaChooser(makeClient(badEntry), {
+                    session: 's1',
+                    filePath,
+                    putFn: async () => 'OK',
+                    pollIntervalMs: 0,
+                    sleepFn: async () => {}
+                }),
+                /no unambiguous newly added file id/i
+            );
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R03 easi: detectResumableChunkIndex ranks full exact matches ahead of weaker earlier partial suffix matches', () => {
+    const sharedSuffix = 'Shared tail paragraph that exceeds the fifty-five character probe window easily.';
+    const chunks = [
+        `First. ${sharedSuffix}`,
+        'Middle.',
+        `Last. ${sharedSuffix}`
+    ];
+    assert.equal(detectResumableChunkIndex(`Last. ${sharedSuffix}`, chunks), 3);
+    assert.equal(detectResumableChunkIndex(`First. ${sharedSuffix}`, chunks), 1);
+    assert.equal(detectResumableChunkIndex(chunks.join(' '), chunks), 3);
+});

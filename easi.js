@@ -1408,63 +1408,90 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
         return { start: matchEnd - matchLen, end: matchEnd, matchLen };
     };
 
-    const findUncoveredPos = (needle, startOffset, spans) => {
-        let searchFrom = startOffset;
-        while (searchFrom <= normalizedTail.length - needle.length) {
-            const candidatePos = normalizedTail.indexOf(needle, searchFrom);
-            if (candidatePos === -1) return -1;
-            const candidateEnd = candidatePos + needle.length;
-            const overlapping = spans.find((s) => candidatePos < s.end && candidateEnd > s.start);
-            if (!overlapping) return candidatePos;
-            searchFrom = Math.max(overlapping.end, candidatePos + 1);
+    const spansOverlap = (a, b) => a.start < b.end && a.end > b.start;
+    const candidates = [];
+
+    for (let start = 0; start < chunks.length; start += 1) {
+        const firstProbe = probes[start];
+        if (!firstProbe) continue;
+
+        let searchFrom = 0;
+        while (searchFrom <= normalizedTail.length - firstProbe.length) {
+            const firstPos = normalizedTail.indexOf(firstProbe, searchFrom);
+            if (firstPos === -1) break;
+            searchFrom = firstPos + 1;
+
+            const firstEnd = firstPos + firstProbe.length;
+            const firstSpan = computeMatchedSpan(normChunks[start], firstEnd, firstProbe.length);
+            const runSpans = [{ start: firstSpan.start, end: firstSpan.end }];
+            let allFullMatch = firstSpan.matchLen === normChunks[start].length;
+            let totalMatchLen = firstSpan.matchLen;
+            let count = 1;
+            let cursor = firstEnd;
+            let endIndex = start + 1;
+
+            for (let idx = start + 1; idx < chunks.length; idx += 1) {
+                const p = probes[idx];
+                if (!p) break;
+                const pos = normalizedTail.indexOf(p, cursor);
+                if (pos === -1) break;
+                const matchEnd = pos + p.length;
+                const span = computeMatchedSpan(normChunks[idx], matchEnd, p.length);
+                runSpans.push({ start: span.start, end: span.end });
+                if (span.matchLen !== normChunks[idx].length) {
+                    allFullMatch = false;
+                }
+                totalMatchLen += span.matchLen;
+                count += 1;
+                cursor = matchEnd;
+                endIndex = idx + 1;
+            }
+
+            const matchLen = count === 1 ? firstSpan.matchLen : firstProbe.length;
+            candidates.push({
+                start,
+                endIndex,
+                count,
+                matchLen,
+                totalMatchLen,
+                allFullMatch,
+                spans: runSpans
+            });
         }
-        return -1;
-    };
+    }
+
+    // Rank candidates before committing coveredSpans so weaker earlier partial matches
+    // cannot suppress a stronger full exact match at a later chunk index.
+    candidates.sort((a, b) => {
+        if (a.allFullMatch !== b.allFullMatch) return a.allFullMatch ? -1 : 1;
+        if (b.totalMatchLen !== a.totalMatchLen) return b.totalMatchLen - a.totalMatchLen;
+        if (b.count !== a.count) return b.count - a.count;
+        return a.start - b.start;
+    });
 
     const coveredSpans = [];
     let bestMatchedCount = 0;
     let bestEndIndex = 0;
     let bestMatchLen = 0;
 
-    for (let start = 0; start < chunks.length; start += 1) {
-        const firstProbe = probes[start];
-        if (!firstProbe) continue;
-        const firstPos = findUncoveredPos(firstProbe, 0, coveredSpans);
-        if (firstPos === -1) continue;
+    for (const candidate of candidates) {
+        const overlapsExisting = candidate.spans.some((span) =>
+            coveredSpans.some((existing) => spansOverlap(span, existing))
+        );
+        if (overlapsExisting) continue;
 
-        const firstEnd = firstPos + firstProbe.length;
-        const firstSpan = computeMatchedSpan(normChunks[start], firstEnd, firstProbe.length);
-        const runSpans = [{ start: firstSpan.start, end: firstSpan.end }];
-        let count = 1;
-        let cursor = firstEnd;
-        let endIndex = start + 1;
-
-        for (let idx = start + 1; idx < chunks.length; idx += 1) {
-            const p = probes[idx];
-            if (!p) break;
-            const pos = findUncoveredPos(p, cursor, coveredSpans);
-            if (pos === -1) break;
-            const matchEnd = pos + p.length;
-            const span = computeMatchedSpan(normChunks[idx], matchEnd, p.length);
-            runSpans.push({ start: span.start, end: span.end });
-            count += 1;
-            cursor = matchEnd;
-            endIndex = idx + 1;
-        }
-
-        const matchLen = count === 1 ? firstSpan.matchLen : firstProbe.length;
-        for (const span of runSpans) {
+        for (const span of candidate.spans) {
             coveredSpans.push(span);
         }
 
         // Prefer longer ordered consecutive match; on tie prefer longer full-suffix match; on tie keep earliest chunk
         if (
-            count > bestMatchedCount ||
-            (count === bestMatchedCount && matchLen > bestMatchLen)
+            candidate.count > bestMatchedCount ||
+            (candidate.count === bestMatchedCount && candidate.matchLen > bestMatchLen)
         ) {
-            bestMatchedCount = count;
-            bestEndIndex = endIndex;
-            bestMatchLen = matchLen;
+            bestMatchedCount = candidate.count;
+            bestEndIndex = candidate.endIndex;
+            bestMatchLen = candidate.matchLen;
         }
     }
 
@@ -1856,14 +1883,25 @@ export async function uploadFileViaChooser(client, options = {}) {
         const newlyAdded = sentList.filter(
             (f) => f && f.id !== undefined && f.id !== null && !preUploadIds.has(f.id)
         );
-        const getEntryName = (f) => {
-            const raw = f?.name ?? f?.filename ?? f?.fileName;
-            return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+        const getEntryNameInfo = (f) => {
+            const populated = [];
+            for (const raw of [f?.name, f?.filename, f?.fileName]) {
+                if (typeof raw === 'string' && raw.trim().length > 0) {
+                    populated.push(raw.trim());
+                }
+            }
+            if (populated.length === 0) {
+                return { name: null, conflict: false };
+            }
+            const first = populated[0];
+            const conflict = populated.some((candidate) => candidate !== first);
+            return { name: first, conflict };
         };
         const exactMatches = newlyAdded.filter((f) => {
             const sizeMatches = f.size === buffer.length;
-            const entryName = getEntryName(f);
-            const nameMatches = entryName === null || entryName === fileName;
+            const info = getEntryNameInfo(f);
+            if (info.conflict) return false;
+            const nameMatches = info.name === null || info.name === fileName;
             return sizeMatches && nameMatches;
         });
         if (exactMatches.length === 1) {
@@ -1873,7 +1911,10 @@ export async function uploadFileViaChooser(client, options = {}) {
                 `Ambiguous upload match: ${exactMatches.length} newly added files matched name "${fileName}" and size ${buffer.length}`
             );
         } else if (newlyAdded.length > 0) {
-            const sizeMatches = newlyAdded.filter((f) => f.size === buffer.length && getEntryName(f) === null);
+            const sizeMatches = newlyAdded.filter((f) => {
+                const info = getEntryNameInfo(f);
+                return f.size === buffer.length && info.name === null && !info.conflict;
+            });
             if (sizeMatches.length === 1) {
                 fileId = sizeMatches[0].id;
             } else if (sizeMatches.length > 1) {

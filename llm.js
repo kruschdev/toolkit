@@ -631,9 +631,22 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
     const contents = [];
     if (Array.isArray(config.messages)) {
         const toolCallNamesById = new Map();
+        let lastToolCallOrder = new Map();
+        let pendingToolResponses = [];
+        const flushPendingToolResponses = () => {
+            if (pendingToolResponses.length === 0) return;
+            pendingToolResponses.sort((a, b) => {
+                if (a.order !== b.order) return a.order - b.order;
+                return a.seq - b.seq;
+            });
+            contents.push({ role: 'user', parts: pendingToolResponses.map((item) => item.part) });
+            pendingToolResponses = [];
+        };
         for (const m of config.messages) {
             if (!m || m.role === 'system') continue;
             if (m.role === 'assistant') {
+                flushPendingToolResponses();
+                lastToolCallOrder = new Map();
                 const parts = [];
                 if (typeof m.content === 'string' && m.content.length > 0) {
                     parts.push({ text: m.content });
@@ -643,7 +656,11 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                         const fnName = tc?.function?.name ?? tc?.name;
                         if (typeof fnName !== 'string' || !fnName.trim()) continue;
                         if (tc?.id != null && tc.id !== '') {
-                            toolCallNamesById.set(String(tc.id), fnName);
+                            const callId = String(tc.id);
+                            toolCallNamesById.set(callId, fnName);
+                            if (!lastToolCallOrder.has(callId)) {
+                                lastToolCallOrder.set(callId, lastToolCallOrder.size);
+                            }
                         }
                         let parsedArgs = {};
                         const rawArgs = tc?.function?.arguments ?? tc?.args;
@@ -672,7 +689,8 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                 }
                 contents.push({ role: 'model', parts });
             } else if (m.role === 'tool') {
-                const mappedName = m.tool_call_id != null ? toolCallNamesById.get(String(m.tool_call_id)) : undefined;
+                const callId = m.tool_call_id != null && m.tool_call_id !== '' ? String(m.tool_call_id) : null;
+                const mappedName = callId !== null ? toolCallNamesById.get(callId) : undefined;
                 const fnName = (typeof m.name === 'string' && m.name.trim()) ? m.name.trim() : (mappedName || 'tool');
                 let responseObj;
                 if (m.content && typeof m.content === 'object' && !Array.isArray(m.content)) {
@@ -695,19 +713,19 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                         response: responseObj
                     }
                 };
-                const prev = contents[contents.length - 1];
-                if (prev && prev.role === 'user' && Array.isArray(prev.parts) && prev.parts.every((p) => p && p.functionResponse)) {
-                    prev.parts.push(fnPart);
-                } else {
-                    contents.push({ role: 'user', parts: [fnPart] });
-                }
+                const order = callId !== null && lastToolCallOrder.has(callId)
+                    ? lastToolCallOrder.get(callId)
+                    : Number.MAX_SAFE_INTEGER;
+                pendingToolResponses.push({ order, seq: pendingToolResponses.length, part: fnPart });
             } else {
+                flushPendingToolResponses();
                 contents.push({
                     role: 'user',
                     parts: [{ text: typeof m.content === 'string' ? m.content : String(m.content ?? '') }]
                 });
             }
         }
+        flushPendingToolResponses();
     } else {
         contents.push({ role: 'user', parts: [{ text: userMessage }] });
     }

@@ -1312,10 +1312,10 @@ export function createRawRagIndex(options = {}) {
         return task;
     }
 
-    function allocateAutoTurnId(batchIds) {
+    function allocateAutoTurnId(batchIds, seqRef) {
         while (true) {
-            const seq = nextAutoTurnSeq;
-            nextAutoTurnSeq += 1;
+            const seq = seqRef.value;
+            seqRef.value += 1;
             const candidate = `turn_${seq}`;
             if (!knownTurnIds.has(candidate) && !erasedTurnIds.has(candidate) && !batchIds.has(candidate)) {
                 return { turnId: candidate, displayNum: seq + 1 };
@@ -1327,12 +1327,30 @@ export function createRawRagIndex(options = {}) {
         if (!Array.isArray(newTurns) || newTurns.length === 0) {
             return { addedTurns: 0, totalTurns: rawTurns.length, totalWindows: windows.length, llmIngestionCalls: 0 };
         }
-        const batchIds = new Set();
+        const explicitBatchIds = new Set();
+        for (let i = 0; i < newTurns.length; i++) {
+            const rawTurn = newTurns[i];
+            if (rawTurn && typeof rawTurn === 'object') {
+                const explicitId = rawTurn.turnId ?? rawTurn.id;
+                if (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') {
+                    const turnId = String(explicitId);
+                    if (knownTurnIds.has(turnId) || erasedTurnIds.has(turnId)) {
+                        throw new Error(`Turn ID collision: "${turnId}" already exists or was erased`);
+                    }
+                    if (explicitBatchIds.has(turnId)) {
+                        throw new Error(`Duplicate turnId in batch: "${turnId}"`);
+                    }
+                    explicitBatchIds.add(turnId);
+                }
+            }
+        }
+        const batchIds = new Set(explicitBatchIds);
+        const seqRef = { value: nextAutoTurnSeq };
         const normalizedNewTurns = new Array(newTurns.length);
         for (let i = 0; i < newTurns.length; i++) {
             const rawTurn = newTurns[i];
             if (typeof rawTurn === 'string') {
-                const { turnId, displayNum } = allocateAutoTurnId(batchIds);
+                const { turnId, displayNum } = allocateAutoTurnId(batchIds, seqRef);
                 batchIds.add(turnId);
                 normalizedNewTurns[i] = {
                     turnId,
@@ -1344,15 +1362,14 @@ export function createRawRagIndex(options = {}) {
                 const explicitId = rawTurn.turnId ?? rawTurn.id;
                 if (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') {
                     const turnId = String(explicitId);
-                    batchIds.add(turnId);
                     normalizedNewTurns[i] = { ...rawTurn, turnId };
                 } else {
-                    const { turnId } = allocateAutoTurnId(batchIds);
+                    const { turnId } = allocateAutoTurnId(batchIds, seqRef);
                     batchIds.add(turnId);
                     normalizedNewTurns[i] = { ...rawTurn, turnId };
                 }
             } else {
-                const { turnId } = allocateAutoTurnId(batchIds);
+                const { turnId } = allocateAutoTurnId(batchIds, seqRef);
                 batchIds.add(turnId);
                 normalizedNewTurns[i] = { turnId, content: '' };
             }
@@ -1376,6 +1393,7 @@ export function createRawRagIndex(options = {}) {
         for (const id of batchIds) {
             knownTurnIds.add(id);
         }
+        nextAutoTurnSeq = seqRef.value;
         serializedTurns = chunked.serializedTurns;
         windows = chunked.windows;
         for (const [hash, vec] of newVectors) {
@@ -1474,7 +1492,7 @@ export function createRawRagIndex(options = {}) {
                 if (normalized.action === 'ADD') {
                     const explicitCandidate = proposal.newId !== undefined && proposal.newId !== null && String(proposal.newId) !== ''
                         ? proposal.newId
-                        : (proposal.action === 'ADD' && proposal.id !== undefined && proposal.id !== null && String(proposal.id) !== ''
+                        : (normalized.originalAction === 'ADD' && proposal.id !== undefined && proposal.id !== null && String(proposal.id) !== ''
                             ? proposal.id
                             : undefined);
                     let recordId;
@@ -1572,8 +1590,13 @@ export function createRawRagIndex(options = {}) {
          */
         async retrieve(query, retrieveOptions = {}) {
             const cleanQuery = String(query || '').trim();
-            const snapshotSerializedTurns = serializedTurns;
-            const snapshotWindows = windows;
+            const cloneWindow = (win) => ({
+                ...win,
+                turnIndices: Array.isArray(win.turnIndices) ? [...win.turnIndices] : [],
+                turnIds: Array.isArray(win.turnIds) ? [...win.turnIds] : []
+            });
+            const snapshotSerializedTurns = serializedTurns.map((t) => ({ ...t }));
+            const snapshotWindows = windows.map(cloneWindow);
             const snapshotErasedTurnIds = new Set(erasedTurnIds);
             const snapshotVectorByHash = new Map(vectorByHash);
 
@@ -1641,6 +1664,7 @@ export function createRawRagIndex(options = {}) {
                 const clippedTurnIndices = [];
                 const clippedTurns = [];
                 let minClippedStart = null;
+                let maxClippedEnd = null;
                 let boundaryTokenCount = 0;
 
                 for (const tIdx of eligibleTurnIndices) {
@@ -1655,8 +1679,12 @@ export function createRawRagIndex(options = {}) {
                     clippedTurnIndices.push(tIdx);
                     clippedTurns.push(turn);
                     const globalClipStart = turnStart + clipStart;
+                    const globalClipEnd = turnStart + clipEnd;
                     if (minClippedStart === null || globalClipStart < minClippedStart) {
                         minClippedStart = globalClipStart;
+                    }
+                    if (maxClippedEnd === null || globalClipEnd > maxClippedEnd) {
+                        maxClippedEnd = globalClipEnd;
                     }
                     boundaryTokenCount += clipEnd - clipStart;
                 }
@@ -1671,13 +1699,14 @@ export function createRawRagIndex(options = {}) {
                 const phases = clippedTurns.map((t) => t.phase).filter((p) => p !== null);
                 const timestamps = clippedTurns.map((t) => t.timestamp).filter((ts) => ts !== null);
                 const boundaryStart = minClippedStart ?? win.startToken;
+                const boundaryEnd = maxClippedEnd ?? (boundaryStart + boundaryTokenCount);
                 const boundaryWin = {
                     windowId: `${win.windowId}_cutoff`,
                     windowIndex: win.windowIndex,
                     text: boundaryText,
                     contentHash: boundaryHash,
                     startToken: boundaryStart,
-                    endToken: boundaryStart + boundaryTokenCount,
+                    endToken: boundaryEnd,
                     tokenCount: boundaryTokenCount,
                     turnIndices: clippedTurnIndices,
                     turnIds: clippedTurns.map((t) => t.turnId),
@@ -1727,7 +1756,7 @@ export function createRawRagIndex(options = {}) {
                     ? Math.max(0, rawCos)
                     : calibrateQuerySimilarity(rawCos, { model: config.model, queryVec: queryVector });
                 return {
-                    ...win,
+                    ...cloneWindow(win),
                     rawCosine: Number(rawCos.toFixed(6)),
                     denseScore: Number(calibrated.toFixed(6))
                 };
@@ -1759,7 +1788,7 @@ export function createRawRagIndex(options = {}) {
             return {
                 query: cleanQuery,
                 ...assembled,
-                selectedWindows,
+                selectedWindows: selectedWindows.map(cloneWindow),
                 denseCandidateCount: densePool.length,
                 llmIngestionCalls: 0
             };

@@ -891,3 +891,82 @@ test('R02 cascade.js: never exceeds maxTiers when every existing entry has halfO
     assert.equal(breaker.getState('t1').halfOpenInFlight, true);
     assert.equal(breaker.getState('t2').halfOpenInFlight, true);
 });
+
+test('R03 llm.js: reorders out-of-order parallel tool responses to match originating assistant.tool_calls sequence', async () => {
+    let capturedPayload = null;
+    const messages = [
+        { role: 'user', content: 'weather in Austin and Denver' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { id: 'call_austin', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Austin"}' } },
+                { id: 'call_denver', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Denver"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'call_denver', content: '{"temp":30}' },
+        { role: 'tool', tool_call_id: 'call_austin', content: '{"temp":85}' },
+        { role: 'tool', tool_call_id: 'call_extra', name: 'extra_tool', content: '{"ok":true}' }
+    ];
+
+    await chat('sys', 'ignored', {
+        provider: 'gemini',
+        model: 'gemini-3.8-flash',
+        apiKey: 'test-key',
+        messages
+    }, {
+        bypassCascade: true,
+        fetchImpl: async (_url, init) => {
+            capturedPayload = JSON.parse(init.body);
+            return makeJsonResponse({
+                candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }]
+            });
+        }
+    });
+
+    assert.deepEqual(capturedPayload.contents[2], {
+        role: 'user',
+        parts: [
+            { functionResponse: { name: 'lookup_weather', response: { temp: 85 } } },
+            { functionResponse: { name: 'lookup_weather', response: { temp: 30 } } },
+            { functionResponse: { name: 'extra_tool', response: { ok: true } } }
+        ]
+    });
+});
+
+test('R03 cascade.js: delayed generation-0 failure cannot reopen recovered tier A after eviction at maxTiers: 1', () => {
+    let now = 1000;
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 1,
+        cooldownMs: 500,
+        maxTiers: 1,
+        nowFn: () => now
+    });
+
+    const aInitial = breaker.canAttempt('A');
+    assert.equal(aInitial.generation, 0);
+    breaker.recordFailure('A', 'initial-down');
+    assert.equal(breaker.getState('A').state, 'OPEN');
+
+    now += 600;
+    const probe = breaker.canAttempt('A');
+    assert.equal(probe.state, 'HALF_OPEN');
+    breaker.recordSuccess('A', probe.generation);
+    assert.equal(breaker.getState('A').state, 'CLOSED');
+
+    // Evict recovered CLOSED tier A by failing tier B
+    breaker.recordFailure('B', 'b-down');
+    assert.equal(breaker.getState('B').state, 'OPEN');
+    assert.equal(breaker.size(), 1);
+
+    // Delayed failure from A's initial generation-0 attempt must NOT reopen A
+    const afterStale = breaker.recordFailure('A', 'stale-gen-0', aInitial.generation);
+    assert.equal(afterStale.state, 'CLOSED');
+    assert.equal(afterStale.failures, 0);
+    assert.equal(breaker.getState('B').state, 'OPEN');
+
+    // A fresh acquisition after eviction uses the bumped watermark and CAN record failures
+    const aFresh = breaker.canAttempt('A');
+    assert.ok(aFresh.generation > aInitial.generation);
+    assert.equal(breaker.recordFailure('A', 'real-down', aFresh.generation).state, 'OPEN');
+});

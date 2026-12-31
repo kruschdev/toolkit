@@ -80,8 +80,18 @@ export function filterActiveMemories(memories = [], options = {}) {
             if (!existing) {
                 entityMap.set(key, mem);
             } else {
-                const parsedExisting = new Date(existing.timestamp || existing.created_at || 0).getTime();
-                const parsedMem = new Date(mem.timestamp || mem.created_at || 0).getTime();
+                const existingTs = existing.timestamp !== undefined && existing.timestamp !== null && existing.timestamp !== ''
+                    ? existing.timestamp
+                    : (existing.created_at !== undefined && existing.created_at !== null && existing.created_at !== ''
+                        ? existing.created_at
+                        : 0);
+                const memTs = mem.timestamp !== undefined && mem.timestamp !== null && mem.timestamp !== ''
+                    ? mem.timestamp
+                    : (mem.created_at !== undefined && mem.created_at !== null && mem.created_at !== ''
+                        ? mem.created_at
+                        : 0);
+                const parsedExisting = new Date(existingTs).getTime();
+                const parsedMem = new Date(memTs).getTime();
                 const existingTime = Number.isFinite(parsedExisting) ? parsedExisting : 0;
                 const memTime = Number.isFinite(parsedMem) ? parsedMem : 0;
                 if (memTime > existingTime) {
