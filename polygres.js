@@ -29,8 +29,12 @@ function formatEvidenceSeconds(sec) {
   return String(Number(num.toFixed(3)));
 }
 
+function computeLegacyEvidenceId(ev) {
+  return `evidence-${ev.sourceClip}-${Math.round(ev.startSec)}-${Math.round(ev.endSec)}`;
+}
+
 function resolveEvidenceId(ev) {
-  const legacyId = `evidence-${ev.sourceClip}-${Math.round(ev.startSec)}-${Math.round(ev.endSec)}`;
+  const legacyId = computeLegacyEvidenceId(ev);
   if (!ev.id || ev.id === legacyId) {
     return `evidence-${ev.sourceClip}-${formatEvidenceSeconds(ev.startSec)}-${formatEvidenceSeconds(ev.endSec)}`;
   }
@@ -170,21 +174,48 @@ export class PolygresClient {
       // 4. Video Evidence & Grounding (E-VQA)
       await client.query(`
         CREATE TABLE IF NOT EXISTS roughin_video_evidence (
-          id VARCHAR(255) PRIMARY KEY,
-          project_id VARCHAR(64) REFERENCES roughin_projects(id) ON DELETE CASCADE,
+          id VARCHAR(255) NOT NULL,
+          project_id VARCHAR(64) NOT NULL REFERENCES roughin_projects(id) ON DELETE CASCADE,
           source_clip VARCHAR(255) NOT NULL,
-          start_sec NUMERIC(8,2) NOT NULL,
-          end_sec NUMERIC(8,2) NOT NULL,
+          start_sec NUMERIC(12,3) NOT NULL,
+          end_sec NUMERIC(12,3) NOT NULL,
           description TEXT NOT NULL,
           keyframe_path VARCHAR(512),
           entities TEXT[] DEFAULT '{}',
           bbox JSONB DEFAULT NULL,
           confidence NUMERIC(4,3) DEFAULT 1.0,
           created_at TIMESTAMPTZ DEFAULT NOW(),
-          updated_at TIMESTAMPTZ DEFAULT NOW()
+          updated_at TIMESTAMPTZ DEFAULT NOW(),
+          PRIMARY KEY (project_id, id)
         );
         ALTER TABLE roughin_video_evidence ADD COLUMN IF NOT EXISTS bbox JSONB DEFAULT NULL;
         ALTER TABLE roughin_video_evidence ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+        ALTER TABLE roughin_video_evidence ALTER COLUMN start_sec TYPE NUMERIC(12,3);
+        ALTER TABLE roughin_video_evidence ALTER COLUMN end_sec TYPE NUMERIC(12,3);
+        -- Safe idempotent migration: scope primary key to (project_id, id) for existing single-column PK tables
+        DO $$
+        DECLARE
+          pk_name TEXT;
+          pk_cols TEXT[];
+        BEGIN
+          SELECT c.conname, array_agg(a.attname ORDER BY u.ord)
+            INTO pk_name, pk_cols
+          FROM pg_constraint c
+          JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON TRUE
+          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+          WHERE c.conrelid = 'roughin_video_evidence'::regclass
+            AND c.contype = 'p'
+          GROUP BY c.conname;
+
+          IF pk_cols IS DISTINCT FROM ARRAY['project_id', 'id'] THEN
+            ALTER TABLE roughin_video_evidence ALTER COLUMN project_id SET NOT NULL;
+            ALTER TABLE roughin_video_evidence ALTER COLUMN id SET NOT NULL;
+            IF pk_name IS NOT NULL THEN
+              EXECUTE format('ALTER TABLE roughin_video_evidence DROP CONSTRAINT %I', pk_name);
+            END IF;
+            ALTER TABLE roughin_video_evidence ADD CONSTRAINT roughin_video_evidence_pkey PRIMARY KEY (project_id, id);
+          END IF;
+        END $$;
         CREATE INDEX IF NOT EXISTS idx_video_evidence_project ON roughin_video_evidence(project_id);
         CREATE INDEX IF NOT EXISTS idx_video_evidence_clip ON roughin_video_evidence(source_clip);
       `);
@@ -319,11 +350,27 @@ export class PolygresClient {
       const projectId = evqa.propertyId;
 
       for (const ev of evqa.evidenceIndex) {
+        const legacyId = computeLegacyEvidenceId(ev);
         const evidenceId = resolveEvidenceId(ev);
+        if (
+          legacyId !== evidenceId &&
+          Number.isFinite(Number(ev.startSec)) &&
+          Number.isFinite(Number(ev.endSec))
+        ) {
+          await client.query(
+            `DELETE FROM roughin_video_evidence
+             WHERE project_id = $1
+               AND id = $2
+               AND source_clip = $3
+               AND ABS(start_sec - $4) <= 0.5
+               AND ABS(end_sec - $5) <= 0.5`,
+            [projectId, legacyId, ev.sourceClip, ev.startSec, ev.endSec]
+          );
+        }
         await client.query(`
           INSERT INTO roughin_video_evidence (id, project_id, source_clip, start_sec, end_sec, description, keyframe_path, entities, bbox, confidence, updated_at)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
-          ON CONFLICT (id) DO UPDATE SET
+          ON CONFLICT (project_id, id) DO UPDATE SET
             source_clip = EXCLUDED.source_clip,
             start_sec = EXCLUDED.start_sec,
             end_sec = EXCLUDED.end_sec,
@@ -414,6 +461,7 @@ export class PolygresClient {
 
     for (const row of res.rows) {
       engine.indexEvidence({
+        id: row.id,
         sourceClip: row.source_clip,
         startSec: parseFloat(row.start_sec),
         endSec: parseFloat(row.end_sec),

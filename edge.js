@@ -813,12 +813,12 @@ function compileEdgeRoutes(routes) {
  * @returns {{ route: object, params: Record<string, string> } | null}
  */
 function matchCompiledRoute(compiledRoutes, method, decodedSegments) {
-    let fallbackMatch = null;
+    let headFallbackMatch = null;
     for (const route of compiledRoutes) {
         const isExactMethod = route.method === method;
-        const isFallbackMethod =
-            route.method === 'ALL' || (method === 'HEAD' && route.method === 'GET');
-        if (!isExactMethod && !isFallbackMethod) continue;
+        const isAllMethod = route.method === 'ALL';
+        const isHeadGetFallback = method === 'HEAD' && route.method === 'GET';
+        if (!isExactMethod && !isAllMethod && !isHeadGetFallback) continue;
 
         const pat = route.patternSegments;
         const params = {};
@@ -851,11 +851,11 @@ function matchCompiledRoute(compiledRoutes, method, decodedSegments) {
 
         if (matched && (hasWildcard || pat.length === decodedSegments.length)) {
             const hit = { route, params };
-            if (isExactMethod) return hit;
-            if (!fallbackMatch) fallbackMatch = hit;
+            if (isExactMethod || isAllMethod) return hit;
+            if (!headFallbackMatch) headFallbackMatch = hit;
         }
     }
-    return fallbackMatch;
+    return headFallbackMatch;
 }
 
 /**
@@ -892,6 +892,23 @@ function finalizeEdgeResponse(response, { requestId, startMs, corsHeaders }) {
             headers: merged,
         });
     }
+}
+
+function extractEdgeProbeHttpStatus(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const candidates = [
+        obj.status,
+        obj.statusCode,
+        obj.response?.status,
+        obj.details?.status,
+        obj.error?.details?.status,
+    ];
+    for (const raw of candidates) {
+        if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') continue;
+        const num = Number(raw);
+        if (Number.isInteger(num) && num >= 100 && num <= 599) return num;
+    }
+    return null;
 }
 
 /**
@@ -965,12 +982,12 @@ async function evaluateEdgeHealth({ serviceName, version, healthCheck, request, 
                 });
             }
         } catch (err) {
-            const rawStatus = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+            const rawStatus = extractEdgeProbeHttpStatus(err);
             const code = String(err?.code || '').toUpperCase();
             if (rawStatus === 401 || code === 'UNAUTHORIZED') {
                 return edgeErrorResponse('UNAUTHORIZED', err?.message || 'Unauthorized health check', {
                     status: 401,
-                    details: { status: 401 },
+                    details: { status: 401, ...(err?.probe ? { probe: err.probe } : {}) },
                     tool: serviceName,
                     corsHeaders,
                 });

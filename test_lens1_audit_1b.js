@@ -132,12 +132,31 @@ test('parseAIJson parses valid JSON with <think> and code fences verbatim before
 test('parseAIJson still strips outer <think> block and markdown fences for wrapped JSON', () => {
     const wrapped = '<think>planning</think>\n```json\n{"ok":true}\n```';
     assert.deepEqual(parseAIJson(wrapped), { ok: true });
+
+    const innerThinkFenced = '```json\n{"notes":"<think>x</think>"}\n```';
+    assert.deepEqual(parseAIJson(innerThinkFenced), { notes: '<think>x</think>' });
+
+    const outerAndInnerThink = '<think>planning {"draft":1}</think>\n```json\n{"notes":"<think>keep</think>"}\n```';
+    assert.deepEqual(parseAIJson(outerAndInnerThink), { notes: '<think>keep</think>' });
+
+    const fencedWithInnerFence = '```json\n{"code":"```js\\nexample\\n```"}\n```';
+    assert.deepEqual(parseAIJson(fencedWithInnerFence), { code: '```js\nexample\n```' });
 });
 
 test('parseAIJson allowPartial extracts first balanced JSON object or array in source order', () => {
     assert.deepEqual(
         parseAIJson('first {"x":1} next {"y":2}', { allowPartial: true }),
         { x: 1 }
+    );
+
+    assert.deepEqual(
+        parseAIJson('prefix {"notes":"<think>x</think>"} suffix', { allowPartial: true }),
+        { notes: '<think>x</think>' }
+    );
+
+    assert.deepEqual(
+        parseAIJson('prefix <think>ignore {"bad":1}</think> {"notes":"<think>keep</think>"} suffix', { allowPartial: true }),
+        { notes: '<think>keep</think>' }
     );
 
     assert.deepEqual(

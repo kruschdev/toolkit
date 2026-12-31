@@ -160,11 +160,17 @@ export function run(sql, params = []) {
     const result = stmt.run(...params);
     const rawRowid = result.lastInsertRowid ?? 0;
     const lastInsertRowidBigInt = typeof rawRowid === 'bigint' ? rawRowid : BigInt(rawRowid);
-    return {
+    const out = {
         lastInsertRowid: Number(rawRowid),
-        lastInsertRowidBigInt,
         changes: Number(result.changes ?? 0),
     };
+    Object.defineProperty(out, 'lastInsertRowidBigInt', {
+        value: lastInsertRowidBigInt,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    return out;
 }
 
 /**

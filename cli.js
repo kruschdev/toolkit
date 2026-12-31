@@ -562,7 +562,23 @@ function findConflictingOptionKeys(baseOptions, commandRegistry) {
     return conflicts;
 }
 
+function canParseStrictly(safeArgv, cmdOptions, globalOptions) {
+    const activeOptions = buildMergedOptions(globalOptions, cmdOptions);
+    try {
+        parseArgs({
+            args: safeArgv,
+            options: activeOptions,
+            strict: true,
+            allowPositionals: true,
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 function resolveConflictingCommand(safeArgv, commandRegistry, globalOptions) {
+    let fallback = null;
     for (const cmdName of Object.keys(commandRegistry)) {
         if (cmdName === 'default') continue;
         const candidateOptions = buildMergedOptions(globalOptions, commandRegistry[cmdName].options);
@@ -570,7 +586,7 @@ function resolveConflictingCommand(safeArgv, commandRegistry, globalOptions) {
             const parsed = parseArgs({
                 args: safeArgv,
                 options: candidateOptions,
-                strict: false,
+                strict: true,
                 allowPositionals: true,
             });
             if (parsed.positionals[0] === cmdName) {
@@ -580,10 +596,27 @@ function resolveConflictingCommand(safeArgv, commandRegistry, globalOptions) {
                 };
             }
         } catch {
-            // Candidate option types do not match argv
+            if (!fallback) {
+                try {
+                    const loose = parseArgs({
+                        args: safeArgv,
+                        options: candidateOptions,
+                        strict: false,
+                        allowPositionals: true,
+                    });
+                    if (loose.positionals[0] === cmdName) {
+                        fallback = {
+                            positionals: loose.positionals,
+                            values: loose.values,
+                        };
+                    }
+                } catch {
+                    // Candidate option types do not match argv
+                }
+            }
         }
     }
-    return null;
+    return fallback;
 }
 
 function buildDiscoveryOptions(baseOptions, commandRegistry) {
@@ -700,19 +733,26 @@ export function defineCli({
             prelimError = err;
         }
 
-        if (
-            conflictingOptionKeys.size > 0 &&
-            (prelimError ||
-                prelimPositionals[0] === undefined ||
-                !Object.hasOwn(commandRegistry, prelimPositionals[0]))
-        ) {
-            const resolved = resolveConflictingCommand(safeArgv, commandRegistry, globalOptions);
-            if (resolved) {
-                prelimPositionals = resolved.positionals;
-                prelimValues = resolved.values;
-                prelimError = null;
-                if (typeof prelimValues.json === 'boolean') {
-                    jsonMode = prelimValues.json || jsonMode;
+        if (conflictingOptionKeys.size > 0) {
+            const prelimCmd =
+                !prelimError &&
+                prelimPositionals[0] !== undefined &&
+                Object.hasOwn(commandRegistry, prelimPositionals[0])
+                    ? commandRegistry[prelimPositionals[0]]
+                    : null;
+            const prelimStrictOk = prelimCmd
+                ? canParseStrictly(safeArgv, prelimCmd.options, globalOptions)
+                : false;
+
+            if (prelimError || !prelimCmd || !prelimStrictOk) {
+                const resolved = resolveConflictingCommand(safeArgv, commandRegistry, globalOptions);
+                if (resolved) {
+                    prelimPositionals = resolved.positionals;
+                    prelimValues = resolved.values;
+                    prelimError = null;
+                    if (typeof prelimValues.json === 'boolean') {
+                        jsonMode = prelimValues.json || jsonMode;
+                    }
                 }
             }
         }

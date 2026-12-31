@@ -45,7 +45,7 @@ export function createScheduler() {
         if (existing?.job) {
             existing.job.stop();
         }
-        jobs.set(name, { name, schedule, handler, options, job: null });
+        jobs.set(name, { name, schedule, handler, options, job: null, immediateRan: false });
     }
 
     /**
@@ -68,7 +68,8 @@ export function createScheduler() {
                 }
             });
 
-            if (entry.options?.runImmediately) {
+            if (entry.options?.runImmediately && !entry.immediateRan) {
+                entry.immediateRan = true;
                 console.log(`   ▶️  Running ${name} immediately...`);
                 Promise.resolve()
                     .then(() => entry.handler())
@@ -84,6 +85,9 @@ export function createScheduler() {
      */
     function stop() {
         stopJobs();
+        for (const [, entry] of jobs) {
+            entry.immediateRan = false;
+        }
         console.log('⏹️  Scheduler stopped.');
     }
 

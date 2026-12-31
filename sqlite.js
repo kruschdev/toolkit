@@ -173,11 +173,17 @@ export function openSqliteDb(dbPath = ':memory:', options = {}) {
         const res = stmt.run(...normalizeParams(params));
         const rawRowid = res?.lastInsertRowid ?? 0;
         const lastInsertRowidBigInt = typeof rawRowid === 'bigint' ? rawRowid : BigInt(rawRowid);
-        return {
+        const out = {
             changes: Number(res?.changes ?? 0),
             lastInsertRowid: Number(rawRowid),
-            lastInsertRowidBigInt,
         };
+        Object.defineProperty(out, 'lastInsertRowidBigInt', {
+            value: lastInsertRowidBigInt,
+            enumerable: false,
+            configurable: true,
+            writable: false,
+        });
+        return out;
     }
 
     function query(sql, params = []) {

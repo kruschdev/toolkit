@@ -5,14 +5,60 @@
  */
 
 /**
+ * Peel only outer `<think>...</think>` blocks and outer markdown code fences
+ * without mutating tags or backticks embedded inside JSON string literals.
+ *
+ * @param {string} source - Raw response text
+ * @returns {string} Unwrapped text
+ */
+function stripOuterWrappers(source) {
+    let out = source.trim();
+    let changed = true;
+    while (changed) {
+        changed = false;
+        const nextThinkStart = out.replace(/^<think>[\s\S]*?<\/think>\s*/i, '');
+        if (nextThinkStart !== out) {
+            out = nextThinkStart.trim();
+            changed = true;
+            continue;
+        }
+        const nextThinkEnd = out.replace(/\s*<think>[\s\S]*?<\/think>$/i, '');
+        if (nextThinkEnd !== out) {
+            out = nextThinkEnd.trim();
+            changed = true;
+            continue;
+        }
+        const fenceMatch = out.match(/^```(?:json|javascript|js)?[ \t]*\r?\n?([\s\S]*?)\r?\n?[ \t]*```$/i);
+        if (fenceMatch) {
+            out = fenceMatch[1].trim();
+            changed = true;
+        }
+    }
+    return out;
+}
+
+/**
  * Extract the first balanced JSON object or array from mixed text,
  * respecting string quotes and backslash escapes.
  *
  * @param {string} source - Text to scan
+ * @param {object} [options] - Scan options
+ * @param {boolean} [options.skipThinkBlocks=false] - Skip closed `<think>...</think>` blocks encountered outside JSON
  * @returns {object|array|undefined} First valid parsed JSON object/array, or undefined if none found
  */
-function extractFirstBalancedJson(source) {
+function extractFirstBalancedJson(source, options = {}) {
+    const skipThinkBlocks = Boolean(options.skipThinkBlocks);
+    const lowerSource = skipThinkBlocks ? source.toLowerCase() : '';
+
     for (let start = 0; start < source.length; start++) {
+        if (skipThinkBlocks && lowerSource.startsWith('<think>', start)) {
+            const closeIdx = lowerSource.indexOf('</think>', start + 7);
+            if (closeIdx !== -1) {
+                start = closeIdx + 7;
+                continue;
+            }
+        }
+
         const opener = source[start];
         if (opener !== '{' && opener !== '[') {
             continue;
@@ -84,7 +130,31 @@ export function parseAIJson(text, options = {}) {
         // Continue to next strategy
     }
 
-    // Strategy 1: Strip <think> blocks, markdown code fences, and try direct parse
+    // Strategy 1: Unwrap only outer <think> blocks and outer markdown fences so tags inside JSON strings stay verbatim
+    const unwrapped = stripOuterWrappers(text);
+    try {
+        return JSON.parse(unwrapped);
+    } catch {
+        // Continue to next strategy
+    }
+
+    if (options.allowPartial) {
+        const unwrappedBalanced = extractFirstBalancedJson(unwrapped, { skipThinkBlocks: true });
+        if (unwrappedBalanced !== undefined) {
+            return unwrappedBalanced;
+        }
+    }
+
+    const unwrappedMatch = unwrapped.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+    if (unwrappedMatch) {
+        try {
+            return JSON.parse(unwrappedMatch[1]);
+        } catch {
+            // Continue to next strategy
+        }
+    }
+
+    // Strategy 2: Strip all <think> blocks and markdown code fences as fallback
     const stripped = text
         .replace(/<think>[\s\S]*?<\/think>/gi, '')
         .replace(/```(?:json|javascript|js)?\n?/gi, '')
@@ -97,7 +167,7 @@ export function parseAIJson(text, options = {}) {
         // Continue to next strategy
     }
 
-    // Strategy 2: Find the first balanced or matching { ... } or [ ... ] block
+    // Strategy 3: Find the first balanced or matching { ... } or [ ... ] block in stripped text
     if (options.allowPartial) {
         const balanced = extractFirstBalancedJson(stripped);
         if (balanced !== undefined) {
@@ -114,7 +184,7 @@ export function parseAIJson(text, options = {}) {
         }
     }
 
-    // Strategy 3: Try to find JSON in the original text (before stripping)
+    // Strategy 4: Try to find JSON in the original text (before stripping)
     if (options.allowPartial) {
         const rawBalanced = extractFirstBalancedJson(text);
         if (rawBalanced !== undefined) {

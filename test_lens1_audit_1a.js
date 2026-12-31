@@ -144,7 +144,7 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
         async end() {},
     };
 
-    // 1. SAVEPOINT isolates pgvector failure
+    // 1. SAVEPOINT isolates pgvector failure, scopes PK to (project_id, id), and migrates start_sec/end_sec to NUMERIC(12,3)
     await client.initializeSchema();
     const sqls = queries.map((q) => q.sql);
     assert.ok(sqls.includes('SAVEPOINT sp_pgvector'));
@@ -152,9 +152,14 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     assert.ok(sqls.includes('RELEASE SAVEPOINT sp_pgvector'));
     assert.ok(sqls.includes('COMMIT'));
     assert.ok(sqls.some((s) => s.includes('bbox JSONB')));
+    assert.ok(sqls.some((s) => s.includes('PRIMARY KEY (project_id, id)')));
+    assert.ok(sqls.some((s) => s.includes('start_sec NUMERIC(12,3)')));
+    assert.ok(sqls.some((s) => s.includes('end_sec NUMERIC(12,3)')));
+    assert.ok(sqls.some((s) => s.includes('ALTER TABLE roughin_video_evidence ALTER COLUMN start_sec TYPE NUMERIC(12,3)')));
+    assert.ok(sqls.some((s) => s.includes('ALTER TABLE roughin_video_evidence ALTER COLUMN end_sec TYPE NUMERIC(12,3)')));
     assert.equal(releasedWith[0], undefined);
 
-    // 2. syncEvidenceIndex preserves subsecond IDs, confidence=0, bbox, and updates timestamps
+    // 2. syncEvidenceIndex preserves subsecond IDs, confidence=0, bbox, ON CONFLICT (project_id, id), and legacy ID cleanup
     queries.length = 0;
     const evqa = new EvidenceGroundingEngine('proj-1');
     evqa.indexEvidence({
@@ -181,10 +186,47 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     assert.match(inserts[1].params[0], /1\.3.*2\.3/);
     assert.equal(inserts[0].params[8], JSON.stringify([10, 20, 30, 40]));
     assert.equal(inserts[0].params[9], 0);
+    assert.match(inserts[0].sql, /ON CONFLICT \(project_id, id\)/);
     assert.match(inserts[0].sql, /updated_at = NOW\(\)/);
+    const deletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
+    assert.equal(deletes.length, 2);
+    assert.deepEqual(deletes[0].params, ['proj-1', 'evidence-clip.mp4-1-2', 'clip.mp4', 1.1, 2.1]);
 
-    // 3. loadEvidenceEngine restores bbox and confidence=0
-    const loaded = await client.loadEvidenceEngine('proj-1');
+    // 2b. Two projects indexing identical clip.mp4 interval 1.101-2.1 stay scoped by project_id, and integer-second IDs skip legacy delete
+    queries.length = 0;
+    const evqaA = new EvidenceGroundingEngine('proj-A');
+    evqaA.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.101, endSec: 2.1, description: 'A' });
+    evqaA.indexEvidence({ sourceClip: 'clip.mp4', startSec: 3, endSec: 4, description: 'A-int' });
+    const evqaB = new EvidenceGroundingEngine('proj-B');
+    evqaB.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.101, endSec: 2.1, description: 'B' });
+    await client.syncEvidenceIndex(evqaA);
+    await client.syncEvidenceIndex(evqaB);
+    const multiInserts = queries.filter((q) => q.sql.includes('INSERT INTO roughin_video_evidence'));
+    assert.equal(multiInserts.length, 3);
+    assert.equal(multiInserts[0].params[0], 'evidence-clip.mp4-1.101-2.1');
+    assert.equal(multiInserts[0].params[1], 'proj-A');
+    assert.equal(multiInserts[1].params[0], 'evidence-clip.mp4-3-4');
+    assert.equal(multiInserts[2].params[0], 'evidence-clip.mp4-1.101-2.1');
+    assert.equal(multiInserts[2].params[1], 'proj-B');
+    const multiDeletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
+    assert.equal(multiDeletes.length, 2); // skipped for integer-second 3-4 where legacyId === evidenceId
+    assert.equal(multiDeletes[0].params[0], 'proj-A');
+    assert.equal(multiDeletes[1].params[0], 'proj-B');
+
+    // 3. loadEvidenceEngine restores bbox, confidence=0, and forwards row.id to indexEvidence()
+    const origIndexEvidence = EvidenceGroundingEngine.prototype.indexEvidence;
+    const forwardedIds = [];
+    EvidenceGroundingEngine.prototype.indexEvidence = function spyIndexEvidence(segment) {
+        forwardedIds.push(segment.id);
+        return origIndexEvidence.call(this, segment);
+    };
+    let loaded;
+    try {
+        loaded = await client.loadEvidenceEngine('proj-1');
+    } finally {
+        EvidenceGroundingEngine.prototype.indexEvidence = origIndexEvidence;
+    }
+    assert.deepEqual(forwardedIds, ['evidence-clip.mp4-1.1-2.1', 'evidence-clip.mp4-1.3-2.3']);
     assert.equal(loaded.evidenceIndex.length, 2);
     assert.deepEqual(loaded.evidenceIndex[0].bbox, [10, 20, 30, 40]);
     assert.equal(loaded.evidenceIndex[0].confidence, 0);
@@ -272,7 +314,7 @@ test('dbos.js: healSystemWorkflows enforces PENDING and staleness predicate with
     }
 });
 
-test('db.js & sqlite.js: preserve numeric lastInsertRowid and expose lossless lastInsertRowidBigInt', () => {
+test('db.js & sqlite.js: preserve numeric lastInsertRowid and expose non-enumerable lossless lastInsertRowidBigInt', () => {
     const bigId = 9007199254740993n; // > Number.MAX_SAFE_INTEGER
 
     closeDb();
@@ -283,11 +325,15 @@ test('db.js & sqlite.js: preserve numeric lastInsertRowid and expose lossless la
         assert.equal(res1.lastInsertRowid, 1);
         assert.equal(res1.lastInsertRowidBigInt, 1n);
         assert.equal(res1.changes, 1);
+        assert.equal(Object.getOwnPropertyDescriptor(res1, 'lastInsertRowidBigInt').enumerable, false);
+        assert.deepEqual(Object.keys(res1).sort(), ['changes', 'lastInsertRowid']);
+        assert.deepEqual(JSON.parse(JSON.stringify(res1)), { lastInsertRowid: 1, changes: 1 });
 
         const res2 = dbRun('INSERT INTO items (id, label) VALUES (?, ?)', [bigId, 'big']);
         assert.equal(typeof res2.lastInsertRowid, 'number');
         assert.equal(res2.lastInsertRowidBigInt, bigId);
         assert.equal(res2.changes, 1);
+        assert.doesNotThrow(() => JSON.stringify(res2));
     } finally {
         closeDb();
     }
@@ -299,11 +345,15 @@ test('db.js & sqlite.js: preserve numeric lastInsertRowid and expose lossless la
         assert.equal(r1.lastInsertRowid, 1);
         assert.equal(r1.lastInsertRowidBigInt, 1n);
         assert.equal(r1.changes, 1);
+        assert.equal(Object.getOwnPropertyDescriptor(r1, 'lastInsertRowidBigInt').enumerable, false);
+        assert.deepEqual(Object.keys(r1).sort(), ['changes', 'lastInsertRowid']);
+        assert.deepEqual(JSON.parse(JSON.stringify(r1)), { changes: 1, lastInsertRowid: 1 });
 
         const r2 = store.run('INSERT INTO items (id, label) VALUES (?, ?)', [bigId, 'big']);
         assert.equal(typeof r2.lastInsertRowid, 'number');
         assert.equal(r2.lastInsertRowidBigInt, bigId);
         assert.equal(r2.changes, 1);
+        assert.doesNotThrow(() => JSON.stringify(r2));
     } finally {
         store.close();
     }
@@ -368,6 +418,7 @@ test('http.js: upstream ECONNRESET routes to error handler and primitive return 
         assert.equal(mResp.status, 201);
         assert.equal(await mResp.text(), 'manual');
     } finally {
+        server.closeAllConnections?.();
         await new Promise((resolve) => server.close(resolve));
     }
 });
@@ -386,6 +437,31 @@ test('edge.js: exact HEAD beats GET fallback, null-body statuses, health parity,
     const getRes = await router.fetch(new Request('https://edge.local/resource', { method: 'GET' }));
     assert.equal(getRes.headers.get('X-Handler'), 'GET');
 
+    // 1b. ALL route preserves first-match dispatch for GET and HEAD; HEAD-only deferral does not reorder ALL
+    const allFirstRouter = createEdgeRouter({
+        serviceName: 'edge-all-first',
+        routes: {
+            '/items/current': () => new Response('from-all', { status: 200, headers: { 'X-Handler': 'ALL' } }),
+            'GET /items/:id': ({ params }) => new Response(`item:${params.id}`, { status: 200, headers: { 'X-Handler': 'GET-PARAM' } }),
+        },
+    });
+    const allGet = await allFirstRouter.fetch(new Request('https://edge.local/items/current', { method: 'GET' }));
+    assert.equal(allGet.headers.get('X-Handler'), 'ALL');
+    const allHead = await allFirstRouter.fetch(new Request('https://edge.local/items/current', { method: 'HEAD' }));
+    assert.equal(allHead.headers.get('X-Handler'), 'ALL');
+
+    const getParamFirstRouter = createEdgeRouter({
+        serviceName: 'edge-get-first',
+        routes: {
+            'GET /items/:id': ({ params }) => new Response(`item:${params.id}`, { status: 200, headers: { 'X-Handler': 'GET-PARAM' } }),
+            '/items/current': () => new Response('from-all', { status: 200, headers: { 'X-Handler': 'ALL' } }),
+        },
+    });
+    const paramGet = await getParamFirstRouter.fetch(new Request('https://edge.local/items/current', { method: 'GET' }));
+    assert.equal(paramGet.headers.get('X-Handler'), 'GET-PARAM');
+    const paramHead = await getParamFirstRouter.fetch(new Request('https://edge.local/items/current', { method: 'HEAD' }));
+    assert.equal(paramHead.headers.get('X-Handler'), 'ALL');
+
     // 2. edgeJsonResponse uses null body for 204, 205, 304
     for (const status of [204, 205, 304]) {
         const res = edgeJsonResponse({ ignored: true }, { status });
@@ -401,6 +477,27 @@ test('edge.js: exact HEAD beats GET fallback, null-body statuses, health parity,
     const r401 = await unauthRouter.fetch(new Request('https://edge.local/health'));
     assert.equal(r401.status, 401);
     assert.equal((await r401.json()).error.code, 'UNAUTHORIZED');
+
+    // Thrown errors with details.status or error.details.status === 401 return 401 UNAUTHORIZED
+    const thrownDetails401Router = createEdgeRouter({
+        serviceName: 'edge-h',
+        healthCheck: async () => {
+            throw Object.assign(new Error('probe'), { details: { status: 401 } });
+        },
+    });
+    const td401 = await thrownDetails401Router.fetch(new Request('https://edge.local/health'));
+    assert.equal(td401.status, 401);
+    assert.equal((await td401.json()).error.code, 'UNAUTHORIZED');
+
+    const thrownNested401Router = createEdgeRouter({
+        serviceName: 'edge-h',
+        healthCheck: async () => {
+            throw Object.assign(new Error('nested probe'), { error: { details: { status: 401 } } });
+        },
+    });
+    const tn401 = await thrownNested401Router.fetch(new Request('https://edge.local/health'));
+    assert.equal(tn401.status, 401);
+    assert.equal((await tn401.json()).error.code, 'UNAUTHORIZED');
 
     const unreadyRouter = createEdgeRouter({
         serviceName: 'edge-h',
@@ -574,6 +671,9 @@ test('cli.js: resolves conflicting option types across subcommands', async () =>
                 options: { target: { type: 'string' } },
                 run: ({ values }) => ({ cmd: 'beta', target: values.target }),
             },
+            status: {
+                run: () => ({ cmd: 'status' }),
+            },
         },
     });
 
@@ -583,6 +683,14 @@ test('cli.js: resolves conflicting option types across subcommands', async () =>
     const rBeta = await cli.run(['--target', 'prod', 'beta'], io);
     assert.equal(rBeta.exitCode, 0);
     assert.deepEqual(rBeta.result, { cmd: 'beta', target: 'prod' });
+
+    const rBetaStatus = await cli.run(['--target', 'status', 'beta'], io);
+    assert.equal(rBetaStatus.exitCode, 0);
+    assert.deepEqual(rBetaStatus.result, { cmd: 'beta', target: 'status' });
+
+    const rBadStatus = await cli.run(['--target', 'status'], io);
+    assert.equal(rBadStatus.exitCode, 1);
+    assert.equal(rBadStatus.result.error.code, 'INVALID_ARGS');
 
     const rBetaEq = await cli.run(['--target=staging', 'beta'], io);
     assert.equal(rBetaEq.exitCode, 0);
@@ -620,15 +728,26 @@ test('scheduler.js: start() is idempotent without orphaned jobs and sync throw i
         assert.equal(tasks.length, 2);
         assert.equal(stopCalls, 0);
 
-        // Second start() must stop previous handles before replacing
+        // Second start() must stop previous handles before replacing, without re-firing runImmediately
         scheduler.start();
+        await new Promise((r) => setTimeout(r, 20));
         assert.equal(tasks[0].stopped, true);
         assert.equal(tasks[1].stopped, true);
         assert.equal(stopCalls, 2);
         assert.equal(tasks.length, 4);
+        assert.deepEqual(ran, ['sync-throw', 'after-throw']);
 
         scheduler.stop();
         assert.equal(stopCalls, 4);
+
+        // Starting again after stop() IS a stopped-to-running transition, so runImmediately runs once more
+        scheduler.start();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(ran, ['sync-throw', 'after-throw', 'sync-throw', 'after-throw']);
+        assert.equal(tasks.length, 6);
+
+        scheduler.stop();
+        assert.equal(stopCalls, 6);
     } finally {
         cron.schedule = origSchedule;
     }
