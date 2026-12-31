@@ -1146,7 +1146,7 @@ def test_schema_r04_lens5_p1_regressions() -> None:
         for branches in ([nested_int, add_min_20], [add_min_20, nested_int]):
             res_fail = validate_json_schema({"allOf": branches}, {"q": "12"}, coerce=True)
             assert res_fail["ok"] is False, f"{inner_comb} bypassed MINIMUM: {res_fail}"
-            assert any(i["code"] == "MINIMUM" for i in res_fail["error"]["details"]["issues"])
+            assert "MINIMUM" in _collect_issue_codes(res_fail["error"]["details"]["issues"])
 
             res_ok = validate_json_schema({"allOf": branches}, {"q": "25"}, coerce=True)
             assert res_ok["ok"] is True
@@ -1398,3 +1398,190 @@ def test_schema_r05_lens5_p1_regressions() -> None:
         )
         assert res_bound_fail["ok"] is False
         assert "MAXIMUM" in _collect_issue_codes(res_bound_fail["error"]["details"]["issues"])
+
+
+def test_schema_r06_exact_combinator_substitution_regressions() -> None:
+    for combinator in ("anyOf", "oneOf"):
+        # Astra P1-01: tuple coercion + branch uniqueItems falls through to {}
+        res_p1_01 = validate_json_schema(
+            {"type": "array", combinator: [{"uniqueItems": True}, {}]},
+            (1, 1),
+            coerce=True,
+        )
+        assert res_p1_01["ok"] is True, f"P1-01 {combinator}: {res_p1_01}"
+        assert res_p1_01["data"] == [1, 1]
+
+        # Astra P1-02: tuple exports both _out_item_schemas and _out_unique_items
+        res_p1_02_fail = validate_json_schema(
+            {"type": "array", combinator: [{"items": {"type": "integer"}, "uniqueItems": True}]},
+            ("1", 1),
+            coerce=True,
+        )
+        assert res_p1_02_fail["ok"] is False, f"P1-02 {combinator} should fail: {res_p1_02_fail}"
+        assert "UNIQUE_ITEMS" in _collect_issue_codes(res_p1_02_fail["error"]["details"]["issues"])
+
+        res_p1_02_ok = validate_json_schema(
+            {"type": "array", combinator: [{"items": {"type": "integer"}}]},
+            ("1", 1),
+            coerce=True,
+        )
+        assert res_p1_02_ok["ok"] is True, f"P1-02 {combinator} coerce failed: {res_p1_02_ok}"
+        assert res_p1_02_ok["data"] == [1, 1]
+
+        # Astra P1-03: sibling allOf default checked against combinator branch minimum
+        res_p1_03 = validate_json_schema(
+            {
+                "allOf": [{"properties": {"x": {"default": 1}}}],
+                combinator: [{"properties": {"x": {"default": 2, "minimum": 2}}}, {}],
+            },
+            {},
+        )
+        assert res_p1_03["ok"] is True, f"P1-03 {combinator}: {res_p1_03}"
+        assert res_p1_03["data"] == {"x": 1}
+
+        # Astra P1-05: parent required / minProperties / maxProperties with nested allOf combinator
+        res_p1_05_req = validate_json_schema(
+            {"required": ["x"], "allOf": [{combinator: [{}, {"properties": {"x": {"default": 1}}}]}]},
+            {},
+        )
+        assert res_p1_05_req["ok"] is True, f"P1-05 req {combinator}: {res_p1_05_req}"
+        assert res_p1_05_req["data"] == {"x": 1}
+
+        res_p1_05_min = validate_json_schema(
+            {"minProperties": 1, "allOf": [{combinator: [{}, {"properties": {"x": {"default": 1}}}]}]},
+            {},
+        )
+        assert res_p1_05_min["ok"] is True, f"P1-05 min {combinator}: {res_p1_05_min}"
+        assert res_p1_05_min["data"] == {"x": 1}
+
+        res_p1_05_max = validate_json_schema(
+            {"maxProperties": 0, "allOf": [{combinator: [{}, {"properties": {"x": {"default": 1}}}]}]},
+            {},
+        )
+        assert res_p1_05_max["ok"] is True, f"P1-05 max {combinator}: {res_p1_05_max}"
+        assert res_p1_05_max["data"] == {}
+
+        # Astra P1-06: nested combinators inside allOf against sibling items coercion
+        res_p1_06 = validate_json_schema(
+            {"allOf": [{"items": {"type": "integer"}}, {"anyOf": [{combinator: [{"uniqueItems": True}, {}]}]}]},
+            ["1", 1],
+            coerce=True,
+        )
+        assert res_p1_06["ok"] is True, f"P1-06 {combinator}: {res_p1_06}"
+        assert res_p1_06["data"] == [1, 1]
+
+        # Astra P1-07: exact integer coercion through nested allOf + combinator type: number
+        res_p1_07 = validate_json_schema(
+            {"type": "integer", "allOf": [{combinator: [{"type": "number"}]}]},
+            "9007199254740993",
+            coerce=True,
+        )
+        assert res_p1_07["ok"] is True, f"P1-07 {combinator}: {res_p1_07}"
+        assert res_p1_07["data"] == 9007199254740993
+        assert type(res_p1_07["data"]) is int
+
+        # Astra P1-08: exact integer retry succeeds against minimum > float64 precision; maximum still fails
+        res_p1_08_ok = validate_json_schema(
+            {"type": "integer", combinator: [{"type": "number", "minimum": 9007199254740993}]},
+            "9007199254740993",
+            coerce=True,
+        )
+        assert res_p1_08_ok["ok"] is True, f"P1-08 min {combinator}: {res_p1_08_ok}"
+        assert res_p1_08_ok["data"] == 9007199254740993
+        assert type(res_p1_08_ok["data"]) is int
+
+        res_p1_08_fail = validate_json_schema(
+            {"type": "integer", combinator: [{"type": "number", "maximum": 9007199254740992}]},
+            "9007199254740993",
+            coerce=True,
+        )
+        assert res_p1_08_fail["ok"] is False, f"P1-08 max {combinator} should fail: {res_p1_08_fail}"
+        assert "MAXIMUM" in _collect_issue_codes(res_p1_08_fail["error"]["details"]["issues"])
+
+    # Astra P1-04: sibling anyOf + oneOf with parent required / minProperties
+    res_p1_04_req = validate_json_schema(
+        {"required": ["x"], "anyOf": [{}], "oneOf": [{"properties": {"x": {"default": 1}}}]},
+        {},
+    )
+    assert res_p1_04_req["ok"] is True, res_p1_04_req
+    assert res_p1_04_req["data"] == {"x": 1}
+
+    res_p1_04_min = validate_json_schema(
+        {"minProperties": 1, "anyOf": [{}], "oneOf": [{"properties": {"x": {"default": 1}}}]},
+        {},
+    )
+    assert res_p1_04_min["ok"] is True, res_p1_04_min
+    assert res_p1_04_min["data"] == {"x": 1}
+
+    # Carbon R06 P1-1: tuple coercion + uniqueItems rejects failing branch and falls through accurately
+    res_carbon_1a_fail = validate_json_schema(
+        {"type": "array", "uniqueItems": True, "anyOf": [{"items": {"type": "integer"}}]},
+        ("1", 1),
+        coerce=True,
+    )
+    assert res_carbon_1a_fail["ok"] is False, res_carbon_1a_fail
+    assert "UNIQUE_ITEMS" in _collect_issue_codes(res_carbon_1a_fail["error"]["details"]["issues"])
+
+    res_carbon_1a = validate_json_schema(
+        {"type": "array", "uniqueItems": True, "anyOf": [{"items": {"type": "integer"}}, {}]},
+        ("1", 1),
+        coerce=True,
+    )
+    assert res_carbon_1a["ok"] is True, res_carbon_1a
+    assert res_carbon_1a["data"] == ["1", 1]
+
+    res_carbon_1b_fail = validate_json_schema(
+        {"allOf": [{"items": {"type": "integer"}}, {"anyOf": [{"type": "array", "uniqueItems": True}]}]},
+        ("1", 1),
+        coerce=True,
+    )
+    assert res_carbon_1b_fail["ok"] is False, res_carbon_1b_fail
+    assert "UNIQUE_ITEMS" in _collect_issue_codes(res_carbon_1b_fail["error"]["details"]["issues"])
+
+    res_carbon_1b = validate_json_schema(
+        {"allOf": [{"items": {"type": "integer"}}, {"anyOf": [{"type": "array", "uniqueItems": True}, {}]}]},
+        ("1", 1),
+        coerce=True,
+    )
+    assert res_carbon_1b["ok"] is True, res_carbon_1b
+    assert res_carbon_1b["data"] == ("1", 1)
+
+    # Carbon R06 P1-2: additionalProperties: False with allOf declared prop + nested anyOf
+    res_carbon_2 = validate_json_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "allOf": [{"properties": {"x": {"type": "integer"}}}, {"anyOf": [{}]}],
+        },
+        {"x": 1},
+    )
+    assert res_carbon_2["ok"] is True, res_carbon_2
+    assert res_carbon_2["data"] == {"x": 1}
+
+    res_carbon_2_req = validate_json_schema(
+        {
+            "type": "object",
+            "required": ["x"],
+            "allOf": [{"properties": {"x": {"type": "integer"}}}, {"anyOf": [{}]}],
+        },
+        {},
+    )
+    assert res_carbon_2_req["ok"] is False
+    assert "REQUIRED" in _collect_issue_codes(res_carbon_2_req["error"]["details"]["issues"])
+
+    res_carbon_2_min = validate_json_schema(
+        {
+            "type": "object",
+            "minProperties": 1,
+            "allOf": [{"properties": {"x": {"type": "integer"}}}, {"anyOf": [{}]}],
+        },
+        {},
+    )
+    assert res_carbon_2_min["ok"] is False
+    assert "MIN_PROPERTIES" in _collect_issue_codes(res_carbon_2_min["error"]["details"]["issues"])
+
+    # Branch budget guard prevents exponential DoS on adversarial combinators
+    adversarial = {"allOf": [{"oneOf": [{"const": 1}, {"const": 1}]} for _ in range(12)]}
+    res_budget = validate_json_schema(adversarial, 1)
+    assert res_budget["ok"] is False
+    assert res_budget["error"]["code"] == "SCHEMA_BRANCH_LIMIT"
