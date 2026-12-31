@@ -142,7 +142,7 @@ export class PhysCaPPolicyGenerator {
     const violations = validations.filter(v => !v.compliant).map(v => v.violation);
 
     // Formulate executable code-as-policy representation with safe JS string literal serialization
-    const safeCommentIntent = String(taskIntent ?? '').replace(/[\r\n]+/g, ' ');
+    const safeCommentIntent = String(taskIntent ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ');
     const safeViolationLiteral = JSON.stringify(`PhysCaP Safety Abort: Physical code constraints violated: ${violations.join('; ')}`);
     const safeLogLiteral = JSON.stringify(`🚀 Executing grounded physical action: ${taskIntent}`);
     const safeTaskLiteral = JSON.stringify(String(taskIntent ?? ''));

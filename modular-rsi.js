@@ -322,11 +322,36 @@ export function createSelfImprovementMemory(initialState = {}) {
             const existingIdx = problems.findIndex((p) => normalizeRootCauseKey(p.name) === normalizeRootCauseKey(name));
             if (existingIdx !== -1) {
                 const target = problems[existingIdx];
-                if (rawProblem.id && rawProblem.id !== target.id) {
-                    aliases[String(rawProblem.id)] = target.id;
+                const sourceId = rawProblem.id ? String(rawProblem.id).trim() : null;
+                if (sourceId && sourceId !== target.id) {
+                    aliases[sourceId] = target.id;
                 }
                 target.opened_round = Math.min(target.opened_round, openedRound);
-                target.attempts.push(...incomingAttempts);
+                const targetByKey = new Map();
+                for (const existingAttempt of target.attempts) {
+                    const key = `${existingAttempt.round}.${existingAttempt.sample}`;
+                    if (!targetByKey.has(key)) targetByKey.set(key, []);
+                    targetByKey.get(key).push(existingAttempt);
+                }
+                const mergedIncoming = incomingAttempts.map((srcAttempt) => {
+                    const key = `${srcAttempt.round}.${srcAttempt.sample}`;
+                    const colliding = targetByKey.get(key);
+                    if (colliding && colliding.length > 0) {
+                        for (const tAttempt of colliding) {
+                            if (!tAttempt.originAttemptId) {
+                                tAttempt.originAttemptId = `${target.id}@R${tAttempt.round}.${tAttempt.sample}`;
+                            }
+                        }
+                    }
+                    if (sourceId && sourceId !== target.id && !srcAttempt.originAttemptId) {
+                        return {
+                            ...srcAttempt,
+                            originAttemptId: `${sourceId}@R${srcAttempt.round}.${srcAttempt.sample}`
+                        };
+                    }
+                    return srcAttempt;
+                });
+                target.attempts.push(...mergedIncoming);
                 if (
                     Number.isInteger(rawProblem.last_used_round) ||
                     Number.isInteger(rawProblem.usage_count)
@@ -500,12 +525,13 @@ export function createSelfImprovementMemory(initialState = {}) {
                             tAttempt.originAttemptId = `${targetEntry.id}@R${tAttempt.round}.${tAttempt.sample}`;
                         }
                     }
-                    return {
-                        ...srcAttempt,
-                        originAttemptId: srcAttempt.originAttemptId || `${sourceEntry.id}@R${srcAttempt.round}.${srcAttempt.sample}`
-                    };
                 }
-                return srcAttempt;
+                return srcAttempt.originAttemptId
+                    ? srcAttempt
+                    : {
+                        ...srcAttempt,
+                        originAttemptId: `${sourceEntry.id}@R${srcAttempt.round}.${srcAttempt.sample}`
+                    };
             });
             targetEntry.attempts = [...targetEntry.attempts, ...mergedSourceAttempts].sort(
                 (a, b) => (a.round - b.round) || (a.sample - b.sample)
@@ -569,8 +595,15 @@ export function createSelfImprovementMemory(initialState = {}) {
                 || p.attempts.find((a) => !a.originAttemptId && a.round === round && a.sample === sample)
                 || (resolvedPid === rawPid ? p.attempts.find((a) => a.round === round && a.sample === sample) : null);
             if (!found) return null;
+            const collisionCount = p.attempts.reduce(
+                (n, a) => n + (a.round === found.round && a.sample === found.sample ? 1 : 0),
+                0
+            );
+            const resolvedAttemptId = collisionCount > 1
+                ? (found.originAttemptId || `${p.id}@R${found.round}.${found.sample}`)
+                : `${p.id}@R${found.round}.${found.sample}`;
             return {
-                attemptId: byOrigin ? byOrigin.originAttemptId : `${p.id}@R${found.round}.${found.sample}`,
+                attemptId: resolvedAttemptId,
                 problemId: p.id,
                 rootCause: p.name,
                 attempt: cloneJson(found)
@@ -1460,8 +1493,10 @@ export function createRejectionLedger(options = {}) {
         const firstRound = hasExplicitFirstRound ? raw.firstRound : round;
         const lastRound = hasExplicitLastRound ? raw.lastRound : Math.max(firstRound, round);
         const scrubbedExcerpt = scrubTaskIdentifiers(String(raw.ruleExcerpt || raw.rationale || '').trim()).slice(0, 400);
-        const hurtIds = uniqueStringList(raw.hurtIds || raw.gateResult?.hurtIds);
-        const helpedIds = uniqueStringList(raw.helpedIds || raw.gateResult?.helpedIds);
+        const hasHurtIds = Array.isArray(raw.hurtIds) || Array.isArray(raw.gateResult?.hurtIds);
+        const hasHelpedIds = Array.isArray(raw.helpedIds) || Array.isArray(raw.gateResult?.helpedIds);
+        const hurtIds = uniqueStringList(raw.hurtIds !== undefined ? raw.hurtIds : raw.gateResult?.hurtIds);
+        const helpedIds = uniqueStringList(raw.helpedIds !== undefined ? raw.helpedIds : raw.gateResult?.helpedIds);
         const meanGain = Number.isFinite(Number(raw.meanGain ?? raw.gateResult?.meanGain))
             ? Number(raw.meanGain ?? raw.gateResult?.meanGain)
             : null;
@@ -1484,11 +1519,11 @@ export function createRejectionLedger(options = {}) {
             }
             if (meanGain !== null) existing.meanGain = meanGain;
             if (hurtPenalty !== null) existing.hurtPenalty = hurtPenalty;
-            if (hurtIds.length > 0) {
+            if (hasHurtIds) {
                 existing.hurtIds = hurtIds;
                 existing.hurtCount = hurtIds.length;
             }
-            if (helpedIds.length > 0) {
+            if (hasHelpedIds) {
                 existing.helpedIds = helpedIds;
                 existing.helpedCount = helpedIds.length;
             }
@@ -2212,21 +2247,52 @@ function sanitizeSpliceSeedMessages(messages) {
         }
         if (tail.role === 'tool') {
             let k = cloned.length - 1;
-            const respondedIds = new Set();
             while (k >= 0 && cloned[k].role === 'tool') {
-                if (cloned[k].tool_call_id) respondedIds.add(String(cloned[k].tool_call_id));
                 k -= 1;
             }
             const prev = k >= 0 ? cloned[k] : null;
             const isPrevAssistantToolCall = Boolean(
                 prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls)
             );
+            const toolMessages = cloned.slice(k + 1);
             const expectedIds = isPrevAssistantToolCall
-                ? prev.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean)
+                ? prev.tool_calls.map((tc) => (typeof tc?.id === 'string' ? tc.id.trim() : ''))
                 : [];
-            const allMatched =
-                expectedIds.length > 0 && expectedIds.every((id) => respondedIds.has(id));
+            const hasValidExpectedIds = expectedIds.length > 0 && expectedIds.every(Boolean);
+            const expectedSet = new Set(expectedIds);
+            const seenResponded = new Set();
+            let allMatched = hasValidExpectedIds;
+            if (allMatched) {
+                for (const tm of toolMessages) {
+                    const tid = typeof tm.tool_call_id === 'string' ? tm.tool_call_id.trim() : '';
+                    if (!tid || !expectedSet.has(tid) || seenResponded.has(tid)) {
+                        allMatched = false;
+                        break;
+                    }
+                    seenResponded.add(tid);
+                }
+                if (allMatched && seenResponded.size !== expectedSet.size) {
+                    allMatched = false;
+                }
+            }
             if (!allMatched) {
+                if (hasValidExpectedIds && expectedSet.size > 0) {
+                    const matchedPrefix = [];
+                    const matchedIds = new Set();
+                    for (const tm of toolMessages) {
+                        const tid = typeof tm.tool_call_id === 'string' ? tm.tool_call_id.trim() : '';
+                        if (tid && expectedSet.has(tid) && !matchedIds.has(tid)) {
+                            matchedIds.add(tid);
+                            matchedPrefix.push(tm);
+                        } else {
+                            break;
+                        }
+                    }
+                    if (matchedIds.size === expectedSet.size) {
+                        cloned.splice(k + 1 + matchedPrefix.length);
+                        continue;
+                    }
+                }
                 cloned.splice(isPrevAssistantToolCall ? Math.max(0, k) : Math.max(0, k + 1));
                 continue;
             }

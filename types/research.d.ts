@@ -131,6 +131,8 @@ export interface RecordPageVideoOptions {
     pointer?: string;
     readyExpression?: string;
     readyTimeoutMs?: number;
+    drainTimeoutMs?: number;
+    closeTimeoutMs?: number;
     settleSeconds?: number;
     killLenis?: boolean;
     crf?: number;
@@ -157,24 +159,40 @@ export interface RecordPageVideoOptions {
     connectFn?: (opts: Record<string, any>) => Promise<any>;
 }
 
-export interface RecordPageVideoResult {
-    ok: boolean;
-    url: string;
-    outputPath: string;
-    frames: number;
-    durationSeconds: number;
-    fps: number;
-    width: number;
-    height: number;
-    angleBackend: string;
-    consoleErrors: string[];
-    pageErrors: string[];
-    unseekableVideos: string[];
-}
+export type RecordPageVideoResult =
+    | {
+        ok: true;
+        url: string;
+        outputPath: string;
+        frames: number;
+        durationSeconds: number;
+        fps: number;
+        width: number;
+        height: number;
+        angleBackend: string;
+        consoleErrors: string[];
+        pageErrors: string[];
+        unseekableVideos: string[];
+    }
+    | {
+        ok: false;
+        url: string;
+        outputPath: string;
+        error: string;
+        frames: number;
+        durationSeconds: number;
+        fps: number;
+        width: number;
+        height: number;
+        angleBackend: string;
+        consoleErrors: string[];
+        pageErrors: string[];
+        unseekableVideos: string[];
+    };
 
 export declare function attachBrowserLifecycleGuard<T = any>(
     browser: T,
-    opts?: { maxLifetimeMs?: number }
+    opts?: { maxLifetimeMs?: number; closeTimeoutMs?: number }
 ): T;
 
 export declare function withBrowser<T = any>(
@@ -518,6 +536,8 @@ export declare class VideoEvidenceSegment {
 }
 
 export declare class EvidenceGroundingEngine {
+    propertyId: string;
+    evidenceIndex: VideoEvidenceSegment[];
     constructor(propertyId?: string);
     indexEvidence(segment: VideoEvidenceSegment | Record<string, any>): VideoEvidenceSegment;
     bulkIndex(segments: ReadonlyArray<VideoEvidenceSegment | Record<string, any>>): VideoEvidenceSegment[];
@@ -594,7 +614,10 @@ export declare class HydraWorldModelEngine {
     constructor(options?: Record<string, any>);
     predictForward(
         initialState: Record<string, any>,
-        actionFlow: ActionFlowSequence | ReadonlyArray<ActionFlowVector | Record<string, any>> | Record<string, any>
+        actionFlow:
+            | ActionFlowSequence
+            | ReadonlyArray<ActionFlowVector | Record<string, any>>
+            | { vectors: ReadonlyArray<ActionFlowVector | Record<string, any>>; [key: string]: any }
     ): Record<string, any>;
     extractInverseActionFlow(demonstration: Record<string, any>): ActionFlowSequence;
     [key: string]: any;

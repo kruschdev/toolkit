@@ -1338,9 +1338,10 @@ export function createToolGraph(tools = [], options = {}) {
                 const stepScale = idx === 0 ? 1.0 : 0.2;
                 const prev = intentEdges?.get(toolName) || 0;
                 const nextWeight = prev + cfg.successBoost * stepScale;
-                if (nextWeight > 0) {
+                const clampedWeight = clampWeight(nextWeight);
+                if (clampedWeight > minWeight) {
                     const edges = ensureIntentEdges();
-                    setBoundedEdgeWeight(edges, toolName, nextWeight);
+                    setBoundedEdgeWeight(edges, toolName, clampedWeight);
                     updatedIntentWeights[toolName] = edges.get(toolName) || 0;
                 }
             }
@@ -1413,9 +1414,10 @@ export function createToolGraph(tools = [], options = {}) {
                     if (executedTools.includes(prodName)) continue;
                     const prev = intentEdges?.get(prodName) || 0;
                     const nextWeight = prev + cfg.gapBoost;
-                    if (nextWeight > 0) {
+                    const clampedWeight = clampWeight(nextWeight);
+                    if (clampedWeight > minWeight) {
                         const edges = ensureIntentEdges();
-                        setBoundedEdgeWeight(edges, prodName, nextWeight);
+                        setBoundedEdgeWeight(edges, prodName, clampedWeight);
                         updatedIntentWeights[prodName] = edges.get(prodName) || 0;
                         gapProducersBoosted.push({ missingType: matchedType, producer: prodName, weight: edges.get(prodName) || 0 });
                     }

@@ -235,7 +235,9 @@ export type StatelessToolHistoryDefectCode =
     | 'MISSING_THOUGHT_SIGNATURE'
     | 'ORPHANED_TOOL_SEARCH_RESULT'
     | 'MISSING_TOOL_SEARCH_RESULT'
-    | 'MISSING_CIRCULATED_TOOL_CONTEXT';
+    | 'MISSING_CIRCULATED_TOOL_CONTEXT'
+    | 'DUPLICATE_TOOL_SEARCH_CALL_ID'
+    | 'DUPLICATE_TOOL_SEARCH_RESULT';
 
 export interface StatelessToolHistoryDefect {
     code: StatelessToolHistoryDefectCode;
@@ -297,6 +299,7 @@ export interface ReadMemoCheckResult {
     callSignature: string;
     preview: string | null;
     result: unknown;
+    digest: string | null;
     hits: number;
     recordedAtMs: number | null;
 }
@@ -305,6 +308,7 @@ export interface ReadMemoStoredEntry {
     callSignature: string;
     preview: string;
     result: unknown;
+    digest: string | null;
     hits: number;
     recordedAtMs: number;
 }
@@ -332,12 +336,13 @@ export interface DeltaContextTracker {
         chunks?: ReadonlyArray<TChunk>,
         options?: { recordSeen?: boolean }
     ) => DeltaFilterResult<TChunk>;
+    getFileDigest: (relPath: string) => string | null;
     hasSeenFileDigest: (relPath: string, digest?: string | null) => boolean;
     recordFileDigest: (relPath: string, digest: string | null) => boolean;
-    checkReadMemo: (callSignature: string) => ReadMemoCheckResult;
+    checkReadMemo: (callSignature: string, expectedDigest?: string | null) => ReadMemoCheckResult;
     recordReadMemo: (
         callSignature: string,
-        entry?: string | { preview?: string; result?: unknown }
+        entry?: string | { preview?: string; result?: unknown; digest?: string | null }
     ) => ReadMemoStoredEntry | null;
     clearReadMemo: () => void;
     getMetrics: () => DeltaContextMetrics;
@@ -720,6 +725,7 @@ export interface InterceptToolCallData {
     stalledStreak?: number;
     bestPassedCases?: number | null;
     callSignature: string;
+    executionId?: string;
     toolName: string;
     isMutating: boolean;
     maxReadStreak: 0;
@@ -746,6 +752,10 @@ export interface RecordToolOutcomeOptions {
     reconciledCallSignature?: string;
     readConsistency?: 'strong' | 'linearizable' | 'primary' | 'eventual';
     authoritativeRead?: boolean;
+    executionId?: string;
+    currentDigest?: string;
+    fileDigest?: string;
+    digest?: string;
     partialStdout?: string;
     stdout?: string;
     stderr?: string;
@@ -928,6 +938,8 @@ export declare function validateGeminiStatelessToolHistory(
         deferredToolNames?: ReadonlyArray<string>;
         deferredMcpServerNames?: ReadonlyArray<string>;
         requireFunctionCallSignature?: boolean;
+        clientSearchName?: string;
+        clientSearchNames?: ReadonlyArray<string>;
     }
 ): StatelessToolHistoryValidationResult;
 

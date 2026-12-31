@@ -110,7 +110,7 @@ Current State: ${JSON.stringify(context.state || {}, null, 2)}`;
             const totalDurationMs = Date.now() - startMs;
 
             const obs = execResult.result;
-            const obsText = typeof obs === 'string' ? obs : JSON.stringify(obs || '');
+            const obsText = typeof obs === 'string' ? obs : JSON.stringify(obs ?? '');
             let isError;
             if (obs && typeof obs === 'object' && typeof obs.isError === 'boolean') {
                 isError = obs.isError;
@@ -123,7 +123,12 @@ Current State: ${JSON.stringify(context.state || {}, null, 2)}`;
             const matchesExpectedSignature = (hypothesis) => {
                 const sig = hypothesis?.expectedObservationSignature;
                 if (sig === undefined || sig === null) return true;
-                if (sig instanceof RegExp) return sig.test(obsText);
+                if (sig instanceof RegExp) {
+                    const testRe = sig.global || sig.sticky
+                        ? new RegExp(sig.source, sig.flags.replace(/[gy]/g, ''))
+                        : sig;
+                    return testRe.test(obsText);
+                }
                 const trimmed = String(sig).trim();
                 if (!trimmed) return true;
                 return obsText.toLowerCase().includes(trimmed.toLowerCase());

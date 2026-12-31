@@ -625,25 +625,56 @@ test('spec-verifier: preserves decimal points in anchored numeric answers and us
 // 5. tool-graph.js
 // ---------------------------------------------------------------------------
 
-test('tool-graph: reportOutcome failure without positive edges does not evict existing LRU intent', () => {
+test('tool-graph: reportOutcome failure or below-minWeight edge does not evict live LRU intents at clamped capacity (8)', () => {
     const tg = createToolGraph(
         [
             { name: 'read_doc', description: 'Read a document', parameters: { type: 'object', properties: {} } },
             { name: 'write_doc', description: 'Write a document', parameters: { type: 'object', properties: {} } }
         ],
-        { maxIntents: 1 }
+        { maxIntents: 1, minWeight: 0.5, successBoost: 0.6, gapBoost: 0.2 }
     );
 
-    tg.reportOutcome({ task: 'read quarterly report', tools: ['read_doc'], success: true });
+    // Fill all 8 slots (actual minimum clamped maxIntents capacity)
+    const expectedKeys = [];
+    for (let i = 0; i < 8; i += 1) {
+        tg.reportOutcome({ task: `readquarterly${String.fromCharCode(97 + i)} alpha${i}`, tools: ['read_doc'], success: true });
+    }
     const before = tg.exportState();
-    assert.equal(before.data.intents.length, 1);
-    const originalKey = before.data.intents[0].intentSignature;
+    assert.equal(before.data.intents.length, 8);
+    for (const entry of before.data.intents) expectedKeys.push(entry.intentSignature);
 
-    // Failure with no gap producer must NOT insert into LRU and evict originalKey
-    tg.reportOutcome({ task: 'unrelated failing task', tools: ['write_doc'], success: false });
-    const after = tg.exportState();
-    assert.equal(after.data.intents.length, 1);
-    assert.equal(after.data.intents[0].intentSignature, originalKey);
+    // Failure with a gap producer whose clamped weight (0.2) is <= minWeight (0.5) must NOT evict live intents
+    const tgGap = createToolGraph(
+        [
+            { name: 'produce_tok', description: 'Produce auth token', produces: ['auth:token'], parameters: { type: 'object', properties: {} } },
+            { name: 'consume_tok', description: 'Consume auth token', consumes: ['auth:token'], parameters: { type: 'object', properties: {} } }
+        ],
+        { maxIntents: 1, minWeight: 0.5, successBoost: 0.6, gapBoost: 0.2 }
+    );
+    const gapKeys = [];
+    for (let i = 0; i < 8; i += 1) {
+        tgGap.reportOutcome({ task: `taskgroup${String.fromCharCode(97 + i)} beta${i}`, tools: ['consume_tok'], success: true });
+    }
+    const beforeGap = tgGap.exportState();
+    assert.equal(beforeGap.data.intents.length, 8);
+    for (const entry of beforeGap.data.intents) gapKeys.push(entry.intentSignature);
+
+    tgGap.reportOutcome({ task: 'newlowweighttask zeta', tools: ['consume_tok'], success: false, missingInput: 'auth:token' });
+    const afterGap = tgGap.exportState();
+    assert.equal(afterGap.data.intents.length, 8);
+    assert.deepEqual(
+        afterGap.data.intents.map((e) => e.intentSignature).sort(),
+        [...gapKeys].sort()
+    );
+
+    // Failure with no gap producer must NOT insert into LRU or evict live intents
+    tg.reportOutcome({ task: 'unrelated failing task omega', tools: ['write_doc'], success: false });
+    const afterFail = tg.exportState();
+    assert.equal(afterFail.data.intents.length, 8);
+    assert.deepEqual(
+        afterFail.data.intents.map((e) => e.intentSignature).sort(),
+        [...expectedKeys].sort()
+    );
 });
 
 // ---------------------------------------------------------------------------
@@ -688,4 +719,263 @@ test('trajectory-guard: sanitizeAgentMessage normalizes structured content array
     });
     assert.equal(infected.isSafe, false);
     assert.equal(infected.isInfected, true);
+});
+
+// ---------------------------------------------------------------------------
+// R02 Regression Tests — Lens 3 Batch 3A
+// ---------------------------------------------------------------------------
+
+test('R02 grounded-harness: ALREADY_APPLIED requires exact signature when multiple writes pending and unrelated read_file does not unlock', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const w1 = loop.interceptToolCall('write_file', { path: 'r02_a.js', content: '1' }, { isMutating: true });
+    loop.recordToolOutcome(w1.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+
+    const w2 = loop.interceptToolCall('write_file', { path: 'r02_b.js', content: '2' }, { isMutating: true });
+    loop.recordToolOutcome(w2.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+
+    // Unqualified ALREADY_APPLIED must NOT promote either write
+    const rAmb = loop.interceptToolCall('read_file', { path: 'r02_b.js' }, { isMutating: false });
+    loop.recordToolOutcome(rAmb.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        reconciledOutcome: 'ALREADY_APPLIED'
+    });
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_a.js', content: '1' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_b.js', content: '2' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Unrelated successful read_file with no reconciledOutcome must NOT unlock either write
+    const rUnrel = loop.interceptToolCall('read_file', { path: 'other.txt' }, { isMutating: false });
+    loop.recordToolOutcome(rUnrel.data.callSignature, { ok: true, isMutating: false });
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_a.js', content: '1' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_b.js', content: '2' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Exact signature ALREADY_APPLIED promotes w1 ONLY and marks mutation unverified
+    const rExact = loop.interceptToolCall('read_file', { path: 'r02_a.js' }, { isMutating: false });
+    loop.recordToolOutcome(rExact.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        reconciledOutcome: 'ALREADY_APPLIED',
+        reconciledCallSignature: w1.data.callSignature
+    });
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_a.js', content: '1' }, { isMutating: true }).data.decision, 'BLOCK_DUPLICATE_WRITE');
+    assert.equal(loop.interceptToolCall('write_file', { path: 'r02_b.js', content: '2' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Single pending write also stays locked on unrelated read_file without reconciledOutcome
+    const singleLoop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+    const sw = singleLoop.interceptToolCall('write_file', { path: 'solo.js', content: 'x' }, { isMutating: true });
+    singleLoop.recordToolOutcome(sw.data.callSignature, { ok: false, isMutating: true, unknownCommit: true });
+    const sr = singleLoop.interceptToolCall('read_file', { path: 'unrelated.txt' }, { isMutating: false });
+    singleLoop.recordToolOutcome(sr.data.callSignature, { ok: true, isMutating: false });
+    assert.equal(singleLoop.interceptToolCall('write_file', { path: 'solo.js', content: 'x' }, { isMutating: true }).data.decision, 'HOLD_UNKNOWN_COMMIT');
+
+    // Verify stop must block unverified ALREADY_APPLIED promotion even when pendingDiffsCount: 0 is passed
+    const stopRes = loop.verifyStop({ stopRequested: true, pendingDiffsCount: 0, assistantText: 'Done.' });
+    assert.equal(stopRes.data.allowStop, false);
+    assert.equal(stopRes.data.action, 'FORCE_VERIFY');
+});
+
+test('R02 grounded-harness: concurrent reads keep per-execution digest metadata and older digest cannot overwrite newer memo', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'doc.md' }, { isMutating: false, currentDigest: 'sha_v1' });
+    const r2 = loop.interceptToolCall('read_file', { path: 'doc.md' }, { isMutating: false, currentDigest: 'sha_v2' });
+    assert.ok(r1.data.executionId);
+    assert.ok(r2.data.executionId);
+    assert.notEqual(r1.data.executionId, r2.data.executionId);
+
+    // Newer read completes first -> memo bound to sha_v2
+    loop.recordToolOutcome(r2.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r2.data.executionId,
+        preview: 'content-v2'
+    });
+    // Older read completes second -> must NOT overwrite sha_v2 memo
+    loop.recordToolOutcome(r1.data.callSignature, {
+        ok: true,
+        isMutating: false,
+        executionId: r1.data.executionId,
+        preview: 'content-v1'
+    });
+
+    const hitV2 = loop.interceptToolCall('read_file', { path: 'doc.md' }, { isMutating: false, currentDigest: 'sha_v2' });
+    assert.equal(hitV2.data.decision, 'MEMOIZED_PRIOR_READ');
+    assert.equal(hitV2.data.cachedPreview, 'content-v2');
+
+    const missV1 = loop.interceptToolCall('read_file', { path: 'doc.md' }, { isMutating: false, currentDigest: 'sha_v1' });
+    assert.equal(missV1.data.allowed, true);
+});
+
+test('R02 grounded-harness: verifyStop blocks unverified mutations even when pendingDiffsCount: 0 is passed', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+    const w = loop.interceptToolCall('write_file', { path: 'mut.js', content: 'console.log(1);' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, { ok: true, isMutating: true });
+
+    const res = loop.verifyStop({ stopRequested: true, pendingDiffsCount: 0, assistantText: 'All done.' });
+    assert.equal(res.data.allowStop, false);
+    assert.equal(res.data.action, 'FORCE_VERIFY');
+});
+
+test('R02 grounded-harness: validateGeminiStatelessToolHistory catches orphan/unmatched client search results and missing results, and preserves local colon tool names', () => {
+    // Orphan client function_result
+    const orphanRes = validateGeminiStatelessToolHistory([
+        {
+            type: 'function_result',
+            name: 'search_tool_registry',
+            call_id: 'orphan_1',
+            result: [{ type: 'function', name: 'my_tool', parameters: { type: 'object', properties: {} } }]
+        }
+    ]);
+    assert.equal(orphanRes.valid, false);
+    assert.ok(orphanRes.defects.some((d) => d.code === 'ORPHANED_TOOL_SEARCH_RESULT'));
+
+    // Standalone client function_call with no matching result
+    const missingRes = validateGeminiStatelessToolHistory([
+        { type: 'function_call', name: 'search_tool_registry', id: 'unmatched_1', arguments: { query: 'x' } }
+    ]);
+    assert.equal(missingRes.valid, false);
+    assert.ok(missingRes.defects.some((d) => d.code === 'MISSING_TOOL_SEARCH_RESULT' && d.stepType === 'function_call'));
+
+    // Client-mode local function declaration containing ":" passes validation
+    const localColonRes = validateGeminiStatelessToolHistory(
+        [
+            { type: 'function_call', name: 'search_tool_registry', id: 'cs_1', arguments: { query: 'billing' } },
+            {
+                type: 'function_result',
+                name: 'search_tool_registry',
+                call_id: 'cs_1',
+                result: [{ type: 'function', name: 'billing:lookup', parameters: { type: 'object', properties: {} } }]
+            },
+            { type: 'function_call', name: 'billing:lookup', arguments: {} }
+        ],
+        { deferredToolNames: ['billing:lookup'] }
+    );
+    assert.equal(localColonRes.valid, true);
+    assert.ok(localColonRes.loadedToolNames.includes('billing:lookup'));
+});
+
+test('R02 modular-rsi: SIM preserves originAttemptId across chained merges and hydration deduplication', () => {
+    const sim = createSelfImprovementMemory();
+    const p1 = sim.recordAttempt({ rootCause: 'Cause Alpha', round: 1, sample: 0, what: 'a1' }).problemId;
+    const p2 = sim.recordAttempt({ rootCause: 'Cause Beta', round: 1, sample: 0, what: 'b1' }).problemId;
+    const p3 = sim.recordAttempt({ rootCause: 'Cause Gamma', round: 1, sample: 0, what: 'c1' }).problemId;
+    const p4 = sim.recordAttempt({ rootCause: 'Cause Delta', round: 2, sample: 0, what: 'd2' }).problemId;
+
+    // Non-colliding P4 -> P1 first, then colliding P2 -> P1 and P3 -> P1
+    sim.mergeProblems(p4, p1);
+    sim.mergeProblems(p2, p1);
+    sim.mergeProblems(p3, p1);
+
+    assert.equal(sim.getAttempt(`${p4}@R2.0`)?.attempt.what, 'd2');
+    assert.equal(sim.getAttempt(`${p4}@R2.0`)?.attempt.originAttemptId, `${p4}@R2.0`);
+    assert.equal(sim.getAttempt(`${p2}@R1.0`)?.attempt.what, 'b1');
+    assert.equal(sim.getAttempt(`${p2}@R1.0`)?.attemptId, `${p2}@R1.0`);
+    assert.equal(sim.getAttempt(`${p3}@R1.0`)?.attempt.what, 'c1');
+    assert.equal(sim.getAttempt(`${p3}@R1.0`)?.attemptId, `${p3}@R1.0`);
+    assert.equal(sim.getAttempt(`${p1}@R1.0`)?.attempt.what, 'a1');
+
+    // Hydrating two problems with identical root causes and distinct R1.0 attempts preserves both origins
+    const hydrated = createSelfImprovementMemory({
+        problems: [
+            { id: 'P10', name: 'Shared Root Cause', opened_round: 1, attempts: [{ round: 1, sample: 0, what: 'from-p10' }] },
+            { id: 'P11', name: 'Shared Root Cause', opened_round: 1, attempts: [{ round: 1, sample: 0, what: 'from-p11' }] }
+        ]
+    });
+    const folded = hydrated.listFoldedAttempts();
+    assert.deepEqual(folded.map((f) => f.attemptId).sort(), ['P10@R1.0', 'P11@R1.0']);
+    assert.equal(hydrated.getAttempt('P10@R1.0')?.attempt.what, 'from-p10');
+    assert.equal(hydrated.getAttempt('P11@R1.0')?.attempt.what, 'from-p11');
+});
+
+test('R02 modular-rsi: rejection ledger clears stale hurtIds/helpedIds on explicit empty array while preserving when omitted', () => {
+    const ledger = createRejectionLedger();
+    ledger.recordRejection({
+        moduleName: 'planner',
+        rootCause: 'stale_counts',
+        patch: { rule: 'x' },
+        round: 1,
+        hurtIds: ['t1', 't2'],
+        helpedIds: ['h1']
+    });
+    // Omitted fields preserve existing IDs/counts
+    const rOmit = ledger.recordRejection({
+        moduleName: 'planner',
+        rootCause: 'stale_counts',
+        patch: { rule: 'x' },
+        round: 2
+    });
+    assert.deepEqual(rOmit.entry.hurtIds, ['t1', 't2']);
+    assert.equal(rOmit.entry.hurtCount, 2);
+    assert.deepEqual(rOmit.entry.helpedIds, ['h1']);
+    assert.equal(rOmit.entry.helpedCount, 1);
+
+    // Explicit empty arrays clear stale IDs and counts
+    const rClear = ledger.recordRejection({
+        moduleName: 'planner',
+        rootCause: 'stale_counts',
+        patch: { rule: 'x' },
+        round: 3,
+        hurtIds: [],
+        helpedIds: []
+    });
+    assert.deepEqual(rClear.entry.hurtIds, []);
+    assert.equal(rClear.entry.hurtCount, 0);
+    assert.deepEqual(rClear.entry.helpedIds, []);
+    assert.equal(rClear.entry.helpedCount, 0);
+});
+
+test('R02 modular-rsi: localizeTrajectorySplicePoint removes unmatched trailing orphan tool results while keeping valid paired exchanges', () => {
+    const out = localizeTrajectorySplicePoint({
+        oraclePassed: false,
+        turns: [
+            {
+                toolCalls: [{ name: 'bad_tool', hasError: true, error: 'boom' }],
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Run check' },
+                    { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', function: { name: 'check', arguments: '{}' } }] },
+                    { role: 'tool', tool_call_id: 'tc1', content: 'ok' },
+                    { role: 'tool', tool_call_id: 'tc_orphan', content: 'stray' }
+                ]
+            }
+        ]
+    });
+    assert.deepEqual(
+        out.seedMessages.map((m) => `${m.role}:${m.tool_call_id || ''}`),
+        ['user:', 'assistant:', 'tool:tc1']
+    );
+
+    const mismatched = localizeTrajectorySplicePoint({
+        oraclePassed: false,
+        turns: [
+            {
+                toolCalls: [{ name: 'bad_tool', hasError: true, error: 'boom' }],
+                messagesSnapshotBefore: [
+                    { role: 'user', content: 'Run check' },
+                    { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', function: { name: 'check', arguments: '{}' } }] },
+                    { role: 'tool', tool_call_id: 'tc_wrong', content: 'bad' }
+                ]
+            }
+        ]
+    });
+    assert.deepEqual(
+        mismatched.seedMessages.map((m) => m.role),
+        ['user']
+    );
+});
+
+test('R02 spec-verifier: decimal integer strings preserve exact BigInt precision', async () => {
+    const neq = await gradeRolloutWithTruthSplit({
+        reply: '\\boxed{9007199254740993.0}',
+        reference: '9007199254740992',
+        rulesOnly: true
+    });
+    assert.equal(neq.committedCorrect, false);
+
+    const eq = await gradeRolloutWithTruthSplit({
+        reply: '\\boxed{9007199254740993.00}',
+        reference: '9007199254740993',
+        rulesOnly: true
+    });
+    assert.equal(eq.committedCorrect, true);
 });

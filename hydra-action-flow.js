@@ -108,7 +108,11 @@ export class HydraWorldModelEngine {
     }
 
     const predictedEntities = initialState.entities.map(e => ({ ...e }));
-    const rawVectors = actionFlow instanceof ActionFlowSequence ? actionFlow.vectors : actionFlow;
+    const rawVectors = actionFlow instanceof ActionFlowSequence
+      ? actionFlow.vectors
+      : (actionFlow && typeof actionFlow === 'object' && Array.isArray(actionFlow.vectors))
+        ? actionFlow.vectors
+        : actionFlow;
     const vectors = Array.isArray(rawVectors) ? rawVectors : [];
 
     // Apply action flow displacements to nearest target entities

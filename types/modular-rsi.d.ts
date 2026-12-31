@@ -238,6 +238,7 @@ export interface SimAttemptRecord {
     benchmark: string | null;
     policyModel: string | null;
     moduleName: string | null;
+    originAttemptId?: string;
     timestamp: string;
 }
 
@@ -245,6 +246,8 @@ export interface SimProblemEntry {
     id: string;
     name: string;
     opened_round: number;
+    last_used_round?: number;
+    usage_count?: number;
     attempts: SimAttemptRecord[];
 }
 

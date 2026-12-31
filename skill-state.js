@@ -217,9 +217,13 @@ export function createSkillStateManager(options = {}) {
 
             const found = snapshots[idx];
             snapshots.length = idx + 1;
-            const keptLedger = executionLedger.filter(entry => entry.step <= targetStep);
-            executionLedger.length = 0;
-            executionLedger.push(...keptLedger);
+            let writeIdx = 0;
+            for (let readIdx = 0; readIdx < executionLedger.length; readIdx++) {
+                if (executionLedger[readIdx].step <= targetStep) {
+                    executionLedger[writeIdx++] = executionLedger[readIdx];
+                }
+            }
+            executionLedger.length = writeIdx;
 
             currentState = cloneState(found.state);
             stepCount = found.step;

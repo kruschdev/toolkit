@@ -948,8 +948,16 @@ function defaultCompareCommittedAnswers(committed, reference) {
     if (normA === null || normRef === null) return false;
     if (normA === normRef) return true;
     const intRe = /^[+-]?\d+$/;
-    if (intRe.test(normA) && intRe.test(normRef)) {
-        return BigInt(normA.replace(/^\+/, '')) === BigInt(normRef.replace(/^\+/, ''));
+    const intDecimalRe = /^([+-]?\d+)\.0+$/;
+    const canonicalInt = (val) => {
+        if (intRe.test(val)) return val.replace(/^\+/, '');
+        const match = intDecimalRe.exec(val);
+        return match ? match[1].replace(/^\+/, '') : null;
+    };
+    const intA = canonicalInt(normA);
+    const intRef = canonicalInt(normRef);
+    if (intA !== null && intRef !== null) {
+        return BigInt(intA) === BigInt(intRef);
     }
     const numA = Number(normA);
     const numRef = Number(normRef);

@@ -19,26 +19,53 @@ import { chatJson } from './llm.js';
 export async function applySkillPatch(filePath, edits) {
     let content = await fs.readFile(filePath, 'utf8');
     
-    // Protect all slow-update blocks with distinct collision-free placeholders
+    // Split content into protected slow-update blocks and unprotected editable segments
+    // so edits never match or mutate placeholder tokens or protected regions.
     const slowUpdateRegex = /(<!--\s*SLOW_UPDATE_START\s*-->[\s\S]*?<!--\s*SLOW_UPDATE_END\s*-->)/g;
-    let placeholderPrefix = "___SLOW_UPDATE_PROTECTED_BLOCK_";
-    while (content.includes(placeholderPrefix)) {
-        placeholderPrefix += "X_";
+    const segments = [];
+    let lastIndex = 0;
+    for (const match of content.matchAll(slowUpdateRegex)) {
+        const start = match.index ?? 0;
+        if (start > lastIndex || segments.length === 0) {
+            segments.push({ protected: false, text: content.slice(lastIndex, start) });
+        }
+        segments.push({ protected: true, text: match[0] });
+        lastIndex = start + match[0].length;
     }
-    const protectedBlocks = [];
-    content = content.replace(slowUpdateRegex, (match) => {
-        const placeholder = `${placeholderPrefix}${protectedBlocks.length}___`;
-        protectedBlocks.push({ placeholder, block: match });
-        return placeholder;
-    });
+    segments.push({ protected: false, text: content.slice(lastIndex) });
 
-    // Apply each edit operation sequentially with graceful error isolation
+    // Apply each edit operation exclusively to unprotected segments with graceful error isolation
     let appliedCount = 0;
     let lastErr = null;
     for (const edit of edits) {
         try {
-            content = executeEditOp(content, edit);
-            appliedCount++;
+            if (edit.op === 'append') {
+                const targetSeg = segments[segments.length - 1];
+                if (segments.length === 1) {
+                    targetSeg.text = executeEditOp(targetSeg.text, edit);
+                } else {
+                    const trimmed = targetSeg.text.trimEnd();
+                    targetSeg.text = (trimmed ? trimmed + "\n\n" : "\n\n") + edit.content + "\n";
+                }
+                appliedCount++;
+            } else {
+                let segApplied = false;
+                let firstSegErr = null;
+                for (const seg of segments) {
+                    if (seg.protected) continue;
+                    try {
+                        seg.text = executeEditOp(seg.text, edit);
+                        segApplied = true;
+                        break;
+                    } catch (segErr) {
+                        if (!firstSegErr) firstSegErr = segErr;
+                    }
+                }
+                if (!segApplied) {
+                    throw firstSegErr || new Error(`Target not found for ${edit.op}: "${edit.target}"`);
+                }
+                appliedCount++;
+            }
         } catch (opErr) {
             lastErr = opErr;
             console.warn(`[SkillOpt] Warning: Could not apply ${edit.op} edit: ${opErr.message}. Skipping this edit.`);
@@ -48,10 +75,7 @@ export async function applySkillPatch(filePath, edits) {
         throw lastErr;
     }
 
-    // Restore all slow-update blocks using replacer callbacks to preserve literal $ sequences
-    for (const { placeholder, block } of protectedBlocks) {
-        content = content.replace(placeholder, () => block);
-    }
+    content = segments.map((seg) => seg.text).join('');
 
     await fs.writeFile(filePath, content, 'utf8');
     return content;

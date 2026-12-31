@@ -594,13 +594,68 @@ export function createVldScalingEngine(config = {}) {
                     ? options.signatureFn
                     : s => (typeof s === 'string' ? s : JSON.stringify(s));
 
-            const cloneCheckpointState = value => {
+            const cloneCheckpointState = (value, seen = new WeakMap()) => {
                 if (value === null || typeof value !== 'object') return value;
-                try {
-                    return structuredClone(value);
-                } catch {
-                    return JSON.parse(JSON.stringify(value));
+                if (seen.has(value)) return seen.get(value);
+                if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+                    return Buffer.from(value);
                 }
+                if (value instanceof Date) {
+                    return new Date(value.getTime());
+                }
+                if (value instanceof RegExp) {
+                    const re = new RegExp(value.source, value.flags);
+                    re.lastIndex = value.lastIndex;
+                    return re;
+                }
+                if (value instanceof ArrayBuffer) {
+                    return value.slice(0);
+                }
+                if (ArrayBuffer.isView(value)) {
+                    return new value.constructor(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+                }
+                if (value instanceof Map) {
+                    const mapCopy = new Map();
+                    seen.set(value, mapCopy);
+                    for (const [k, v] of value.entries()) {
+                        mapCopy.set(cloneCheckpointState(k, seen), cloneCheckpointState(v, seen));
+                    }
+                    return mapCopy;
+                }
+                if (value instanceof Set) {
+                    const setCopy = new Set();
+                    seen.set(value, setCopy);
+                    for (const v of value.values()) {
+                        setCopy.add(cloneCheckpointState(v, seen));
+                    }
+                    return setCopy;
+                }
+                if (Array.isArray(value)) {
+                    const arrCopy = new Array(value.length);
+                    seen.set(value, arrCopy);
+                    for (let i = 0; i < value.length; i += 1) {
+                        if (Object.prototype.hasOwnProperty.call(value, i)) {
+                            arrCopy[i] = cloneCheckpointState(value[i], seen);
+                        }
+                    }
+                    return arrCopy;
+                }
+                const proto = Object.getPrototypeOf(value);
+                const objCopy = proto === null ? Object.create(null) : Object.create(proto);
+                seen.set(value, objCopy);
+                for (const key of Reflect.ownKeys(value)) {
+                    const desc = Object.getOwnPropertyDescriptor(value, key);
+                    if (!desc) continue;
+                    if ('value' in desc) {
+                        Object.defineProperty(objCopy, key, {
+                            ...desc,
+                            value: cloneCheckpointState(desc.value, seen)
+                        });
+                    } else {
+                        Object.defineProperty(objCopy, key, desc);
+                    }
+                }
+                return objCopy;
             };
 
             if (compiled.pattern === VLD_PATTERNS.SEQUENCE) {
@@ -650,11 +705,13 @@ export function createVldScalingEngine(config = {}) {
                             convergenceEpsilon,
                             regressionTolerance: options.regressionTolerance
                         });
-                        if (fp.shouldHalt && pass < maxPass) {
-                            haltedEarly = true;
+                        if (fp.shouldHalt) {
                             haltDiagnostics = fp;
                             if (fp.optimalCheckpoint?.stateSnapshot !== undefined) {
                                 currentState = cloneCheckpointState(fp.optimalCheckpoint.stateSnapshot);
+                            }
+                            if (pass < maxPass) {
+                                haltedEarly = true;
                             }
                             break;
                         }

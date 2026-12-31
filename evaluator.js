@@ -7,6 +7,19 @@
 import { chatJson } from './llm.js';
 import { envOr } from './config.js';
 
+function unwrapChatJsonResult(res, options) {
+    if (
+        options?.returnFullResponse &&
+        res &&
+        typeof res === 'object' &&
+        !Array.isArray(res) &&
+        Object.prototype.hasOwnProperty.call(res, 'parsed')
+    ) {
+        return res.parsed ?? {};
+    }
+    return res ?? {};
+}
+
 /**
  * Fast Plausibility Screening.
  * Mitigates Semantic Node Poisoning by verifying that generated output
@@ -48,7 +61,7 @@ ${generatedOutput}`;
         resolvedConfig.model = envOr('OLLAMA_FAST_MODEL', null, 'qwen2.5-coder:7b');
     }
 
-    const result = await chatJson(systemPrompt, userMessage, resolvedConfig, options);
+    const result = unwrapChatJsonResult(await chatJson(systemPrompt, userMessage, resolvedConfig, options), options);
     
     const rawPlausible = result?.isPlausible;
     let isPlausible = false;
@@ -96,11 +109,11 @@ Respond with JSON:
 
     // Pass 1: A vs B
     const userMessage1 = `## Original Prompt\n${prompt}\n\n## Response A\n${responseA}\n\n## Response B\n${responseB}`;
-    const result1 = await chatJson(systemPrompt, userMessage1, config, options);
+    const result1 = unwrapChatJsonResult(await chatJson(systemPrompt, userMessage1, config, options), options);
 
     // Pass 2: B vs A (Swapped)
     const userMessage2 = `## Original Prompt\n${prompt}\n\n## Response A\n${responseB}\n\n## Response B\n${responseA}`;
-    const result2 = await chatJson(systemPrompt, userMessage2, config, options);
+    const result2 = unwrapChatJsonResult(await chatJson(systemPrompt, userMessage2, config, options), options);
 
     // Normalize Pass 2 winner (since Response A was actually B)
     let mappedWinner2 = result2.winner;
@@ -160,7 +173,7 @@ Respond with JSON:
 }`;
 
     const userMessage = `## Original Prompt\n${prompt}\n\n## Response to Evaluate\n${response}`;
-    const result = await chatJson(systemPrompt, userMessage, config, options);
+    const result = unwrapChatJsonResult(await chatJson(systemPrompt, userMessage, config, options), options);
     
     return {
         score: parseInt(result.score) || 1,

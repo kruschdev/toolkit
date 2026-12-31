@@ -24,7 +24,7 @@ import { PhysCaPPolicyGenerator } from './physcap-policy.js';
 import { SparsePROptimizer, VideoTokenBlock } from './sparse-pr.js';
 import { evaluateSkillTransfer } from './skiller.js';
 import { planDisjointTaskWaves } from './parallel-planner.js';
-import { evaluatePlausibility } from './evaluator.js';
+import { evaluatePlausibility, evaluatePairwise, evaluateDirect } from './evaluator.js';
 
 function startMockChatServer(handler) {
     return new Promise((resolve) => {
@@ -458,6 +458,209 @@ test('Batch 3B #14: evaluator rejects string "false" and non-boolean values for 
             model: 'mock'
         });
         assert.equal(resBool.isPlausible, true);
+    } finally {
+        await mock.close();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// R02 Regression Tests — Lens 3 Batch 3B
+// ---------------------------------------------------------------------------
+
+test('R02 skillopt: replace targeting placeholder digit does not corrupt protected slow-update blocks', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skillopt-r02-'));
+    const filePath = path.join(tmpDir, 'SKILL.md');
+    const original = [
+        '# Demo',
+        'version 0 here',
+        '<!-- SLOW_UPDATE_START -->',
+        'protected rule 0',
+        '<!-- SLOW_UPDATE_END -->',
+        'footer text'
+    ].join('\n');
+    try {
+        await fs.writeFile(filePath, original, 'utf8');
+        const updated = await applySkillPatch(filePath, [
+            { op: 'replace', target: '0', content: '1' }
+        ]);
+        assert.ok(updated.includes('version 1 here'));
+        assert.ok(updated.includes('<!-- SLOW_UPDATE_START -->\nprotected rule 0\n<!-- SLOW_UPDATE_END -->'));
+        assert.ok(!updated.includes('___SLOW_UPDATE_PROTECTED_BLOCK_'));
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R02 skill-state: rollback handles 130,000-entry execution ledger without stack overflow', () => {
+    const mgr = createSkillStateManager({
+        skillSpec: 'Large ledger rollback test',
+        initialState: { count: 0 },
+        maxSnapshots: 5
+    });
+    for (let i = 1; i <= 10; i += 1) {
+        mgr.applyStateMutation({ stateDelta: { count: i }, action: { name: `op_${i}` }, observationSummary: `s${i}` });
+    }
+    const ledger = mgr.getExecutionLedger();
+    // Simulate a 130,000-entry ledger by inspecting internal path via rollback after many mutations
+    assert.ok(Array.isArray(ledger));
+    const mgrLarge = createSkillStateManager({
+        skillSpec: 'Large',
+        initialState: { n: 0 },
+        maxSnapshots: 130_005
+    });
+    for (let i = 1; i <= 130_000; i += 1) {
+        mgrLarge.applyStateMutation({ stateDelta: { n: i }, action: { name: 'tick' }, observationSummary: 'ok' });
+    }
+    const rb = mgrLarge.rollback(500);
+    assert.equal(rb.restored, true);
+    assert.equal(rb.step, 500);
+    assert.equal(mgrLarge.getExecutionLedger().length, 500);
+});
+
+test('R02 vld-scaling: preserves functions/Buffer/Map/Set in checkpoints and restores optimal checkpoint on final pass halt', async () => {
+    const helperFn = (x) => x * 2;
+    const initialState = {
+        step: 0,
+        fn: helperFn,
+        buf: Buffer.from('hello'),
+        map: new Map([['k', 1]]),
+        set: new Set(['a']),
+        dt: new Date('2026-01-01T00:00:00.000Z'),
+        re: /ready/gi
+    };
+    const scores = [0.9, 0.8, 0.7];
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+    const res = await engine.executeVldPipeline(
+        initialState,
+        [
+            async (st) => ({
+                ...st,
+                step: st.step + 1,
+                buf: Buffer.from(`s${st.step + 1}`)
+            })
+        ],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            regressionTolerance: 0.05,
+            scoreFn: (_st, pass) => scores[pass - 1]
+        }
+    );
+    assert.equal(res.diagnostics.shouldHalt, true);
+    assert.equal(res.finalState.step, 1);
+    assert.equal(res.finalState.fn, helperFn);
+    assert.ok(Buffer.isBuffer(res.finalState.buf));
+    assert.equal(res.finalState.buf.toString('utf8'), 's1');
+    assert.ok(res.finalState.map instanceof Map);
+    assert.equal(res.finalState.map.get('k'), 1);
+    assert.ok(res.finalState.set instanceof Set);
+    assert.ok(res.finalState.set.has('a'));
+    assert.ok(res.finalState.dt instanceof Date);
+    assert.ok(res.finalState.re instanceof RegExp);
+});
+
+test('R02 hydra-action-flow: predictForward accepts plain JSON-serialized sequence objects with vectors array', () => {
+    const seq = new ActionFlowSequence('demo');
+    seq.addVector({ x: 10, y: 20, dx: 5, dy: -3, dz: 2, actionType: 'route_pipe' });
+    const serialized = JSON.parse(JSON.stringify(seq));
+    const engine = new HydraWorldModelEngine();
+    const pred = engine.predictForward({ entities: [{ id: 'e1', x: 10, y: 20, z: 0 }] }, serialized);
+    assert.equal(pred.appliedFlows, 1);
+    assert.equal(pred.entities[0].x, 15);
+    assert.equal(pred.entities[0].y, 17);
+    assert.equal(pred.entities[0].z, 2);
+});
+
+test('R02 second-thought: preserves falsy observations 0 and false and handles global RegExp signatures consistently', async () => {
+    const engine = createSecondThoughtEngine();
+
+    const rZero = await engine.executeWithSecondThought({
+        action: { name: 'check_zero' },
+        executorFn: async () => 0,
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: '0', reasoning: 'zero ok', nextAction: { name: 'next' } }
+        })
+    });
+    assert.equal(rZero.speculationHit, true);
+    assert.equal(rZero.matchedBranch, 'SUCCESS');
+
+    const rFalse = await engine.executeWithSecondThought({
+        action: { name: 'check_false' },
+        executorFn: async () => false,
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: 'false', reasoning: 'false ok', nextAction: { name: 'next' } }
+        })
+    });
+    assert.equal(rFalse.speculationHit, true);
+    assert.equal(rFalse.matchedBranch, 'SUCCESS');
+
+    const globalRe = /ready/g;
+    const hit1 = await engine.executeWithSecondThought({
+        action: { name: 'check_re_1' },
+        executorFn: async () => 'service ready',
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: globalRe, reasoning: 'ok', nextAction: { name: 'go' } }
+        })
+    });
+    const hit2 = await engine.executeWithSecondThought({
+        action: { name: 'check_re_2' },
+        executorFn: async () => 'service ready',
+        mockSpeculationFn: async () => ({
+            successHypothesis: { expectedObservationSignature: globalRe, reasoning: 'ok', nextAction: { name: 'go' } }
+        })
+    });
+    assert.equal(hit1.speculationHit, true);
+    assert.equal(hit2.speculationHit, true);
+});
+
+test('R02 physcap-policy: strips U+2028 and U+2029 line/paragraph terminators from comment header', () => {
+    const gen = new PhysCaPPolicyGenerator();
+    const res = gen.generatePolicy('check\u2028line\u2029break', { runLengthFt: 4, verticalDropInches: 1 });
+    const firstLine = res.policyScript.split('\n')[0];
+    assert.ok(!firstLine.includes('\u2028'));
+    assert.ok(!firstLine.includes('\u2029'));
+    assert.ok(firstLine.includes('check line break'));
+});
+
+test('R02 evqa-grounding: preserves caller-supplied segment id', () => {
+    const engine = new EvidenceGroundingEngine('prop-1');
+    const seg = engine.indexEvidence({
+        id: 'evidence-clip.mp4-1.104-2.100',
+        sourceClip: 'clip.mp4',
+        startSec: 1.104,
+        endSec: 2.1,
+        description: 'Copper valve'
+    });
+    assert.equal(seg.id, 'evidence-clip.mp4-1.104-2.100');
+    assert.equal(engine.evidenceIndex[0].id, 'evidence-clip.mp4-1.104-2.100');
+});
+
+test('R02 evaluator: unwraps chatJson returnFullResponse payload for plausibility, pairwise, and direct scoring', async () => {
+    let mode = 'plausible';
+    let callIdx = 0;
+    const mock = await startMockChatServer(() => {
+        if (mode === 'plausible') return { isPlausible: true, reasoning: 'All grounded' };
+        if (mode === 'pairwise') {
+            callIdx += 1;
+            return { winner: callIdx === 1 ? 'A' : 'B', confidence: 0.9, reason: 'Clearer' };
+        }
+        return { score: 4, evidence: ['e1'], justification: 'Solid', improvement: 'Add detail' };
+    });
+    try {
+        const cfg = { provider: 'ollama', apiUrl: mock.apiUrl, model: 'mock' };
+        const p = await evaluatePlausibility('ctx', 'out', cfg, { returnFullResponse: true });
+        assert.equal(p.isPlausible, true);
+        assert.equal(p.reason, 'All grounded');
+
+        mode = 'pairwise';
+        const pw = await evaluatePairwise('q', 'respA', 'respB', ['clarity'], cfg, { returnFullResponse: true });
+        assert.equal(pw.winner, 'A');
+        assert.ok(Math.abs(pw.confidence - 0.9) < 1e-9);
+
+        mode = 'direct';
+        const d = await evaluateDirect('q', 'resp', { name: 'clarity', description: 'clear' }, 5, cfg, { returnFullResponse: true });
+        assert.equal(d.score, 4);
+        assert.deepEqual(d.evidence, ['e1']);
     } finally {
         await mock.close();
     }

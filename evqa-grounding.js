@@ -9,6 +9,7 @@
 export class VideoEvidenceSegment {
   /**
    * @param {object} params
+   * @param {string} [params.id] - Optional caller-supplied evidence identifier
    * @param {string} params.sourceClip - Video filename (e.g. 'site_walkthrough_clip.mp4')
    * @param {number} params.startSec - Start timestamp in seconds
    * @param {number} params.endSec - End timestamp in seconds
@@ -19,6 +20,7 @@ export class VideoEvidenceSegment {
    * @param {number} [params.confidence=1.0] - Extraction confidence score
    */
   constructor({
+    id = null,
     sourceClip,
     startSec,
     endSec,
@@ -28,7 +30,9 @@ export class VideoEvidenceSegment {
     bbox = null,
     confidence = 1.0
   }) {
-    this.id = `evidence-${sourceClip}-${Math.round(startSec)}-${Math.round(endSec)}`;
+    this.id = (typeof id === 'string' && id.trim())
+      ? id.trim()
+      : `evidence-${sourceClip}-${Math.round(startSec)}-${Math.round(endSec)}`;
     this.sourceClip = sourceClip;
     this.startSec = startSec;
     this.endSec = endSec;
