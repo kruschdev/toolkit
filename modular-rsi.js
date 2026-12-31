@@ -336,6 +336,11 @@ export function createSelfImprovementMemory(initialState = {}) {
                     if (!targetByKey.has(key)) targetByKey.set(key, []);
                     targetByKey.get(key).push(existingAttempt);
                 }
+                const sourceCountByKey = new Map();
+                for (const srcAttempt of incomingAttempts) {
+                    const key = `${srcAttempt.round}.${srcAttempt.sample}`;
+                    sourceCountByKey.set(key, (sourceCountByKey.get(key) || 0) + 1);
+                }
                 const mergedIncoming = incomingAttempts.map((srcAttempt) => {
                     const key = `${srcAttempt.round}.${srcAttempt.sample}`;
                     const colliding = targetByKey.get(key);
@@ -357,11 +362,26 @@ export function createSelfImprovementMemory(initialState = {}) {
                             }
                         }
                     }
-                    if (sourceId && sourceId !== target.id && !srcAttempt.originAttemptId) {
-                        return {
-                            ...srcAttempt,
-                            originAttemptId: `${sourceId}@R${srcAttempt.round}.${srcAttempt.sample}`
-                        };
+                    if (sourceId && sourceId !== target.id) {
+                        const sourceCoordId = `${sourceId}@R${srcAttempt.round}.${srcAttempt.sample}`;
+                        if (!srcAttempt.originAttemptId) {
+                            return {
+                                ...srcAttempt,
+                                originAttemptId: sourceCoordId
+                            };
+                        }
+                        if (
+                            sourceCountByKey.get(key) === 1 &&
+                            srcAttempt.originAttemptId.toLowerCase() !== sourceCoordId.toLowerCase()
+                        ) {
+                            const prevAliases = Array.isArray(srcAttempt.aliasAttemptIds) ? srcAttempt.aliasAttemptIds : [];
+                            if (!prevAliases.some((id) => typeof id === 'string' && id.toLowerCase() === sourceCoordId.toLowerCase())) {
+                                return {
+                                    ...srcAttempt,
+                                    aliasAttemptIds: [...prevAliases, sourceCoordId]
+                                };
+                            }
+                        }
                     }
                     return srcAttempt;
                 });
@@ -2301,9 +2321,7 @@ function sanitizeSpliceSeedMessages(messages) {
             }
             const toolMessages = cloned.slice(i + 1, j);
             if (msg.tool_calls.length === 0) {
-                if (toolMessages.length === 0) {
-                    sanitized.push(msg);
-                }
+                sanitized.push(msg);
                 i = j;
                 continue;
             }

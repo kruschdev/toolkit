@@ -819,3 +819,53 @@ test('R04 P1-07 vld-scaling: preserves URL.searchParams binding and Map key iden
         assert.equal(url.href, 'https://example.com/items?a=2', `reversed=${reversed}`);
     }
 });
+
+test('R05 P1-04 vld-scaling: evaluates indexed array getters once per checkpoint preserving URL.searchParams and Map identity', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+    const u1 = new URL('https://example.com/first?token=abc');
+    const u2 = new URL('https://example.com/second?token=xyz');
+    const params = u1.searchParams;
+    const paramMap = new Map([[params, 'meta-first']]);
+
+    let getterCalls = 0;
+    const urls = [];
+    Object.defineProperty(urls, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+            getterCalls += 1;
+            return getterCalls === 1 ? u1 : u2;
+        }
+    });
+
+    const initialState = { urls, params, paramMap };
+    let passCount = 0;
+    const callsAtPassStart = [];
+    const res = await engine.executeVldPipeline(
+        initialState,
+        [(s) => {
+            callsAtPassStart.push(getterCalls);
+            passCount += 1;
+            if (passCount === 2) {
+                s.params.set('mutated', 'yes');
+            }
+            return s;
+        }],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            signatureFn: () => `sig-${passCount}`,
+            scoreFn: (_s, pass) => (pass === 1 ? 1.0 : (pass === 2 ? 0.5 : 0.1)),
+            regressionTolerance: 0.05
+        }
+    );
+
+    const restored = res.finalState;
+    assert.equal(res.diagnostics.shouldHalt, true);
+    assert.deepEqual(callsAtPassStart, [0, 1, 2], 'indexed array getter must be evaluated at most once per checkpoint');
+    assert.equal(getterCalls, 3);
+    assert.equal(restored.urls[0].href, 'https://example.com/first?token=abc');
+    assert.equal(restored.params, restored.urls[0].searchParams);
+    assert.equal(restored.paramMap.get(restored.params), 'meta-first');
+    assert.equal(restored.paramMap.get(restored.urls[0].searchParams), 'meta-first');
+});

@@ -594,7 +594,19 @@ export function createVldScalingEngine(config = {}) {
                     ? options.signatureFn
                     : s => (typeof s === 'string' ? s : JSON.stringify(s));
 
-            const preRegisterUrls = (node, seen, visited = new WeakSet()) => {
+            const readCachedOwnProp = (obj, key, propCache) => {
+                let cache = propCache.get(obj);
+                if (cache && cache.has(key)) return cache.get(key);
+                const val = obj[key];
+                if (!cache) {
+                    cache = new Map();
+                    propCache.set(obj, cache);
+                }
+                cache.set(key, val);
+                return val;
+            };
+
+            const preRegisterUrls = (node, seen, visited = new WeakSet(), propCache = new WeakMap()) => {
                 if (node === null || typeof node !== 'object') return;
                 if (visited.has(node)) return;
                 visited.add(node);
@@ -626,21 +638,25 @@ export function createVldScalingEngine(config = {}) {
                 }
                 if (node instanceof Map) {
                     for (const [k, v] of node.entries()) {
-                        preRegisterUrls(k, seen, visited);
-                        preRegisterUrls(v, seen, visited);
+                        preRegisterUrls(k, seen, visited, propCache);
+                        preRegisterUrls(v, seen, visited, propCache);
                     }
                     return;
                 }
                 if (node instanceof Set) {
                     for (const v of node.values()) {
-                        preRegisterUrls(v, seen, visited);
+                        preRegisterUrls(v, seen, visited, propCache);
                     }
                     return;
                 }
                 if (Array.isArray(node)) {
                     for (let i = 0; i < node.length; i += 1) {
-                        if (Object.prototype.hasOwnProperty.call(node, i)) {
-                            preRegisterUrls(node[i], seen, visited);
+                        const desc = Object.getOwnPropertyDescriptor(node, i);
+                        if (!desc) continue;
+                        if ('value' in desc) {
+                            preRegisterUrls(desc.value, seen, visited, propCache);
+                        } else if ('get' in desc && typeof desc.get === 'function') {
+                            preRegisterUrls(readCachedOwnProp(node, i, propCache), seen, visited, propCache);
                         }
                     }
                     return;
@@ -648,22 +664,23 @@ export function createVldScalingEngine(config = {}) {
                 for (const key of Reflect.ownKeys(node)) {
                     const desc = Object.getOwnPropertyDescriptor(node, key);
                     if (desc && 'value' in desc) {
-                        preRegisterUrls(desc.value, seen, visited);
+                        preRegisterUrls(desc.value, seen, visited, propCache);
                     }
                 }
             };
 
-            const cloneCheckpointState = (value, seen) => {
+            const cloneCheckpointState = (value, seen, propCache) => {
                 if (!seen) {
                     seen = new WeakMap();
+                    propCache = new WeakMap();
                     if (typeof URL !== 'undefined') {
-                        preRegisterUrls(value, seen);
+                        preRegisterUrls(value, seen, new WeakSet(), propCache);
                     }
                 }
                 if (value === null || typeof value !== 'object') return value;
                 if (seen.has(value)) return seen.get(value);
                 if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-                    const clonedBuf = cloneCheckpointState(value.buffer, seen);
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache);
                     const bufCopy = Buffer.from(clonedBuf, value.byteOffset, value.byteLength);
                     seen.set(value, bufCopy);
                     return bufCopy;
@@ -690,7 +707,7 @@ export function createVldScalingEngine(config = {}) {
                     return sabCopy;
                 }
                 if (ArrayBuffer.isView(value)) {
-                    const clonedBuf = cloneCheckpointState(value.buffer, seen);
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache);
                     const viewCopy = value instanceof DataView
                         ? new DataView(clonedBuf, value.byteOffset, value.byteLength)
                         : new value.constructor(clonedBuf, value.byteOffset, value.byteLength / value.BYTES_PER_ELEMENT);
@@ -733,7 +750,7 @@ export function createVldScalingEngine(config = {}) {
                     const mapCopy = new Map();
                     seen.set(value, mapCopy);
                     for (const [k, v] of value.entries()) {
-                        mapCopy.set(cloneCheckpointState(k, seen), cloneCheckpointState(v, seen));
+                        mapCopy.set(cloneCheckpointState(k, seen, propCache), cloneCheckpointState(v, seen, propCache));
                     }
                     return mapCopy;
                 }
@@ -741,7 +758,7 @@ export function createVldScalingEngine(config = {}) {
                     const setCopy = new Set();
                     seen.set(value, setCopy);
                     for (const v of value.values()) {
-                        setCopy.add(cloneCheckpointState(v, seen));
+                        setCopy.add(cloneCheckpointState(v, seen, propCache));
                     }
                     return setCopy;
                 }
@@ -749,8 +766,15 @@ export function createVldScalingEngine(config = {}) {
                     const arrCopy = new Array(value.length);
                     seen.set(value, arrCopy);
                     for (let i = 0; i < value.length; i += 1) {
-                        if (Object.prototype.hasOwnProperty.call(value, i)) {
-                            arrCopy[i] = cloneCheckpointState(value[i], seen);
+                        const desc = Object.getOwnPropertyDescriptor(value, i);
+                        if (!desc) continue;
+                        if ('value' in desc) {
+                            arrCopy[i] = cloneCheckpointState(desc.value, seen, propCache);
+                        } else if ('get' in desc && typeof desc.get === 'function') {
+                            const elem = propCache ? readCachedOwnProp(value, i, propCache) : value[i];
+                            arrCopy[i] = cloneCheckpointState(elem, seen, propCache);
+                        } else {
+                            arrCopy[i] = undefined;
                         }
                     }
                     return arrCopy;
@@ -764,7 +788,7 @@ export function createVldScalingEngine(config = {}) {
                     if ('value' in desc) {
                         Object.defineProperty(objCopy, key, {
                             ...desc,
-                            value: cloneCheckpointState(desc.value, seen)
+                            value: cloneCheckpointState(desc.value, seen, propCache)
                         });
                     } else {
                         Object.defineProperty(objCopy, key, desc);
