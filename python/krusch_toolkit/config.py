@@ -165,7 +165,13 @@ def validate_url_env(
 
     raw = os.environ.get(key, default)
     cleaned = validate_nonempty_str(raw, key)
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{key} contains an invalid URL port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{key} contains an invalid URL port '{port}'")
     scheme = (parsed.scheme or "").split("+")[0].lower()
     if scheme not in allowed_schemes:
         raise ValueError(f"{key} uses unsupported URL scheme '{parsed.scheme}'")

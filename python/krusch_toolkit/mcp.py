@@ -8,6 +8,7 @@ Imports cleanly in bare Python 3.11+ with zero external runtime dependencies.
 from __future__ import annotations
 
 import inspect
+import copy
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -485,15 +486,16 @@ class PackAwareMcpRegistry:
         if not key:
             return None
         slug = self._alias_to_slug.get(key)
-        return self._packs_by_slug.get(slug) if slug else None
+        pack = self._packs_by_slug.get(slug) if slug else None
+        return copy.deepcopy(pack) if pack is not None else None
 
     def list_tools(self) -> list[dict[str, Any]]:
-        out = list(self._core_tools)
+        out = [copy.deepcopy(t) for t in self._core_tools]
         if self._control_tool_def is not None:
-            out.append(self._control_tool_def)
+            out.append(copy.deepcopy(self._control_tool_def))
         for pack in self._packs:
             if pack["slug"] in self._enabled_slugs:
-                out.extend(pack["tools"])
+                out.extend(copy.deepcopy(t) for t in pack["tools"])
         return out
 
     def is_tool_active(self, tool_name: str) -> bool:
@@ -506,12 +508,13 @@ class PackAwareMcpRegistry:
 
     def get_tool_definition(self, tool_name: str) -> dict[str, Any] | None:
         if tool_name in self._core_tool_map:
-            return self._core_tool_map[tool_name]
+            return copy.deepcopy(self._core_tool_map[tool_name])
         if self._control_tool_def is not None and tool_name == self.enable_pack_tool_name:
-            return self._control_tool_def
+            return copy.deepcopy(self._control_tool_def)
         pack_slug = self._tool_to_pack_slug.get(tool_name)
         if pack_slug and pack_slug in self._enabled_slugs:
-            return self._pack_tool_map.get(tool_name)
+            tool_def = self._pack_tool_map.get(tool_name)
+            return copy.deepcopy(tool_def) if tool_def is not None else None
         return None
 
     def get_pack_for_tool(self, tool_name: str) -> str | None:

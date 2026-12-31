@@ -754,14 +754,15 @@ def parse_safe_yaml(
         return error_envelope("YAML_UNAVAILABLE", "PyYAML is not installed", tool=safe_tool)
 
     loader_cls = _get_sovereign_loader_class(yaml_mod)
-    loader = loader_cls(
-        decoded_text,
-        max_depth=max_depth,
-        max_nodes=max_nodes,
-        max_aliases=max_aliases,
-        max_alias_expansion_nodes=max_alias_expansion_nodes,
-    )
+    loader: Any = None
     try:
+        loader = loader_cls(
+            decoded_text,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            max_aliases=max_aliases,
+            max_alias_expansion_nodes=max_alias_expansion_nodes,
+        )
         if allow_multiple_documents:
             documents: list[Any] = []
             while loader.check_node():
@@ -801,7 +802,8 @@ def parse_safe_yaml(
             tool=safe_tool,
         )
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
 
     return ok_envelope(
         safe_tool,
@@ -1460,6 +1462,16 @@ def load_safe_yaml_pack(
                 tool=safe_tool,
             )
         pack = validated["data"]
+
+        if required_keys is not None:
+            missing_after = [key for key in required_keys if key not in pack]
+            if missing_after:
+                return error_envelope(
+                    "YAML_MISSING_REQUIRED_KEYS",
+                    f"YAML pack is missing required keys after schema normalization: {', '.join(missing_after)}",
+                    details={"missing_keys": missing_after},
+                    tool=safe_tool,
+                )
 
     return ok_envelope(
         safe_tool,

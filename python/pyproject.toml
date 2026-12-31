@@ -26,6 +26,7 @@ Repository = "https://github.com/kruschdev/toolkit"
 fastapi = ["fastapi>=0.110.0", "uvicorn>=0.29.0", "pydantic>=2.6.0"]
 streamlit = ["streamlit>=1.32.0"]
 sentry = ["sentry-sdk[flask]>=1.0.0"]
+swarm = ["openai>=1.0.0", "networkx>=3.0", "numpy>=1.24.0"]
 dev = ["pytest>=7.0.0", "ruff>=0.1.0", "fastapi>=0.110.0", "httpx>=0.27.0"]
 
 [build-system]

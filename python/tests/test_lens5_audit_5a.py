@@ -1,0 +1,629 @@
+"""Regression tests for Lens 5 Batch 5A (Carbon + Astra R01 P0/P1 fixes)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import struct
+import tomllib
+import zipfile
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+from krusch_toolkit.auth import require_subscription, safe_rate_limit
+from krusch_toolkit.config import validate_url_env
+from krusch_toolkit.db import _normalize_postgres_url, create_engine_from_config, init_db
+from krusch_toolkit.db_async import _resolve_and_parse_url, async_session_scope
+from krusch_toolkit.fastapi_app import create_fastapi_app
+from krusch_toolkit.http_client import (
+    HttpCircuitBreaker,
+    _apply_redirect_transition,
+    _collect_async_chunks,
+    _collect_sync_chunks,
+    _extract_send_fn_async_response,
+    _extract_send_fn_sync_response,
+    async_request_json,
+    request_json,
+)
+from krusch_toolkit.mcp import create_pack_aware_mcp_registry
+from krusch_toolkit.pg import execute_read_only_sql
+from krusch_toolkit.schema import validate_json_schema
+from krusch_toolkit.security import build_model_attribution_headers, with_model_request_context
+from krusch_toolkit.upload import inspect_safe_zip_archive, read_bounded_upload
+from krusch_toolkit.yaml_loader import load_safe_yaml_pack, parse_safe_yaml
+
+
+# ── 1. pyproject.toml, db.py & db_async.py ──────────────────────────────────
+
+
+def test_pyproject_declares_swarm_extra_and_keeps_version() -> None:
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    assert data["project"]["version"] == "1.6.0"
+    swarm_extra = " ".join(data["project"]["optional-dependencies"]["swarm"]).lower()
+    for pkg in ("openai", "networkx", "numpy"):
+        assert pkg in swarm_extra
+
+
+def test_db_normalizes_postgres_url_and_encodes_special_credentials() -> None:
+    def fake_find_spec(name: str):
+        if name == "psycopg":
+            return None
+        if name == "psycopg2":
+            return object()
+        return None
+
+    with patch.object(importlib.util, "find_spec", side_effect=fake_find_spec):
+        assert _normalize_postgres_url("postgresql://u:p@localhost:5432/app") == "postgresql+psycopg2://u:p@localhost:5432/app"
+        assert _normalize_postgres_url("postgres://u:p@localhost:5432/app") == "postgresql+psycopg2://u:p@localhost:5432/app"
+        assert _normalize_postgres_url("postgresql+asyncpg://u:p@localhost:5432/app") == "postgresql+asyncpg://u:p@localhost:5432/app"
+
+        resolved_url, *_ = _resolve_and_parse_url(
+            "postgresql://u:p@localhost:5432/app", env_var="DATABASE_URL", safe_tool="test"
+        )
+        assert resolved_url.startswith("postgresql+psycopg2://")
+
+        explicit_url, *_ = _resolve_and_parse_url(
+            "postgresql+asyncpg://u:p@localhost:5432/app", env_var="DATABASE_URL", safe_tool="test"
+        )
+        assert explicit_url.startswith("postgresql+asyncpg://")
+
+        fake_engine = object()
+        with patch("krusch_toolkit.db.create_engine", return_value=fake_engine) as spy:
+            eng = create_engine_from_config(
+                {
+                    "host": "db.example.test",
+                    "port": 5432,
+                    "name": "app/db?x=1",
+                    "user": "usr:1",
+                    "password": "p@ss:w/rd?a#b%20",
+                }
+            )
+            assert eng is fake_engine
+            url_arg = spy.call_args.args[0]
+            assert url_arg.drivername == "postgresql+psycopg2"
+            assert url_arg.username == "usr:1"
+            assert url_arg.password == "p@ss:w/rd?a#b%20"
+            assert url_arg.database == "app/db?x=1"
+
+        with patch("krusch_toolkit.db.create_engine", return_value=fake_engine) as spy2:
+            init_db("postgres://u:p@db.example.test:5432/app")
+            assert spy2.call_args.args[0].startswith("postgresql+psycopg2://")
+
+
+def test_async_session_scope_awaits_rollback_before_close_on_cancel() -> None:
+    events: list[str] = []
+
+    class SlowRollbackSession:
+        async def commit(self) -> None:
+            events.append("commit")
+
+        async def rollback(self) -> None:
+            events.append("rollback_start")
+            await asyncio.sleep(0.03)
+            events.append("rollback_end")
+
+        async def close(self) -> None:
+            events.append("close")
+
+    async def runner() -> None:
+        started = asyncio.Event()
+
+        async def work() -> None:
+            async with async_session_scope(lambda: SlowRollbackSession()):
+                started.set()
+                await asyncio.sleep(10)
+
+        task = asyncio.create_task(work())
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0.005)
+        # Cancel again while rollback is in flight
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(runner())
+    assert events == ["rollback_start", "rollback_end", "close"]
+
+
+# ── 2. auth.py ──────────────────────────────────────────────────────────────
+
+
+def test_auth_require_subscription_fail_closed_hierarchy() -> None:
+    from flask import Flask
+    from flask_login import LoginManager, UserMixin, login_user
+
+    app = Flask(__name__)
+    app.secret_key = "test-secret"
+    lm = LoginManager()
+    lm.init_app(app)
+
+    users: dict[str, UserMixin] = {}
+
+    class DummyUser(UserMixin):
+        def __init__(self, uid: str, tier: str | None) -> None:
+            self.id = uid
+            self.subscription_tier = tier
+
+    @lm.user_loader
+    def load_user(uid: str):
+        return users.get(uid)
+
+    @app.route("/login/<uid>")
+    def do_login(uid: str):
+        login_user(users[uid])
+        return "ok"
+
+    @app.route("/pro")
+    @require_subscription("professional")
+    def pro_route():
+        return {"ok": True}, 200
+
+    for uid, tier in [
+        ("u_free", "free"),
+        ("u_trial", "trial"),
+        ("u_basic", "basic"),
+        ("u_unknown", "mystery_tier"),
+        ("u_pro", "pro"),
+        ("u_professional", "professional"),
+        ("u_enterprise", "enterprise"),
+    ]:
+        users[uid] = DummyUser(uid, tier)
+
+    client = app.test_client()
+    for uid in ("u_free", "u_trial", "u_basic", "u_unknown"):
+        client.get(f"/login/{uid}")
+        resp = client.get("/pro")
+        assert resp.status_code == 403, f"expected 403 for {uid}"
+
+    for uid in ("u_pro", "u_professional", "u_enterprise"):
+        client.get(f"/login/{uid}")
+        resp = client.get("/pro")
+        assert resp.status_code == 200, f"expected 200 for {uid}"
+
+
+def test_auth_safe_rate_limit_handles_set_extension_and_explicit_limiter() -> None:
+    from flask import Flask
+
+    app = Flask(__name__)
+    calls: list[str] = []
+
+    class FakeLimiter:
+        def limit(self, spec: str):
+            def wrap(fn):
+                calls.append(spec)
+                return fn
+            return wrap
+
+    limiter = FakeLimiter()
+    app.extensions["limiter"] = {limiter}
+
+    with app.app_context():
+        @safe_rate_limit("10 per minute")
+        def endpoint_a():
+            return "a"
+
+        assert endpoint_a() == "a"
+
+    @safe_rate_limit("5 per minute", limiter=limiter)
+    def endpoint_b():
+        return "b"
+
+    assert endpoint_b() == "b"
+    assert calls == ["10 per minute", "5 per minute"]
+
+
+# ── 3. security.py ──────────────────────────────────────────────────────────
+
+
+def test_security_nested_attribution_normalizes_alias_keys() -> None:
+    with with_model_request_context({"scope_id": "groupA", "session_id": "s1", "actor_id": "a1"}):
+        with with_model_request_context({"scopeId": "groupB", "sessionId": "s2", "actorId": "a2"}):
+            headers = build_model_attribution_headers(secret="hmac-secret")
+            assert headers["x-scope-id"] == "groupB"
+            assert headers["x-session-id"] == "s2"
+            h_inner_actor = headers["x-actor-hash"]
+        outer_headers = build_model_attribution_headers(secret="hmac-secret")
+        assert outer_headers["x-scope-id"] == "groupA"
+        assert outer_headers["x-session-id"] == "s1"
+        assert outer_headers["x-actor-hash"] != h_inner_actor
+
+
+# ── 4. pg.py ────────────────────────────────────────────────────────────────
+
+
+def test_pg_execute_read_only_sql_rejects_duplicate_column_names() -> None:
+    class FakeCursor:
+        description = [("id",), ("id",)]
+
+        def execute(self, *_args, **_kwargs) -> None:
+            return None
+
+        def fetchall(self):
+            return [(5, 7)]
+
+        def close(self) -> None:
+            return None
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def rollback(self) -> None:
+            return None
+
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        execute_read_only_sql(FakeConn(), "SELECT 5 AS id, 7 AS id", enforce_pg_session=False)
+
+
+# ── 5. upload.py ────────────────────────────────────────────────────────────
+
+
+def _build_raw_zip(
+    *,
+    name_bytes: bytes,
+    gp_flag: int = 0,
+    extra_cd: bytes = b"",
+    extra_lfh: bytes = b"",
+    comp_size: int = 4,
+    uncomp_size: int = 4,
+    lfh_comp_size: int | None = None,
+    lfh_uncomp_size: int | None = None,
+) -> bytes:
+    lc = comp_size if lfh_comp_size is None else lfh_comp_size
+    lu = uncomp_size if lfh_uncomp_size is None else lfh_uncomp_size
+    lfh = (
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            gp_flag,
+            0,
+            0,
+            0,
+            0,
+            lc,
+            lu,
+            len(name_bytes),
+            len(extra_lfh),
+        )
+        + name_bytes
+        + extra_lfh
+        + (b"x" * comp_size)
+    )
+    cd = (
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            (3 << 8) | 20,
+            20,
+            gp_flag,
+            0,
+            0,
+            0,
+            0,
+            comp_size,
+            uncomp_size,
+            len(name_bytes),
+            len(extra_cd),
+            0,
+            0,
+            0,
+            0o100644 << 16,
+            0,
+        )
+        + name_bytes
+        + extra_cd
+    )
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lfh), 0)
+    return lfh + cd + eocd
+
+
+def test_upload_zip_cp437_infozip_and_force_zip64() -> None:
+    cp437_name = "café.txt".encode("cp437")
+    cp437_zip = _build_raw_zip(name_bytes=cp437_name, gp_flag=0)
+    res_cp = inspect_safe_zip_archive(cp437_zip)
+    assert res_cp["ok"] is True
+    assert res_cp["data"]["entries"][0]["name"] == "café.txt"
+
+    # Info-ZIP Unicode Path (0x7075) with matching CRC32 overrides ASCII fallback
+    ascii_name = b"cafe.txt"
+    uni_bytes = "café.txt".encode("utf-8")
+    up_extra = struct.pack("<HHBI", 0x7075, 5 + len(uni_bytes), 1, zlib.crc32(ascii_name) & 0xFFFFFFFF) + uni_bytes
+    res_up = inspect_safe_zip_archive(_build_raw_zip(name_bytes=ascii_name, gp_flag=0, extra_cd=up_extra))
+    assert res_up["ok"] is True
+    assert res_up["data"]["entries"][0]["name"] == "café.txt"
+
+    # Small valid archive created with force_zip64=True
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", allowZip64=True) as zf:
+        with zf.open("small.txt", "w", force_zip64=True) as member:
+            member.write(b"hello world")
+    res_z64 = inspect_safe_zip_archive(buf.getvalue())
+    assert res_z64["ok"] is True
+    assert res_z64["data"]["entries"][0]["name"] == "small.txt"
+
+
+def test_upload_read_bounded_noncontiguous_memoryview() -> None:
+    mv = memoryview(b"a1b2c3d4")[::2]
+    assert not mv.c_contiguous
+    res = asyncio.run(read_bounded_upload(mv, filename="test.txt", max_bytes=16))
+    assert res["ok"] is True
+    assert res["data"]["data"] == b"abcd"
+
+    # Multi-byte element memoryview uses .nbytes (8 bytes > max_bytes=5)
+    mv_wide = memoryview(b"12345678").cast("H")
+    assert len(mv_wide) == 4
+    assert mv_wide.nbytes == 8
+    too_big = asyncio.run(read_bounded_upload(mv_wide, filename="wide.bin", max_bytes=5))
+    assert too_big["ok"] is False
+    assert too_big["error"]["code"] == "UPLOAD_TOO_LARGE"
+
+
+# ── 6. schema.py & config.py ────────────────────────────────────────────────
+
+
+def test_schema_combinators_null_pattern_multiple_of_min_max_props_and_url_port() -> None:
+    # root 'a' + oneOf 'b' preserves both and strips unknown 'extra'
+    combo_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "oneOf": [
+            {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]},
+            {"type": "object", "properties": {"c": {"type": "string"}}, "required": ["c"]},
+        ],
+    }
+    res_combo = validate_json_schema(combo_schema, {"a": 1, "b": 2, "extra": 99}, strip_unknown=True)
+    assert res_combo["ok"] is True
+    assert res_combo["data"] == {"a": 1, "b": 2}
+
+    # allOf merges defaults and preserves keys
+    all_of_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "allOf": [{"type": "object", "properties": {"b": {"type": "integer", "default": 2}}}],
+    }
+    res_all = validate_json_schema(all_of_schema, {"a": 1, "extra": 3}, strip_unknown=True)
+    assert res_all["ok"] is True
+    assert res_all["data"] == {"a": 1, "b": 2}
+
+    # explicit None preserved for {"type": "null"}
+    res_null = validate_json_schema({"type": "null"}, None)
+    assert res_null["ok"] is True
+    assert res_null["data"] is None
+
+    # pattern & multipleOf
+    assert validate_json_schema({"type": "string", "pattern": r"^[a-z]+$"}, "abc")["ok"] is True
+    bad_pat = validate_json_schema({"type": "string", "pattern": r"^[a-z]+$"}, "123")
+    assert bad_pat["ok"] is False
+    assert bad_pat["error"]["details"]["issues"][0]["code"] == "PATTERN_MISMATCH"
+
+    assert validate_json_schema({"type": "number", "multipleOf": 0.1}, 0.3)["ok"] is True
+    bad_mult = validate_json_schema({"type": "number", "multipleOf": 0.5}, 1.2)
+    assert bad_mult["ok"] is False
+    assert bad_mult["error"]["details"]["issues"][0]["code"] == "MULTIPLE_OF"
+
+    # minProperties / maxProperties checked AFTER defaults
+    min_default_schema = {
+        "type": "object",
+        "properties": {"k": {"type": "string", "default": "v"}},
+        "minProperties": 1,
+    }
+    assert validate_json_schema(min_default_schema, {})["ok"] is True
+
+    max_default_schema = {
+        "type": "object",
+        "properties": {"k": {"type": "string", "default": "v"}, "x": {"type": "string"}},
+        "maxProperties": 1,
+    }
+    assert validate_json_schema(max_default_schema, {"x": "1"})["ok"] is False
+
+    # URL port validation in schema.py and config.py
+    assert validate_json_schema({"type": "string", "format": "url"}, "https://example.com:443/ok")["ok"] is True
+    assert validate_json_schema({"type": "string", "format": "url"}, "https://example.com:99999")["ok"] is False
+    assert validate_json_schema({"type": "string", "format": "url"}, "https://example.com:abc")["ok"] is False
+    assert validate_json_schema({"type": "string", "format": "url"}, "https://example.com:0")["ok"] is False
+
+    with pytest.raises(ValueError, match="port"):
+        with patch.dict("os.environ", {"TEST_URL": "https://example.com:99999"}):
+            validate_url_env("TEST_URL", "https://example.com")
+    with pytest.raises(ValueError, match="port"):
+        with patch.dict("os.environ", {"TEST_URL": "https://example.com:abc"}):
+            validate_url_env("TEST_URL", "https://example.com")
+
+
+# ── 7. yaml_loader.py ───────────────────────────────────────────────────────
+
+
+def test_yaml_loader_catches_reader_error_and_rechecks_required_keys() -> None:
+    res = parse_safe_yaml("a: \u0081")
+    assert res["ok"] is False
+    assert res["error"]["code"] == "YAML_PARSE_ERROR"
+
+    pack_res = load_safe_yaml_pack(
+        "name: demo\nkeep: 1\n",
+        required_keys=("name", "keep"),
+        schema={"type": "object", "properties": {"keep": {"type": "integer"}}},
+    )
+    assert pack_res["ok"] is False
+    assert pack_res["error"]["code"] == "YAML_MISSING_REQUIRED_KEYS"
+    assert pack_res["error"]["details"]["missing_keys"] == ["name"]
+
+
+# ── 8. fastapi_app.py ───────────────────────────────────────────────────────
+
+
+def test_fastapi_app_forwards_custom_lifespan_state() -> None:
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def custom_lifespan(_app: FastAPI):
+        yield {"greeting": "hello-state"}
+
+    app = create_fastapi_app(title="StateTest", lifespan=custom_lifespan)
+
+    @app.get("/state")
+    async def get_state(request: Request):
+        return {"greeting": request.state.greeting}
+
+    with TestClient(app) as client:
+        resp = client.get("/state")
+        assert resp.status_code == 200
+        assert resp.json() == {"greeting": "hello-state"}
+
+
+# ── 9. http_client.py ───────────────────────────────────────────────────────
+
+
+def test_http_client_breaker_client_init_oserror_oversized_503_head_303_and_memoryview() -> None:
+    # HEAD + 303 preserves HEAD
+    next_method, _, next_body = _apply_redirect_transition(
+        status=303,
+        current_method="HEAD",
+        current_headers={"content-type": "application/json"},
+        current_body_bytes=b"{}",
+        prev_origin=("https", "example.com", 443),
+        next_origin=("https", "example.com", 443),
+    )
+    assert next_method == "HEAD"
+    assert next_body is None
+
+    # memoryview uses .nbytes
+    mv_wide = memoryview(b"12345678").cast("H")
+    assert len(mv_wide) == 4 and mv_wide.nbytes == 8
+    with pytest.raises(Exception, match="maximum size"):
+        _collect_sync_chunks([mv_wide], 5)
+    with pytest.raises(Exception, match="maximum size"):
+        asyncio.run(_collect_async_chunks(_async_iter([mv_wide]), 5))
+    with pytest.raises(Exception, match="maximum size"):
+        _extract_send_fn_sync_response({"status": 200, "body": mv_wide}, "GET", 5)
+    with pytest.raises(Exception, match="maximum size"):
+        asyncio.run(_extract_send_fn_async_response({"status": 200, "body": mv_wide}, "GET", 5))
+
+    # Oversized 503 does NOT close a half-open breaker as success
+    now = [100.0]
+    breaker = HttpCircuitBreaker(failure_threshold=1, cooldown_seconds=1.0, clock_fn=lambda: now[0])
+    host_key = "https://example.com:443"
+    breaker.record_failure(host_key, "initial")
+    now[0] += 2.0  # past cooldown -> HALF_OPEN on next can_attempt
+
+    res_503 = request_json(
+        "https://example.com/data",
+        max_response_bytes=4,
+        max_retries=0,
+        breaker=breaker,
+        lookup_fn=lambda _h: ["93.184.216.34"],
+        send_fn=lambda *_a: {"status": 503, "body": b"0123456789"},
+    )
+    assert res_503["ok"] is False
+    assert res_503["error"]["code"] == "HTTP_RESPONSE_TOO_LARGE"
+    assert res_503["error"]["details"]["status"] == 503
+    assert breaker.get_state(host_key)["state"] == "OPEN"
+
+    # Async oversized 503
+    now[0] += 2.0
+    res_503_async = asyncio.run(
+        async_request_json(
+            "https://example.com/data",
+            max_response_bytes=4,
+            max_retries=0,
+            breaker=breaker,
+            lookup_fn=lambda _h: ["93.184.216.34"],
+            send_fn=lambda *_a: {"status": 503, "body": b"0123456789"},
+        )
+    )
+    assert res_503_async["ok"] is False
+    assert res_503_async["error"]["details"]["status"] == 503
+    assert breaker.get_state(host_key)["state"] == "OPEN"
+
+    # OSError during httpx.Client / AsyncClient init returns error envelope and releases half-open probe
+    fake_httpx = SimpleNamespace(
+        Client=MagicMock(side_effect=OSError("no cert store")),
+        AsyncClient=MagicMock(side_effect=OSError("no cert store")),
+    )
+    now[0] += 2.0
+    with patch("krusch_toolkit.http_client._load_httpx", return_value=fake_httpx):
+        res_os = request_json(
+            "https://example.com/data",
+            max_retries=0,
+            breaker=breaker,
+            lookup_fn=lambda _h: ["93.184.216.34"],
+        )
+    assert res_os["ok"] is False
+    assert res_os["error"]["code"] == "HTTP_NETWORK_ERROR"
+    assert breaker.can_attempt(host_key)["allowed"] is True
+    breaker.release_probe(host_key)
+
+    with patch("krusch_toolkit.http_client._load_httpx", return_value=fake_httpx):
+        res_os_async = asyncio.run(
+            async_request_json(
+                "https://example.com/data",
+                max_retries=0,
+                breaker=breaker,
+                lookup_fn=lambda _h: ["93.184.216.34"],
+            )
+        )
+    assert res_os_async["ok"] is False
+    assert res_os_async["error"]["code"] == "HTTP_NETWORK_ERROR"
+    assert breaker.can_attempt(host_key)["allowed"] is True
+
+
+async def _async_iter(items):
+    for item in items:
+        yield item
+
+
+# ── 10. mcp.py ──────────────────────────────────────────────────────────────
+
+
+def test_mcp_registry_returns_defensive_deep_copies() -> None:
+    registry = create_pack_aware_mcp_registry(
+        core_tools=[
+            {
+                "name": "ping",
+                "description": "Ping tool",
+                "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}},
+            }
+        ],
+        packs=[
+            {
+                "slug": "extra",
+                "aliases": ["ex"],
+                "tools": [
+                    {
+                        "name": "extra_op",
+                        "description": "Extra op",
+                        "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+                    }
+                ],
+            }
+        ],
+    )
+    registry.enable_pack("extra")
+
+    p = registry.resolve_pack("extra")
+    assert p is not None
+    p["tools"][0]["description"] = "MUTATED"
+    assert registry.resolve_pack("extra")["tools"][0]["description"] == "Extra op"
+
+    tools = registry.list_tools()
+    tools[0]["inputSchema"]["properties"]["target"]["type"] = "MUTATED"
+    assert registry.list_tools()[0]["inputSchema"]["properties"]["target"]["type"] == "string"
+
+    tdef = registry.get_tool_definition("ping")
+    assert tdef is not None
+    tdef["description"] = "MUTATED"
+    assert registry.get_tool_definition("ping")["description"] == "Ping tool"
+
+    ext_def = registry.get_tool_definition("extra_op")
+    assert ext_def is not None
+    ext_def["inputSchema"]["properties"]["x"]["type"] = "MUTATED"
+    assert registry.get_tool_definition("extra_op")["inputSchema"]["properties"]["x"]["type"] == "integer"

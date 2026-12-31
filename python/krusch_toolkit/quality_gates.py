@@ -15,6 +15,7 @@ MutinyBIM (Apache-2.0) harvested patterns:
 
 from __future__ import annotations
 
+import ast
 import bisect
 from collections import deque
 import math
@@ -95,7 +96,11 @@ _REGEX_PREFIX_KEYWORDS = frozenset(
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    return isinstance(val, float) and math.isfinite(val)
 
 
 def _build_newline_offsets(source: str) -> list[int]:
@@ -426,11 +431,10 @@ def extract_runtime_imports(
     newline_offsets = _build_newline_offsets(source)
 
     if language == "python":
-        masked = _mask_source_preserve_offsets(source, language="python")
         out: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
 
-        def add_py(spec: str, kind: str, idx: int) -> None:
+        def add_py_line(spec: str, kind: str, line: int) -> None:
             key = (spec, kind)
             if not spec or key in seen:
                 return
@@ -440,9 +444,40 @@ def extract_runtime_imports(
                     "specifier": spec,
                     "kind": kind,
                     "is_relative": spec.startswith("."),
-                    "line": _offset_to_line_binary(newline_offsets, idx),
+                    "line": max(1, int(line)),
                 }
             )
+
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            tree = None
+
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name:
+                            add_py_line(alias.name, "import", node.lineno)
+                elif isinstance(node, ast.ImportFrom):
+                    dots = "." * (node.level or 0)
+                    if node.module:
+                        add_py_line(f"{dots}{node.module}", "import", node.lineno)
+                    elif dots:
+                        added_any = False
+                        for alias in node.names:
+                            if alias.name and alias.name != "*":
+                                add_py_line(f"{dots}{alias.name}", "import", node.lineno)
+                                added_any = True
+                        if not added_any:
+                            add_py_line(dots, "import", node.lineno)
+            out.sort(key=lambda item: (item["line"], item["specifier"]))
+            return out
+
+        masked = _mask_source_preserve_offsets(source, language="python")
+
+        def add_py(spec: str, kind: str, idx: int) -> None:
+            add_py_line(spec, kind, _offset_to_line_binary(newline_offsets, idx))
 
         # Bare-dot relative imports: `from . import foo, bar as b` or parenthesized
         for m in re.finditer(
@@ -686,8 +721,15 @@ def evaluate_import_ratchet(
     strict_stale: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a shrink-only import-layer and runtime-cycle ratchet against a baseline."""
-    cycle_groups = find_runtime_cycle_groups(graph, include_self_loops=include_self_loops)
-    layer_violations = evaluate_layer_rules(graph, rules, relative_edges=relative_edges)
+    materialized_graph = _normalize_graph(graph)
+    materialized_relative_edges = tuple(relative_edges or ())
+    materialized_rules = tuple(rules or ())
+    cycle_groups = find_runtime_cycle_groups(materialized_graph, include_self_loops=include_self_loops)
+    layer_violations = evaluate_layer_rules(
+        materialized_graph,
+        materialized_rules,
+        relative_edges=materialized_relative_edges,
+    )
 
     base = baseline if isinstance(baseline, Mapping) else {}
     raw_cycles = base.get("runtime_cycle_groups", base.get("runtimeCycleGroups", ()))
@@ -1405,7 +1447,7 @@ def compute_nearest_rank_percentile(values: Sequence[float | int], p: float) -> 
     finite = sorted(float(v) for v in values if _is_finite_number(v))
     if not finite:
         return None
-    rank = min(len(finite) - 1, max(0, math.ceil(p * len(finite)) - 1))
+    rank = min(len(finite) - 1, max(0, math.ceil(Decimal(str(p)) * Decimal(len(finite))) - 1))
     return finite[rank]
 
 
@@ -1416,8 +1458,8 @@ def summarize_perf_samples(values: Sequence[float | int], *, digits: int = 2) ->
     sorted_vals = sorted(float(v) for v in values if _is_finite_number(v))
     if not sorted_vals:
         return None
-    idx50 = min(len(sorted_vals) - 1, max(0, math.ceil(0.5 * len(sorted_vals)) - 1))
-    idx95 = min(len(sorted_vals) - 1, max(0, math.ceil(0.95 * len(sorted_vals)) - 1))
+    idx50 = min(len(sorted_vals) - 1, max(0, math.ceil(Decimal("0.5") * Decimal(len(sorted_vals))) - 1))
+    idx95 = min(len(sorted_vals) - 1, max(0, math.ceil(Decimal("0.95") * Decimal(len(sorted_vals))) - 1))
     return {
         "p50": _round_digits(sorted_vals[idx50], digits),
         "p95": _round_digits(sorted_vals[idx95], digits),
@@ -1898,15 +1940,19 @@ def _resolve_contract_dot_path(root_obj: Any, raw_path: Any) -> tuple[bool, Any]
     return (True, curr)
 
 
-def _extract_strict_contract_number(val: Any, coerce_numeric_strings: bool = False) -> tuple[bool, float]:
+def _extract_strict_contract_number(val: Any, coerce_numeric_strings: bool = False) -> tuple[bool, int | float]:
     candidate = val["value"] if isinstance(val, Mapping) and "value" in val else val
     if isinstance(candidate, bool):
         return (False, float("nan"))
-    if isinstance(candidate, (int, float)):
-        return (True, float(candidate)) if math.isfinite(candidate) else (False, float("nan"))
+    if isinstance(candidate, int):
+        return (True, candidate)
+    if isinstance(candidate, float):
+        return (True, candidate) if math.isfinite(candidate) else (False, float("nan"))
     if coerce_numeric_strings and isinstance(candidate, str):
         trimmed = candidate.strip()
         if trimmed and _STRICT_NUMERIC_LITERAL_RE.match(trimmed):
+            if re.fullmatch(r"[+-]?\d+", trimmed):
+                return (True, int(trimmed))
             try:
                 parsed = float(trimmed)
                 if math.isfinite(parsed):
@@ -2091,7 +2137,7 @@ def validate_tool_output_contract(
                         "message": f'Required output field "{field}" is missing, null, or empty.',
                     }
                 )
-            elif isinstance(val, (int, float)) and not isinstance(val, bool) and not math.isfinite(val):
+            elif isinstance(val, float) and not math.isfinite(val):
                 defects.append(
                     {
                         "code": TOOL_OUTPUT_DEFECT_CODES["NON_FINITE_NUMBER"],
@@ -2141,7 +2187,7 @@ def validate_tool_output_contract(
                         }
                     )
                 continue
-            if spec.get("integer") is True and not float(num).is_integer():
+            if spec.get("integer") is True and not (isinstance(num, int) or num.is_integer()):
                 defects.append(
                     {
                         "code": TOOL_OUTPUT_DEFECT_CODES["NON_INTEGER_NUMBER"],
@@ -2150,7 +2196,7 @@ def validate_tool_output_contract(
                     }
                 )
             min_bound = spec.get("min")
-            if _is_finite_number(min_bound) and num < float(min_bound):
+            if _is_finite_number(min_bound) and num < min_bound:
                 defects.append(
                     {
                         "code": TOOL_OUTPUT_DEFECT_CODES["NUMERIC_OUT_OF_RANGE"],
@@ -2159,7 +2205,7 @@ def validate_tool_output_contract(
                     }
                 )
             max_bound = spec.get("max")
-            if _is_finite_number(max_bound) and num > float(max_bound):
+            if _is_finite_number(max_bound) and num > max_bound:
                 defects.append(
                     {
                         "code": TOOL_OUTPUT_DEFECT_CODES["NUMERIC_OUT_OF_RANGE"],

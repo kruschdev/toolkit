@@ -248,7 +248,7 @@ def create_fastapi_app(
     custom_lifespan = lifespan
 
     @asynccontextmanager
-    async def _composed_lifespan(app_instance: Any) -> AsyncIterator[None]:
+    async def _composed_lifespan(app_instance: Any) -> AsyncIterator[Any]:
         primary_exc: BaseException | None = None
         try:
             for hook in start_list:
@@ -256,8 +256,8 @@ def create_fastapi_app(
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
             if custom_lifespan is not None:
-                async with custom_lifespan(app_instance):
-                    yield
+                async with custom_lifespan(app_instance) as lifespan_state:
+                    yield lifespan_state
             else:
                 yield
         except BaseException as exc:

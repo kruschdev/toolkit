@@ -54,9 +54,25 @@ def create_flask_auth(app, user_loader: Callable, *, login_view: str = 'auth.log
     return login_manager
 
 
+_SUBSCRIPTION_TIER_RANKS = {
+    'free': 0,
+    'trial': 1,
+    'basic': 2,
+    'pro': 3,
+    'professional': 3,
+    'premium': 4,
+    'firm': 5,
+    'enterprise': 6,
+}
+
+
 def require_subscription(tier: str):
     """
     Decorator to require a minimum subscription tier.
+
+    Enforces a fail-closed tier hierarchy:
+    ``free < trial < basic < pro/professional < premium < firm < enterprise``.
+    Unknown or lower tiers receive HTTP 403.
 
     Usage:
         @require_subscription('professional')
@@ -72,16 +88,20 @@ def require_subscription(tier: str):
     from flask import jsonify, url_for
     from flask_login import current_user, login_required
 
+    required_tier = tier.strip().lower() if isinstance(tier, str) else ''
+    required_rank = _SUBSCRIPTION_TIER_RANKS.get(required_tier)
+
     def decorator(f):
         @functools.wraps(f)
         @login_required
         def decorated(*args, **kwargs):
-            user_tier = getattr(current_user, 'subscription_tier', 'free')
+            raw_user_tier = getattr(current_user, 'subscription_tier', 'free')
+            user_tier = raw_user_tier.strip().lower() if isinstance(raw_user_tier, str) else ''
+            user_rank = _SUBSCRIPTION_TIER_RANKS.get(user_tier)
 
-            # Trial users can't access paid tiers
-            if user_tier == 'trial' and tier != 'trial':
+            if required_rank is None or user_rank is None or user_rank < required_rank:
                 return jsonify({
-                    'error': 'This feature requires a paid subscription',
+                    'error': f'This feature requires a {required_tier or "valid"} subscription',
                     'upgrade_url': url_for('auth.subscription', _external=True) if _has_route('auth.subscription') else '/upgrade',
                 }), 403
 
@@ -90,7 +110,20 @@ def require_subscription(tier: str):
     return decorator
 
 
-def safe_rate_limit(limit_string: str):
+def _resolve_flask_limiter(ext):
+    """Resolve a Limiter instance from Flask extensions (supports direct object or set/sequence in Flask-Limiter 3+)."""
+    if ext is None:
+        return None
+    if callable(getattr(ext, 'limit', None)):
+        return ext
+    if isinstance(ext, (set, frozenset, list, tuple)):
+        for candidate in ext:
+            if callable(getattr(candidate, 'limit', None)):
+                return candidate
+    return None
+
+
+def safe_rate_limit(limit_string: str, limiter=None):
     """
     Graceful rate limiting decorator — falls through if flask-limiter unavailable.
 
@@ -99,18 +132,25 @@ def safe_rate_limit(limit_string: str):
         def my_endpoint():
             ...
 
+        @safe_rate_limit("10 per minute", limiter=limiter)
+        def explicit_endpoint():
+            ...
+
     Args:
         limit_string: Rate limit string (e.g., "10 per minute", "3 per hour")
+        limiter: Optional explicit Flask-Limiter instance
 
     Returns:
         Decorator function
     """
     def decorator(f):
         try:
-            from flask import current_app
-            limiter = current_app.extensions.get('limiter')
-            if limiter:
-                return limiter.limit(limit_string)(f)
+            target = _resolve_flask_limiter(limiter)
+            if target is None:
+                from flask import current_app
+                target = _resolve_flask_limiter(current_app.extensions.get('limiter'))
+            if target is not None:
+                return target.limit(limit_string)(f)
         except (RuntimeError, ImportError):
             pass
         return f

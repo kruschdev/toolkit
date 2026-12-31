@@ -1222,11 +1222,29 @@ _MODEL_REQUEST_CONTEXT: contextvars.ContextVar[Mapping[str, Any]] = contextvars.
 )
 
 
+_ATTRIBUTION_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
+    ("session_id", "sessionId"),
+    ("actor_id", "actorId"),
+    ("scope_id", "scopeId"),
+)
+
+
+def _normalize_attribution_context(raw: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = dict(raw)
+    for canonical, alias in _ATTRIBUTION_ALIAS_PAIRS:
+        if alias in normalized:
+            alias_val = normalized.pop(alias)
+            if canonical not in normalized or normalized[canonical] in (None, ""):
+                normalized[canonical] = alias_val
+    return normalized
+
+
 @contextlib.contextmanager
 def with_model_request_context(context: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     """Context manager propagating model attribution context across sync/async call stacks."""
-    parent = dict(_MODEL_REQUEST_CONTEXT.get())
-    merged = MappingProxyType({**parent, **(dict(context) if isinstance(context, Mapping) else {})})
+    parent = _normalize_attribution_context(_MODEL_REQUEST_CONTEXT.get())
+    child = _normalize_attribution_context(context) if isinstance(context, Mapping) else {}
+    merged = MappingProxyType({**parent, **child})
     token = _MODEL_REQUEST_CONTEXT.set(merged)
     try:
         yield merged

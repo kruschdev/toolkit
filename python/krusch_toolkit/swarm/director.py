@@ -28,11 +28,18 @@ async def run_swarm_lifecycle(goal: str, test_mode: bool = False):
     config = load_project_config()
     
     # Ensure LLM default provider is set
+    raw_api_url = config.get('ai_api_url', 'http://127.0.0.1:11434/v1/chat/completions')
+    raw_api_key = config.get('ai_api_key', '')
+    clean_base_url = str(raw_api_url or '').strip().rstrip('/')
+    if clean_base_url.endswith('/chat/completions'):
+        clean_base_url = clean_base_url[: -len('/chat/completions')].rstrip('/')
     llm_config = {
         'provider': config.get('ai_provider', 'ollama'),
-        'api_url': config.get('ai_api_url', 'http://127.0.0.1:11434/v1/chat/completions'),
+        'api_url': raw_api_url,
+        'agent_base_url': config.get('agent_base_url') or clean_base_url or 'http://127.0.0.1:11434/v1',
         'model': config.get('ai_model', 'qwen3-coder-30b-moe:latest'),
-        'api_key': config.get('ai_api_key', '')
+        'api_key': raw_api_key,
+        'agent_api_key': config.get('agent_api_key') or raw_api_key or 'ollama',
     }
     
     # 2. Initialize Database if necessary
@@ -47,8 +54,8 @@ async def run_swarm_lifecycle(goal: str, test_mode: bool = False):
     # 3. CCG Extraction (Persona Constraints)
     constraints = await generate_constraints(goal, llm_config)
     
-    # 4. Architect Pipeline (Drafting & PSDD Verification)
-    blueprint = await draft_architecture(goal, constraints, llm_config)
+    # 4. Architect Pipeline (Drafting & PSDD Verification; director owns DB commit)
+    blueprint = await draft_architecture(goal, constraints, llm_config, commit=False)
     
     if not blueprint:
         logger.critical("[Director] Swarm Terminated. Failed to mathematically verify architecture safety.")

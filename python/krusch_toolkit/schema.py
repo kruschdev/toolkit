@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import copy
 import datetime
+from decimal import Decimal, InvalidOperation
 import inspect
 import ipaddress
 import math
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -121,7 +123,10 @@ def _check_format(fmt: str, value: str) -> bool:
             return False
         try:
             parts = urlsplit(value)
+            port = parts.port
         except ValueError:
+            return False
+        if port is not None and not (1 <= port <= 65535):
             return False
         return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc) and bool(parts.hostname)
 
@@ -357,6 +362,9 @@ def _validate_node(
     active_payload_ids: set[int],
     active_schema_ids: set[int],
     issues: list[dict[str, Any]],
+    _preserve_outer_keys: bool = False,
+    _out_declared_keys: set[str] | None = None,
+    _out_allow_additional: list[bool] | None = None,
 ) -> Any:
     if depth > max_depth:
         raise _SchemaBailoutError(
@@ -387,9 +395,66 @@ def _validate_node(
         active_payload_ids.add(payload_id)
 
     try:
+        original_val = val
         current = val
+        branch_declared_props: set[str] = set()
+        branch_normalized_overrides: dict[str, Any] = {}
+        branch_allow_additional = False
+        branch_had_object_match = False
 
-        # 1. `anyOf` branch evaluation
+        # 1. `allOf` / `anyOf` / `oneOf` branch evaluation against original input
+        if "allOf" in schema:
+            all_of_branches = schema["allOf"]
+            if (
+                not isinstance(all_of_branches, Sequence)
+                or isinstance(all_of_branches, (str, bytes, bytearray))
+                or len(all_of_branches) == 0
+                or not all(isinstance(branch, Mapping) for branch in all_of_branches)
+            ):
+                raise _SchemaBailoutError(
+                    "INVALID_SCHEMA",
+                    f"allOf at {path} must be a non-empty list of schema mappings",
+                    path,
+                )
+
+            if payload_id is not None:
+                active_payload_ids.discard(payload_id)
+            try:
+                for branch in all_of_branches:
+                    b_declared: set[str] = set()
+                    b_allow_add: list[bool] = [False]
+                    b_issues: list[dict[str, Any]] = []
+                    candidate_val = _validate_node(
+                        branch,
+                        original_val,
+                        path=path,
+                        depth=depth,
+                        max_depth=max_depth,
+                        coerce=coerce,
+                        strip_unknown=strip_unknown,
+                        active_payload_ids=active_payload_ids,
+                        active_schema_ids=active_schema_ids,
+                        issues=b_issues,
+                        _preserve_outer_keys=True,
+                        _out_declared_keys=b_declared,
+                        _out_allow_additional=b_allow_add,
+                    )
+                    if b_issues:
+                        issues.extend(b_issues)
+                    elif isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
+                        branch_had_object_match = True
+                        branch_declared_props.update(b_declared)
+                        if b_allow_add[0]:
+                            branch_allow_additional = True
+                        for k in b_declared:
+                            if k in candidate_val:
+                                branch_normalized_overrides[k] = candidate_val[k]
+                    else:
+                        current = candidate_val
+            finally:
+                if payload_id is not None:
+                    active_payload_ids.add(payload_id)
+
         if "anyOf" in schema:
             any_of_branches = schema["anyOf"]
             if (
@@ -412,9 +477,11 @@ def _validate_node(
             try:
                 for branch in any_of_branches:
                     candidate_issues: list[dict[str, Any]] = []
+                    b_declared: set[str] = set()
+                    b_allow_add: list[bool] = [False]
                     candidate_val = _validate_node(
                         branch,
-                        current,
+                        original_val,
                         path=path,
                         depth=depth,
                         max_depth=max_depth,
@@ -423,9 +490,21 @@ def _validate_node(
                         active_payload_ids=active_payload_ids,
                         active_schema_ids=active_schema_ids,
                         issues=candidate_issues,
+                        _preserve_outer_keys=True,
+                        _out_declared_keys=b_declared,
+                        _out_allow_additional=b_allow_add,
                     )
                     if not candidate_issues:
-                        current = candidate_val
+                        if isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
+                            branch_had_object_match = True
+                            branch_declared_props.update(b_declared)
+                            if b_allow_add[0]:
+                                branch_allow_additional = True
+                            for k in b_declared:
+                                if k in candidate_val:
+                                    branch_normalized_overrides[k] = candidate_val[k]
+                        else:
+                            current = candidate_val
                         matched_any = True
                         break
                     branch_failures.append(candidate_issues)
@@ -459,16 +538,20 @@ def _validate_node(
                 )
 
             match_count = 0
-            matched_one_val: Any = current
+            matched_one_val: Any = original_val
+            matched_one_declared: set[str] = set()
+            matched_one_allow_add = False
             one_of_failures: list[list[dict[str, Any]]] = []
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
             try:
                 for branch in one_of_branches:
                     candidate_issues = []
+                    b_declared = set()
+                    b_allow_add = [False]
                     candidate_val = _validate_node(
                         branch,
-                        current,
+                        original_val,
                         path=path,
                         depth=depth,
                         max_depth=max_depth,
@@ -477,11 +560,16 @@ def _validate_node(
                         active_payload_ids=active_payload_ids,
                         active_schema_ids=active_schema_ids,
                         issues=candidate_issues,
+                        _preserve_outer_keys=True,
+                        _out_declared_keys=b_declared,
+                        _out_allow_additional=b_allow_add,
                     )
                     if not candidate_issues:
                         match_count += 1
                         if match_count == 1:
                             matched_one_val = candidate_val
+                            matched_one_declared = b_declared
+                            matched_one_allow_add = b_allow_add[0]
                     else:
                         one_of_failures.append(candidate_issues)
             finally:
@@ -507,7 +595,21 @@ def _validate_node(
                     }
                 )
                 return current
-            current = matched_one_val
+            if isinstance(original_val, Mapping) and isinstance(matched_one_val, Mapping):
+                branch_had_object_match = True
+                branch_declared_props.update(matched_one_declared)
+                if matched_one_allow_add:
+                    branch_allow_additional = True
+                for k in matched_one_declared:
+                    if k in matched_one_val:
+                        branch_normalized_overrides[k] = matched_one_val[k]
+            else:
+                current = matched_one_val
+
+        if branch_had_object_match and isinstance(original_val, Mapping):
+            merged_obj = dict(original_val)
+            merged_obj.update(branch_normalized_overrides)
+            current = merged_obj
 
         # 2. `type` validation (single string or list of type strings)
         if "type" in schema:
@@ -605,6 +707,15 @@ def _validate_node(
                         "message": f"String at {path} failed '{fmt}' format validation",
                     }
                 )
+            pattern = schema.get("pattern")
+            if isinstance(pattern, str) and re.search(pattern, current) is None:
+                issues.append(
+                    {
+                        "path": path,
+                        "code": "PATTERN_MISMATCH",
+                        "message": f"String at {path} does not match pattern {pattern!r}",
+                    }
+                )
 
         # 5. Numeric constraints
         if _is_valid_json_number(current):
@@ -644,6 +755,21 @@ def _validate_node(
                         "message": f"Number at {path} ({current}) must be less than {excl_max}",
                     }
                 )
+            multiple_of = schema.get("multipleOf")
+            if _is_valid_json_number(multiple_of) and multiple_of > 0:
+                try:
+                    rem = Decimal(str(current)) % Decimal(str(multiple_of))
+                    is_multiple = rem == 0
+                except (InvalidOperation, ZeroDivisionError):
+                    is_multiple = False
+                if not is_multiple:
+                    issues.append(
+                        {
+                            "path": path,
+                            "code": "MULTIPLE_OF",
+                            "message": f"Number at {path} ({current}) must be a multiple of {multiple_of}",
+                        }
+                    )
 
         # 6. Array constraints
         if isinstance(current, list):
@@ -735,29 +861,15 @@ def _validate_node(
                     continue
                 clean_in[key_str] = raw_v
 
-            min_props = schema.get("minProperties")
-            if _is_valid_json_int(min_props) and len(clean_in) < min_props:
-                issues.append(
-                    {
-                        "path": path,
-                        "code": "MIN_PROPERTIES",
-                        "message": f"Object at {path} property count ({len(clean_in)}) is less than minProperties ({min_props})",
-                    }
-                )
-            max_props = schema.get("maxProperties")
-            if _is_valid_json_int(max_props) and len(clean_in) > max_props:
-                issues.append(
-                    {
-                        "path": path,
-                        "code": "MAX_PROPERTIES",
-                        "message": f"Object at {path} property count ({len(clean_in)}) exceeds maxProperties ({max_props})",
-                    }
-                )
-
             has_properties = isinstance(schema.get("properties"), Mapping)
             properties: Mapping[str, Any] = schema["properties"] if has_properties else {}
+            declared_here = {k for k in properties if k not in _FORBIDDEN_OBJECT_KEYS}
+            combined_declared = declared_here | branch_declared_props
 
-            # Populate missing property defaults before checking `required`
+            if _out_declared_keys is not None:
+                _out_declared_keys.update(combined_declared)
+
+            # Populate missing property defaults before checking `required` and `minProperties`/`maxProperties`
             for prop_name, prop_schema in properties.items():
                 if prop_name in _FORBIDDEN_OBJECT_KEYS:
                     continue
@@ -777,6 +889,9 @@ def _validate_node(
                         )
 
             additional_props = schema.get("additionalProperties")
+            if _out_allow_additional is not None and (additional_props is True or branch_allow_additional):
+                _out_allow_additional[0] = True
+            has_any_declared_props = has_properties or bool(branch_declared_props)
             out_obj: dict[str, Any] = {}
 
             for key, item_val in clean_in.items():
@@ -801,6 +916,14 @@ def _validate_node(
                         active_schema_ids=active_schema_ids,
                         issues=issues,
                     )
+                elif key in branch_declared_props:
+                    out_obj[key] = _sanitize_untyped_value(
+                        item_val,
+                        prop_path,
+                        depth + 1,
+                        max_depth,
+                        active_payload_ids,
+                    )
                 elif additional_props is False:
                     issues.append(
                         {
@@ -822,7 +945,12 @@ def _validate_node(
                         active_schema_ids=active_schema_ids,
                         issues=issues,
                     )
-                elif additional_props is True or not (has_properties and strip_unknown):
+                elif (
+                    _preserve_outer_keys
+                    or additional_props is True
+                    or branch_allow_additional
+                    or not (has_any_declared_props and strip_unknown)
+                ):
                     out_obj[key] = _sanitize_untyped_value(
                         item_val,
                         prop_path,
@@ -830,7 +958,26 @@ def _validate_node(
                         max_depth,
                         active_payload_ids,
                     )
-                # Else (`has_properties and strip_unknown and additional_props is None`): strip undeclared key
+                # Else (`has_any_declared_props and strip_unknown and additional_props is None`): strip undeclared key
+
+            min_props = schema.get("minProperties")
+            if _is_valid_json_int(min_props) and len(out_obj) < min_props:
+                issues.append(
+                    {
+                        "path": path,
+                        "code": "MIN_PROPERTIES",
+                        "message": f"Object at {path} property count ({len(out_obj)}) is less than minProperties ({min_props})",
+                    }
+                )
+            max_props = schema.get("maxProperties")
+            if _is_valid_json_int(max_props) and len(out_obj) > max_props:
+                issues.append(
+                    {
+                        "path": path,
+                        "code": "MAX_PROPERTIES",
+                        "message": f"Object at {path} property count ({len(out_obj)}) exceeds maxProperties ({max_props})",
+                    }
+                )
 
             return out_obj
 
@@ -951,7 +1098,7 @@ def _validate_schema_keywords_recursive(
                         path,
                     )
 
-        for combinator in ("anyOf", "oneOf"):
+        for combinator in ("allOf", "anyOf", "oneOf"):
             if combinator in schema:
                 branches = schema[combinator]
                 if (
@@ -1078,6 +1225,32 @@ def _validate_schema_keywords_recursive(
                 f"format at {path} must be a string",
                 path,
             )
+
+        if "pattern" in schema:
+            raw_pat = schema["pattern"]
+            if not isinstance(raw_pat, str):
+                raise _SchemaBailoutError(
+                    "INVALID_SCHEMA",
+                    f"pattern at {path} must be a string",
+                    path,
+                )
+            try:
+                re.compile(raw_pat)
+            except re.error as exc:
+                raise _SchemaBailoutError(
+                    "INVALID_SCHEMA",
+                    f"Invalid regex pattern at {path}: {exc}",
+                    path,
+                ) from exc
+
+        if "multipleOf" in schema:
+            raw_mult = schema["multipleOf"]
+            if not _is_valid_json_number(raw_mult) or raw_mult <= 0:
+                raise _SchemaBailoutError(
+                    "INVALID_SCHEMA",
+                    f"multipleOf at {path} must be a positive finite number",
+                    path,
+                )
     finally:
         active_schema_ids.discard(schema_id)
 
@@ -1157,6 +1330,13 @@ def validate_json_schema(
         summary = first_msg if len(issues) == 1 else f"{first_msg} (+{len(issues) - 1} more issues)"
         return error_envelope("VALIDATION_ERROR", summary, {"issues": issues}, safe_tool)
 
+    if validated is None:
+        return {
+            "ok": True,
+            "tool": safe_tool,
+            "summary": "Schema validation passed",
+            "data": None,
+        }
     return ok_envelope(safe_tool, "Schema validation passed", validated)
 
 

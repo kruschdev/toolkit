@@ -13,6 +13,7 @@ import math
 import re
 import struct
 import unicodedata
+import zlib
 from collections.abc import AsyncIterable, Iterable, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -497,7 +498,7 @@ async def read_bounded_upload(
             )
 
     if isinstance(upload_or_stream, (bytes, bytearray, memoryview)):
-        raw_len = len(upload_or_stream)
+        raw_len = upload_or_stream.nbytes if isinstance(upload_or_stream, memoryview) else len(upload_or_stream)
         if raw_len > max_bytes:
             return error_envelope(
                 "UPLOAD_TOO_LARGE",
@@ -505,7 +506,10 @@ async def read_bounded_upload(
                 {"size": raw_len, "max_bytes": max_bytes},
                 safe_tool,
             )
-        buf.extend(upload_or_stream)
+        if isinstance(upload_or_stream, memoryview) and (not upload_or_stream.c_contiguous or upload_or_stream.itemsize != 1):
+            buf.extend(upload_or_stream.tobytes())
+        else:
+            buf.extend(upload_or_stream)
     elif read_fn is not None:
         if filename is None:
             try:
@@ -538,7 +542,8 @@ async def read_bounded_upload(
                         None,
                         safe_tool,
                     )
-                next_total = len(buf) + len(chunk_bytes)
+                chunk_len = chunk_bytes.nbytes if isinstance(chunk_bytes, memoryview) else len(chunk_bytes)
+                next_total = len(buf) + chunk_len
                 if next_total > max_bytes:
                     buf.clear()
                     return error_envelope(
@@ -547,7 +552,10 @@ async def read_bounded_upload(
                         {"read_bytes": next_total, "max_bytes": max_bytes},
                         safe_tool,
                     )
-                buf.extend(chunk_bytes)
+                if isinstance(chunk_bytes, memoryview) and (not chunk_bytes.c_contiguous or chunk_bytes.itemsize != 1):
+                    buf.extend(chunk_bytes.tobytes())
+                else:
+                    buf.extend(chunk_bytes)
         except Exception as exc:
             buf.clear()
             return error_envelope(
@@ -570,7 +578,8 @@ async def read_bounded_upload(
                         None,
                         safe_tool,
                     )
-                next_total = len(buf) + len(chunk_bytes)
+                chunk_len = chunk_bytes.nbytes if isinstance(chunk_bytes, memoryview) else len(chunk_bytes)
+                next_total = len(buf) + chunk_len
                 if next_total > max_bytes:
                     buf.clear()
                     return error_envelope(
@@ -579,7 +588,10 @@ async def read_bounded_upload(
                         {"read_bytes": next_total, "max_bytes": max_bytes},
                         safe_tool,
                     )
-                buf.extend(chunk_bytes)
+                if isinstance(chunk_bytes, memoryview) and (not chunk_bytes.c_contiguous or chunk_bytes.itemsize != 1):
+                    buf.extend(chunk_bytes.tobytes())
+                else:
+                    buf.extend(chunk_bytes)
         except Exception as exc:
             buf.clear()
             return error_envelope(
@@ -950,7 +962,15 @@ def inspect_safe_zip_archive(
             break
 
         cd_name_bytes = bytes(buf[name_start:extra_start])
-        name = cd_name_bytes.decode("utf-8", errors="replace")
+        cd_is_utf8 = (gp_flag & 0x0800) != 0
+        if cd_is_utf8:
+            name = cd_name_bytes.decode("utf-8", errors="replace")
+        else:
+            try:
+                name = cd_name_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                name = cd_name_bytes.decode("cp437")
+        cd_name_crc32 = zlib.crc32(cd_name_bytes) & 0xFFFFFFFF
 
         need_z64 = uncomp_size == 0xFFFFFFFF or comp_size == 0xFFFFFFFF or local_offset == 0xFFFFFFFF
         z64_seen = False
@@ -1006,13 +1026,22 @@ def inspect_safe_zip_archive(
                 if data_size < 5:
                     extra_corrupt = True
                     break
+                up_version, up_crc = struct.unpack_from("<BI", buf, data_pos)
                 uni_path = bytes(buf[data_pos + 5 : data_pos + data_size]).decode("utf-8", errors="replace")
                 uni_err = _check_unsafe_archive_path(uni_path)
-                if unicode_issue is None and (uni_err or uni_path != name):
+                if uni_err:
+                    if unicode_issue is None:
+                        unicode_issue = {
+                            "code": "ZIP_UNSAFE_PATH",
+                            "message": uni_err,
+                            "details": {"entry": name, "unicode_path": uni_path},
+                        }
+                elif not cd_is_utf8 and up_version == 1 and up_crc == cd_name_crc32:
+                    name = uni_path
+                elif unicode_issue is None and uni_path != name:
                     unicode_issue = {
                         "code": "ZIP_UNSAFE_PATH",
-                        "message": uni_err
-                        or f'Info-ZIP Unicode Path extra field ("{uni_path}") disagrees with Central Directory name ("{name}")',
+                        "message": f'Info-ZIP Unicode Path extra field ("{uni_path}") disagrees with Central Directory name ("{name}")',
                         "details": {"entry": name, "unicode_path": uni_path},
                     }
             ex = data_pos + data_size
@@ -1095,7 +1124,62 @@ def inspect_safe_zip_archive(
             )
             cursor = next_cursor
             continue
-        if (lfh_gp_flag & 0x08) == 0 and not need_z64:
+        lfh_extra_start = local_offset + 30 + lfh_name_len
+        lfh_need_z64 = lfh_comp_size == 0xFFFFFFFF or lfh_uncomp_size == 0xFFFFFFFF
+        if (lfh_gp_flag & 0x08) == 0 and lfh_need_z64:
+            lfh_z64_seen = False
+            lfh_z64_resolved = False
+            lfh_z64_corrupt = False
+            lex = lfh_extra_start
+            lex_end = lfh_extra_start + lfh_extra_len
+            while lex + 4 <= lex_end:
+                l_hdr_id, l_data_size = struct.unpack_from("<HH", buf, lex)
+                l_data_pos = lex + 4
+                if l_data_pos + l_data_size > lex_end:
+                    lfh_z64_corrupt = True
+                    break
+                if l_hdr_id == 0x0001:
+                    if lfh_z64_seen:
+                        lfh_z64_corrupt = True
+                        break
+                    lfh_z64_seen = True
+                    lfpos = l_data_pos
+                    ok_lz64 = True
+                    if lfh_uncomp_size == 0xFFFFFFFF or (lfh_comp_size == 0xFFFFFFFF and l_data_size >= 16):
+                        if lfpos + 8 <= l_data_pos + l_data_size:
+                            lv = struct.unpack_from("<Q", buf, lfpos)[0]
+                            if lv > _ZIP_MAX_SAFE_INT:
+                                ok_lz64 = False
+                            else:
+                                lfh_uncomp_size = lv
+                                lfpos += 8
+                        else:
+                            ok_lz64 = False
+                    if ok_lz64 and lfh_comp_size == 0xFFFFFFFF:
+                        if lfpos + 8 <= l_data_pos + l_data_size:
+                            lv = struct.unpack_from("<Q", buf, lfpos)[0]
+                            if lv > _ZIP_MAX_SAFE_INT:
+                                ok_lz64 = False
+                            else:
+                                lfh_comp_size = lv
+                                lfpos += 8
+                        else:
+                            ok_lz64 = False
+                    lfh_z64_resolved = ok_lz64
+                lex = l_data_pos + l_data_size
+            if lex != lex_end:
+                lfh_z64_corrupt = True
+            if lfh_z64_corrupt or not lfh_z64_resolved:
+                issues.append(
+                    {
+                        "code": "ZIP_INVALID",
+                        "message": f'Invalid or unresolved local Zip64 extra field for "{name}"',
+                        "details": {"entry_index": idx, "entry": name},
+                    }
+                )
+                cursor = next_cursor
+                continue
+        if (lfh_gp_flag & 0x08) == 0:
             if lfh_comp_size != comp_size or lfh_uncomp_size != uncomp_size:
                 issues.append(
                     {
@@ -1107,7 +1191,7 @@ def inspect_safe_zip_archive(
                 cursor = next_cursor
                 continue
         lfh_extra_err = _inspect_extra_infozip_unicode_paths(
-            buf, local_offset + 30 + lfh_name_len, lfh_extra_len, name
+            buf, lfh_extra_start, lfh_extra_len, name
         )
         if lfh_extra_err is not None:
             issues.append(

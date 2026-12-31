@@ -1138,13 +1138,34 @@ def _exceeds_declared_content_length(
 
 
 class _ResponseTooLargeError(Exception):
-    def __init__(self, observed_bytes: int, max_bytes: int) -> None:
+    def __init__(self, observed_bytes: int, max_bytes: int, status: int | None = None) -> None:
         super().__init__(f"Response exceeded maximum size ({max_bytes} bytes)")
         self.observed_bytes = observed_bytes
         self.max_bytes = max_bytes
+        self.status = status
 
 
-def _collect_sync_chunks(chunks: Iterable[Any], max_response_bytes: int) -> bytes:
+def _byte_len(data: bytes | bytearray | memoryview) -> int:
+    return data.nbytes if isinstance(data, memoryview) else len(data)
+
+
+def _extend_bytes_safe(buf: bytearray, chunk: bytes | bytearray | memoryview) -> None:
+    if isinstance(chunk, memoryview) and (not chunk.c_contiguous or chunk.itemsize != 1):
+        buf.extend(chunk.tobytes())
+    else:
+        buf.extend(chunk)
+
+
+def _to_bytes_safe(data: bytes | bytearray | memoryview) -> bytes:
+    return data.tobytes() if isinstance(data, memoryview) else bytes(data)
+
+
+def _collect_sync_chunks(
+    chunks: Iterable[Any],
+    max_response_bytes: int,
+    *,
+    status: int | None = None,
+) -> bytes:
     buf = bytearray()
     for chunk in chunks:
         if not chunk:
@@ -1152,15 +1173,20 @@ def _collect_sync_chunks(chunks: Iterable[Any], max_response_bytes: int) -> byte
         chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
         if not isinstance(chunk_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("Response stream yielded non-bytes chunk")
-        next_len = len(buf) + len(chunk_bytes)
+        next_len = len(buf) + _byte_len(chunk_bytes)
         if next_len > max_response_bytes:
             buf.clear()
-            raise _ResponseTooLargeError(next_len, max_response_bytes)
-        buf.extend(chunk_bytes)
+            raise _ResponseTooLargeError(next_len, max_response_bytes, status=status)
+        _extend_bytes_safe(buf, chunk_bytes)
     return bytes(buf)
 
 
-async def _collect_async_chunks(chunks: AsyncIterable[Any], max_response_bytes: int) -> bytes:
+async def _collect_async_chunks(
+    chunks: AsyncIterable[Any],
+    max_response_bytes: int,
+    *,
+    status: int | None = None,
+) -> bytes:
     buf = bytearray()
     async for chunk in chunks:
         if not chunk:
@@ -1168,11 +1194,11 @@ async def _collect_async_chunks(chunks: AsyncIterable[Any], max_response_bytes: 
         chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
         if not isinstance(chunk_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("Async response stream yielded non-bytes chunk")
-        next_len = len(buf) + len(chunk_bytes)
+        next_len = len(buf) + _byte_len(chunk_bytes)
         if next_len > max_response_bytes:
             buf.clear()
-            raise _ResponseTooLargeError(next_len, max_response_bytes)
-        buf.extend(chunk_bytes)
+            raise _ResponseTooLargeError(next_len, max_response_bytes, status=status)
+        _extend_bytes_safe(buf, chunk_bytes)
     return bytes(buf)
 
 
@@ -1186,7 +1212,7 @@ def _extract_send_fn_sync_response(
         resp_headers = _normalize_response_headers(raw_resp.get("headers"))
         declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
         if declared_over is not None:
-            raise _ResponseTooLargeError(declared_over, max_response_bytes)
+            raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
         if status in _REDIRECT_STATUSES and resp_headers.get("location"):
             return status, resp_headers, b""
 
@@ -1194,21 +1220,22 @@ def _extract_send_fn_sync_response(
         if body is None or method == "HEAD" or status == 204:
             return status, resp_headers, b""
         if isinstance(body, (bytes, bytearray, memoryview)):
-            if len(body) > max_response_bytes:
-                raise _ResponseTooLargeError(len(body), max_response_bytes)
-            return status, resp_headers, bytes(body)
+            body_len = _byte_len(body)
+            if body_len > max_response_bytes:
+                raise _ResponseTooLargeError(body_len, max_response_bytes, status=status)
+            return status, resp_headers, _to_bytes_safe(body)
         if isinstance(body, str):
             encoded = body.encode("utf-8")
             if len(encoded) > max_response_bytes:
-                raise _ResponseTooLargeError(len(encoded), max_response_bytes)
+                raise _ResponseTooLargeError(len(encoded), max_response_bytes, status=status)
             return status, resp_headers, encoded
         if isinstance(body, Mapping):
             encoded_map = json.dumps(body, allow_nan=False).encode("utf-8")
             if len(encoded_map) > max_response_bytes:
-                raise _ResponseTooLargeError(len(encoded_map), max_response_bytes)
+                raise _ResponseTooLargeError(len(encoded_map), max_response_bytes, status=status)
             return status, resp_headers, encoded_map
         if isinstance(body, Iterable):
-            return status, resp_headers, _collect_sync_chunks(body, max_response_bytes)
+            return status, resp_headers, _collect_sync_chunks(body, max_response_bytes, status=status)
         raise TypeError("Unsupported send_fn response body type")
 
     close_fn = getattr(raw_resp, "close", None)
@@ -1217,19 +1244,20 @@ def _extract_send_fn_sync_response(
         resp_headers = _normalize_response_headers(getattr(raw_resp, "headers", None))
         declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
         if declared_over is not None:
-            raise _ResponseTooLargeError(declared_over, max_response_bytes)
+            raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
         if (status in _REDIRECT_STATUSES and resp_headers.get("location")) or method == "HEAD" or status == 204:
             return status, resp_headers, b""
 
         iter_bytes_fn = getattr(raw_resp, "iter_bytes", None)
         if callable(iter_bytes_fn):
-            return status, resp_headers, _collect_sync_chunks(iter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes)
+            return status, resp_headers, _collect_sync_chunks(iter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes, status=status)
 
         raw_content = getattr(raw_resp, "content", b"")
         if isinstance(raw_content, (bytes, bytearray, memoryview)):
-            if len(raw_content) > max_response_bytes:
-                raise _ResponseTooLargeError(len(raw_content), max_response_bytes)
-            return status, resp_headers, bytes(raw_content)
+            raw_len = _byte_len(raw_content)
+            if raw_len > max_response_bytes:
+                raise _ResponseTooLargeError(raw_len, max_response_bytes, status=status)
+            return status, resp_headers, _to_bytes_safe(raw_content)
         raise TypeError("Unsupported send_fn response object")
     finally:
         if callable(close_fn):
@@ -1246,7 +1274,7 @@ async def _extract_send_fn_async_response(
         resp_headers = _normalize_response_headers(raw_resp.get("headers"))
         declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
         if declared_over is not None:
-            raise _ResponseTooLargeError(declared_over, max_response_bytes)
+            raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
         if status in _REDIRECT_STATUSES and resp_headers.get("location"):
             return status, resp_headers, b""
 
@@ -1254,23 +1282,24 @@ async def _extract_send_fn_async_response(
         if body is None or method == "HEAD" or status == 204:
             return status, resp_headers, b""
         if isinstance(body, (bytes, bytearray, memoryview)):
-            if len(body) > max_response_bytes:
-                raise _ResponseTooLargeError(len(body), max_response_bytes)
-            return status, resp_headers, bytes(body)
+            body_len = _byte_len(body)
+            if body_len > max_response_bytes:
+                raise _ResponseTooLargeError(body_len, max_response_bytes, status=status)
+            return status, resp_headers, _to_bytes_safe(body)
         if isinstance(body, str):
             encoded = body.encode("utf-8")
             if len(encoded) > max_response_bytes:
-                raise _ResponseTooLargeError(len(encoded), max_response_bytes)
+                raise _ResponseTooLargeError(len(encoded), max_response_bytes, status=status)
             return status, resp_headers, encoded
         if isinstance(body, Mapping):
             encoded_map = json.dumps(body, allow_nan=False).encode("utf-8")
             if len(encoded_map) > max_response_bytes:
-                raise _ResponseTooLargeError(len(encoded_map), max_response_bytes)
+                raise _ResponseTooLargeError(len(encoded_map), max_response_bytes, status=status)
             return status, resp_headers, encoded_map
         if isinstance(body, AsyncIterable):
-            return status, resp_headers, await _collect_async_chunks(body, max_response_bytes)
+            return status, resp_headers, await _collect_async_chunks(body, max_response_bytes, status=status)
         if isinstance(body, Iterable):
-            return status, resp_headers, _collect_sync_chunks(body, max_response_bytes)
+            return status, resp_headers, _collect_sync_chunks(body, max_response_bytes, status=status)
         raise TypeError("Unsupported send_fn response body type")
 
     aclose_fn = getattr(raw_resp, "aclose", None)
@@ -1280,7 +1309,7 @@ async def _extract_send_fn_async_response(
         resp_headers = _normalize_response_headers(getattr(raw_resp, "headers", None))
         declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
         if declared_over is not None:
-            raise _ResponseTooLargeError(declared_over, max_response_bytes)
+            raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
         if (status in _REDIRECT_STATUSES and resp_headers.get("location")) or method == "HEAD" or status == 204:
             return status, resp_headers, b""
 
@@ -1289,18 +1318,19 @@ async def _extract_send_fn_async_response(
             return (
                 status,
                 resp_headers,
-                await _collect_async_chunks(aiter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes),
+                await _collect_async_chunks(aiter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes, status=status),
             )
 
         iter_bytes_fn = getattr(raw_resp, "iter_bytes", None)
         if callable(iter_bytes_fn):
-            return status, resp_headers, _collect_sync_chunks(iter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes)
+            return status, resp_headers, _collect_sync_chunks(iter_bytes_fn(_STREAM_CHUNK_BYTES), max_response_bytes, status=status)
 
         raw_content = getattr(raw_resp, "content", b"")
         if isinstance(raw_content, (bytes, bytearray, memoryview)):
-            if len(raw_content) > max_response_bytes:
-                raise _ResponseTooLargeError(len(raw_content), max_response_bytes)
-            return status, resp_headers, bytes(raw_content)
+            raw_len = _byte_len(raw_content)
+            if raw_len > max_response_bytes:
+                raise _ResponseTooLargeError(raw_len, max_response_bytes, status=status)
+            return status, resp_headers, _to_bytes_safe(raw_content)
         raise TypeError("Unsupported send_fn response object")
     finally:
         if callable(aclose_fn):
@@ -1337,10 +1367,10 @@ def _execute_client_stream_sync(
             resp_headers = _normalize_response_headers(resp.headers)
             declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
             if declared_over is not None:
-                raise _ResponseTooLargeError(declared_over, max_response_bytes)
+                raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
             if (status in _REDIRECT_STATUSES and resp_headers.get("location")) or method == "HEAD" or status == 204:
                 return status, resp_headers, b""
-            data = _collect_sync_chunks(resp.iter_bytes(_STREAM_CHUNK_BYTES), max_response_bytes)
+            data = _collect_sync_chunks(resp.iter_bytes(_STREAM_CHUNK_BYTES), max_response_bytes, status=status)
             return status, resp_headers, data
 
     req_fn = getattr(active_client, "request", None)
@@ -1376,10 +1406,10 @@ async def _execute_client_stream_async(
             resp_headers = _normalize_response_headers(resp.headers)
             declared_over = _exceeds_declared_content_length(resp_headers, max_response_bytes, method, status)
             if declared_over is not None:
-                raise _ResponseTooLargeError(declared_over, max_response_bytes)
+                raise _ResponseTooLargeError(declared_over, max_response_bytes, status=status)
             if (status in _REDIRECT_STATUSES and resp_headers.get("location")) or method == "HEAD" or status == 204:
                 return status, resp_headers, b""
-            data = await _collect_async_chunks(resp.aiter_bytes(_STREAM_CHUNK_BYTES), max_response_bytes)
+            data = await _collect_async_chunks(resp.aiter_bytes(_STREAM_CHUNK_BYTES), max_response_bytes, status=status)
             return status, resp_headers, data
 
     req_fn = getattr(active_client, "request", None)
@@ -1556,7 +1586,8 @@ def _apply_redirect_transition(
     next_method = current_method
     next_body = current_body_bytes
     if status == 303 or (status in {301, 302} and current_method == "POST"):
-        next_method = "GET"
+        if current_method != "HEAD":
+            next_method = "GET"
         next_body = None
         next_headers = {k: v for k, v in next_headers.items() if k.lower() not in _BODY_HEADERS_TO_STRIP}
 
@@ -1678,30 +1709,41 @@ def request_json(
                         )
                     probe_acquired = bool(gate.get("probe", False))
 
-                if use_default_httpx and owned_client is None:
-                    try:
-                        httpx_mod = _load_httpx()
-                        owned_client = httpx_mod.Client(
-                            follow_redirects=False,
-                            trust_env=False,
-                            timeout=eff_timeout,
-                        )
-                    except ImportError:
-                        if breaker is not None and probe_acquired:
-                            breaker.release_probe(breaker_key)
-                        return error_envelope(
-                            "HTTP_CLIENT_UNAVAILABLE",
-                            "httpx is not installed and no send_fn/client was provided",
-                            tool=safe_tool,
-                        )
-
-                total_attempts += 1
                 status = 0
                 resp_headers: dict[str, str] = {}
                 raw_bytes = b""
                 transport_err: tuple[str, str, str] | None = None
 
                 try:
+                    if use_default_httpx and owned_client is None:
+                        try:
+                            httpx_mod = _load_httpx()
+                            owned_client = httpx_mod.Client(
+                                follow_redirects=False,
+                                trust_env=False,
+                                timeout=eff_timeout,
+                            )
+                        except ImportError:
+                            if breaker is not None and probe_acquired:
+                                breaker.release_probe(breaker_key)
+                                probe_settled = True
+                            return error_envelope(
+                                "HTTP_CLIENT_UNAVAILABLE",
+                                "httpx is not installed and no send_fn/client was provided",
+                                tool=safe_tool,
+                            )
+                        except OSError as exc:
+                            if breaker is not None and probe_acquired:
+                                breaker.release_probe(breaker_key)
+                                probe_settled = True
+                            return error_envelope(
+                                "HTTP_NETWORK_ERROR",
+                                f"HTTP client initialization error: {exc}",
+                                details={"url": current_url, "error_type": type(exc).__name__},
+                                tool=safe_tool,
+                            )
+
+                    total_attempts += 1
                     if send_fn is not None:
                         raw_resp = send_fn(
                             current_method,
@@ -1734,18 +1776,27 @@ def request_json(
                             breaker.record_success(breaker_key)
                     probe_settled = True
                 except _ResponseTooLargeError as too_large:
-                    if breaker is not None and probe_acquired:
-                        breaker.record_success(breaker_key)
+                    if breaker is not None:
+                        if too_large.status is not None and too_large.status >= 500:
+                            breaker.record_failure(breaker_key, f"http_{too_large.status}")
+                        elif too_large.status is None:
+                            if probe_acquired:
+                                breaker.release_probe(breaker_key)
+                        elif too_large.status < 400 or probe_acquired:
+                            breaker.record_success(breaker_key)
                     probe_settled = True
+                    too_large_details: dict[str, Any] = {
+                        "url": current_url,
+                        "observed_bytes": too_large.observed_bytes,
+                        "max_response_bytes": too_large.max_bytes,
+                        "attempts": total_attempts,
+                    }
+                    if too_large.status is not None:
+                        too_large_details["status"] = too_large.status
                     return error_envelope(
                         "HTTP_RESPONSE_TOO_LARGE",
                         str(too_large),
-                        details={
-                            "url": current_url,
-                            "observed_bytes": too_large.observed_bytes,
-                            "max_response_bytes": too_large.max_bytes,
-                            "attempts": total_attempts,
-                        },
+                        details=too_large_details,
                         tool=safe_tool,
                     )
                 except Exception as exc:
@@ -2018,30 +2069,41 @@ async def async_request_json(
                         )
                     probe_acquired = bool(gate.get("probe", False))
 
-                if use_default_httpx and owned_client is None:
-                    try:
-                        httpx_mod = _load_httpx()
-                        owned_client = httpx_mod.AsyncClient(
-                            follow_redirects=False,
-                            trust_env=False,
-                            timeout=eff_timeout,
-                        )
-                    except ImportError:
-                        if breaker is not None and probe_acquired:
-                            breaker.release_probe(breaker_key)
-                        return error_envelope(
-                            "HTTP_CLIENT_UNAVAILABLE",
-                            "httpx is not installed and no send_fn/client was provided",
-                            tool=safe_tool,
-                        )
-
-                total_attempts += 1
                 status = 0
                 resp_headers: dict[str, str] = {}
                 raw_bytes = b""
                 transport_err: tuple[str, str, str] | None = None
 
                 try:
+                    if use_default_httpx and owned_client is None:
+                        try:
+                            httpx_mod = _load_httpx()
+                            owned_client = httpx_mod.AsyncClient(
+                                follow_redirects=False,
+                                trust_env=False,
+                                timeout=eff_timeout,
+                            )
+                        except ImportError:
+                            if breaker is not None and probe_acquired:
+                                breaker.release_probe(breaker_key)
+                                probe_settled = True
+                            return error_envelope(
+                                "HTTP_CLIENT_UNAVAILABLE",
+                                "httpx is not installed and no send_fn/client was provided",
+                                tool=safe_tool,
+                            )
+                        except OSError as exc:
+                            if breaker is not None and probe_acquired:
+                                breaker.release_probe(breaker_key)
+                                probe_settled = True
+                            return error_envelope(
+                                "HTTP_NETWORK_ERROR",
+                                f"HTTP client initialization error: {exc}",
+                                details={"url": current_url, "error_type": type(exc).__name__},
+                                tool=safe_tool,
+                            )
+
+                    total_attempts += 1
                     if send_fn is not None:
                         async with asyncio.timeout(eff_timeout):
                             maybe_resp = send_fn(
@@ -2076,18 +2138,27 @@ async def async_request_json(
                             breaker.record_success(breaker_key)
                     probe_settled = True
                 except _ResponseTooLargeError as too_large:
-                    if breaker is not None and probe_acquired:
-                        breaker.record_success(breaker_key)
+                    if breaker is not None:
+                        if too_large.status is not None and too_large.status >= 500:
+                            breaker.record_failure(breaker_key, f"http_{too_large.status}")
+                        elif too_large.status is None:
+                            if probe_acquired:
+                                breaker.release_probe(breaker_key)
+                        elif too_large.status < 400 or probe_acquired:
+                            breaker.record_success(breaker_key)
                     probe_settled = True
+                    too_large_details: dict[str, Any] = {
+                        "url": current_url,
+                        "observed_bytes": too_large.observed_bytes,
+                        "max_response_bytes": too_large.max_bytes,
+                        "attempts": total_attempts,
+                    }
+                    if too_large.status is not None:
+                        too_large_details["status"] = too_large.status
                     return error_envelope(
                         "HTTP_RESPONSE_TOO_LARGE",
                         str(too_large),
-                        details={
-                            "url": current_url,
-                            "observed_bytes": too_large.observed_bytes,
-                            "max_response_bytes": too_large.max_bytes,
-                            "attempts": total_attempts,
-                        },
+                        details=too_large_details,
                         tool=safe_tool,
                     )
                 except Exception as exc:

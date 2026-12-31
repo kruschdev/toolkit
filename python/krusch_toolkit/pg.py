@@ -1324,6 +1324,16 @@ def execute_read_only_sql(
             str(col[0] if isinstance(col, (tuple, list)) else getattr(col, "name", col[0]))
             for col in description
         ]
+        if len(set(col_names)) != len(col_names):
+            seen_cols: set[str] = set()
+            dup_cols: list[str] = []
+            for col_name in col_names:
+                if col_name in seen_cols and col_name not in dup_cols:
+                    dup_cols.append(col_name)
+                seen_cols.add(col_name)
+            raise ValueError(
+                f"[pg.read_only_query] Duplicate column names in query result: {', '.join(dup_cols)}. Use explicit column aliases."
+            )
     else:
         col_names = []
 

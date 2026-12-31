@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import inspect
 import math
 import os
@@ -499,7 +500,14 @@ def _resolve_and_parse_url(
             ),
         )
 
-    if raw_dialect == "postgres":
+    if raw_dialect in ("postgres", "postgresql") and not driver:
+        has_psycopg = importlib.util.find_spec("psycopg") is not None
+        has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
+        if not has_psycopg and has_psycopg2:
+            url = f"postgresql+psycopg2://{after_scheme}"
+        elif raw_dialect == "postgres":
+            url = f"postgresql://{after_scheme}"
+    elif raw_dialect == "postgres":
         normalized_scheme = f"postgresql+{driver}" if driver else "postgresql"
         url = f"{normalized_scheme}://{after_scheme}"
 
@@ -885,7 +893,13 @@ async def _maybe_await(value: Any, *, shielded: bool = False) -> Any:
             return await value
         fut = value if isinstance(value, asyncio.Future) else asyncio.ensure_future(value)
         fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        return await asyncio.shield(fut)
+        while not fut.done():
+            try:
+                return await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                if fut.done():
+                    break
+        return fut.result() if not fut.cancelled() else None
     return await value
 
 
@@ -935,6 +949,7 @@ async def async_session_scope(session_factory: Callable[[], Any]) -> AsyncIterat
 
     session = await _maybe_await(session_factory())
     exc_in_flight = False
+    rollback_fut: asyncio.Future[Any] | None = None
     try:
         yield session
         commit = getattr(session, "commit", None)
@@ -945,9 +960,32 @@ async def async_session_scope(session_factory: Callable[[], Any]) -> AsyncIterat
         with contextlib.suppress(Exception, asyncio.CancelledError):
             rollback = getattr(session, "rollback", None)
             if callable(rollback):
-                await _maybe_await(rollback(), shielded=True)
+                rb_res = rollback()
+                if inspect.isawaitable(rb_res):
+                    try:
+                        asyncio.get_running_loop()
+                        rollback_fut = rb_res if isinstance(rb_res, asyncio.Future) else asyncio.ensure_future(rb_res)
+                        rollback_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                        while not rollback_fut.done():
+                            try:
+                                await asyncio.shield(rollback_fut)
+                            except asyncio.CancelledError:
+                                if rollback_fut.done():
+                                    break
+                        if not rollback_fut.cancelled():
+                            rollback_fut.result()
+                    except RuntimeError:
+                        await rb_res
         raise
     finally:
+        if rollback_fut is not None and not rollback_fut.done():
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                while not rollback_fut.done():
+                    try:
+                        await asyncio.shield(rollback_fut)
+                    except asyncio.CancelledError:
+                        if rollback_fut.done():
+                            break
         close = getattr(session, "close", None)
         if callable(close):
             if exc_in_flight:

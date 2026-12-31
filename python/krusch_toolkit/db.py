@@ -18,15 +18,36 @@ Usage:
         users = db.query(User).all()
 """
 
+import importlib.util
 import logging
 from contextlib import contextmanager
 from typing import Generator
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import Session, sessionmaker, DeclarativeBase
 
 logger = logging.getLogger(__name__)
+
+
+def _default_postgres_drivername() -> str:
+    """Select postgresql+psycopg2 when psycopg (v3) is absent and psycopg2 is installed."""
+    has_psycopg = importlib.util.find_spec("psycopg") is not None
+    has_psycopg2 = importlib.util.find_spec("psycopg2") is not None
+    if not has_psycopg and has_psycopg2:
+        return "postgresql+psycopg2"
+    return "postgresql"
+
+
+def _normalize_postgres_url(url: str) -> str:
+    """Normalize bare postgres:// / postgresql:// URLs to postgresql+psycopg2:// when psycopg v3 is absent."""
+    if not isinstance(url, str) or "://" not in url:
+        return url
+    scheme, _, after = url.partition("://")
+    lower_scheme = scheme.lower()
+    if lower_scheme in ("postgres", "postgresql"):
+        return f"{_default_postgres_drivername()}://{after}"
+    return url
 
 
 class Base(DeclarativeBase):
@@ -64,7 +85,14 @@ def create_engine_from_config(
     user = config.get('user', 'app')
     password = config.get('password', '')
 
-    url = f"postgresql://{user}:{password}@{host}:{port}/{name}"
+    url = URL.create(
+        drivername=_default_postgres_drivername(),
+        username=user,
+        password=password,
+        host=host,
+        port=int(port) if port not in (None, "") else None,
+        database=name,
+    )
 
     engine = create_engine(
         url,
@@ -170,6 +198,7 @@ def init_db(
     if db_url.startswith("sqlite"):
         return create_engine(db_url, echo=echo)
 
+    db_url = _normalize_postgres_url(db_url)
     return create_engine(
         db_url,
         pool_size=pool_size,

@@ -171,7 +171,12 @@ async def chat(
             raise ValueError(f"Unknown LLM provider: {provider}. Supported: gemini, anthropic, xai, openai, ollama")
 
         import re
-        final_text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
+        cleaned_text = text.strip()
+        try:
+            json.loads(cleaned_text)
+            final_text = cleaned_text
+        except (ValueError, TypeError):
+            final_text = re.sub(r'^(?:\s*<think>.*?</think>\s*)+', '', cleaned_text, flags=re.DOTALL).strip()
         
         end_span(span, {
             "llm.provider": provider,
@@ -235,22 +240,17 @@ def parse_ai_json(text: str) -> Any:
     except json.JSONDecodeError:
         pass
 
-    # Try extracting first JSON object or array
-    for start_char, end_char in [('{', '}'), ('[', ']')]:
-        start = cleaned.find(start_char)
-        if start == -1:
+    # Try extracting first valid JSON object or array in source order
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch not in ('{', '['):
             continue
-        depth = 0
-        for i, ch in enumerate(cleaned[start:], start):
-            if ch == start_char:
-                depth += 1
-            elif ch == end_char:
-                depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(cleaned[start:i + 1])
-                    except json.JSONDecodeError:
-                        break
+        try:
+            obj, _end = decoder.raw_decode(cleaned, idx)
+            if isinstance(obj, (dict, list)):
+                return obj
+        except json.JSONDecodeError:
+            continue
 
     raise ValueError(f"Could not parse JSON from LLM response: {text[:200]}...")
 
@@ -323,7 +323,7 @@ async def _chat_gemini(
     timeout_sec = config.get('timeout', 1200 if gemini_4 else 120)
 
     base_url = config.get('api_url', GEMINI_BASE_URL)
-    url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+    url = f"{base_url}/models/{model}:generateContent"
 
     automatic_continuation = config.get('automatic_continuation', True) is not False
     max_hops = int(config.get('max_continuation_hops', 32))
@@ -520,7 +520,7 @@ async def _chat_openai_compat(
         'input_tokens': usage_data.get('prompt_tokens'),
         'output_tokens': usage_data.get('completion_tokens')
     }
-    return data['choices'][0]['message']['content'].strip(), usage
+    return (data['choices'][0]['message'].get('content') or '').strip(), usage
 
 
 # ── Sync wrappers for non-async code ─────────────────────────────────────────
@@ -529,13 +529,13 @@ def chat_sync(system_prompt: str, user_message: str, config: dict, **kwargs) -> 
     """Synchronous wrapper for chat(). Uses httpx sync client internally."""
     import asyncio
     try:
-        loop = asyncio.get_running_loop()
-        # Already in async context — can't use asyncio.run
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return pool.submit(asyncio.run, chat(system_prompt, user_message, config, **kwargs)).result()
+        asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(chat(system_prompt, user_message, config, **kwargs))
+    # Already in async context — can't use asyncio.run
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        return pool.submit(asyncio.run, chat(system_prompt, user_message, config, **kwargs)).result()
 
 
 # ── Tiered model selection (extracted from Pocket Lawyer) ────────────────────

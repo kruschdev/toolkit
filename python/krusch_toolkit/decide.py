@@ -11,6 +11,7 @@ calibration, bounded LRU caching, and sub-millisecond deterministic fallback for
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import math
@@ -533,9 +534,9 @@ def calibrate_choice_logprobs(
             "matched_logprobs": False,
         }
 
-    raw_logits = [logprob_map.get(c, -12.0) for c in valid_choices]
-    max_logit = max(raw_logits)
-    exps = [math.exp(l - max_logit) for l in raw_logits]
+    observed_logits = [logprob_map[c] for c in valid_choices if c in logprob_map]
+    max_logit = max(observed_logits)
+    exps = [math.exp(logprob_map[c] - max_logit) if c in logprob_map else 0.0 for c in valid_choices]
     sum_exp = sum(exps) or 1.0
 
     probabilities: Dict[str, float] = {}
@@ -697,7 +698,12 @@ def decide(
     user_prompt = f"Context: {state_text}\nQuestion: {question}\nChoices: {', '.join(valid_choices)}\nAnswer:"
 
     base_url = target_endpoint.split(",")[0].strip().rstrip("/")
-    url = base_url if base_url.endswith("/v1/chat/completions") else f"{base_url}/v1/chat/completions"
+    if base_url.endswith("/v1/chat/completions"):
+        url = base_url
+    elif base_url.endswith("/v1"):
+        url = f"{base_url}/chat/completions"
+    else:
+        url = f"{base_url}/v1/chat/completions"
 
     payload = {
         "model": target_model,
@@ -900,14 +906,36 @@ class System1Decider:
         self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 
     def _make_key(self, state: Any, question: str, choices: Sequence[str], merged: Dict[str, Any]) -> str:
+        raw_provider = merged.get("provider")
+        raw_endpoint = merged.get("endpoint")
+        use_system_one = (
+            str(raw_provider or "").lower() == "systemone"
+            or str(raw_endpoint or "").strip().rstrip("/").endswith("/v1/systemone")
+        )
+        if use_system_one:
+            resolved_provider = "systemone"
+            resolved_endpoint = _normalize_system_one_url(raw_endpoint or os.environ.get("SYSTEM_ONE_URL"))
+            resolved_model = merged.get("model") or os.environ.get("SYSTEM_ONE_MODEL")
+        else:
+            resolved_provider = str(raw_provider or "").lower() or None
+            resolved_endpoint = raw_endpoint or os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+            resolved_model = merged.get("model") or os.environ.get("OLLAMA_FAST_MODEL", "qwen2.5-coder:7b")
+        raw_fallback = bool(merged.get("fallback", False))
+        effective_fallback = bool(
+            raw_fallback
+            or os.environ.get("MOCK_LLM_FORCE_DETERMINISTIC") == "1"
+            or (merged.get("http_post") is None and os.environ.get("CI") == "true")
+        )
         raw = _safe_serialize_state(
             {
                 "state": state,
                 "question": question,
                 "choices": list(choices),
-                "provider": merged.get("provider"),
-                "model": merged.get("model"),
-                "endpoint": merged.get("endpoint"),
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "endpoint": resolved_endpoint,
+                "fallback": raw_fallback,
+                "effective_fallback": effective_fallback,
             },
             {},
         )
@@ -926,7 +954,7 @@ class System1Decider:
         key = self._make_key(state, question, resolved_choices, merged)
         if self.max_cache_size > 0 and key in self._cache:
             self._cache.move_to_end(key)
-            hit = dict(self._cache[key])
+            hit = copy.deepcopy(self._cache[key])
             hit["cached"] = True
             hit["latency_ms"] = 0.0
             return hit
@@ -937,8 +965,8 @@ class System1Decider:
                 self._cache.pop(key, None)
             elif len(self._cache) >= self.max_cache_size:
                 self._cache.popitem(last=False)
-            self._cache[key] = dict(res)
-        out = dict(res)
+            self._cache[key] = copy.deepcopy(res)
+        out = copy.deepcopy(res)
         out["cached"] = False
         return out
 

@@ -23,6 +23,7 @@ Core Invariants:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -201,7 +202,11 @@ def serialize_conversation_turn(turn: dict[str, Any] | str, index: int = 0) -> d
         }
 
     safe_turn = turn if isinstance(turn, Mapping) else {}
-    raw_id = safe_turn.get("turn_id") or safe_turn.get("turnId") or safe_turn.get("id")
+    raw_id = safe_turn.get("turn_id")
+    if raw_id is None:
+        raw_id = safe_turn.get("turnId")
+    if raw_id is None:
+        raw_id = safe_turn.get("id")
     turn_id = str(raw_id) if raw_id is not None else f"turn_{index}"
 
     raw_date = safe_turn.get("date")
@@ -693,10 +698,9 @@ def audit_mutation_stream(
         if raw_action in ("UPDATE", "DELETE"):
             had_valid_target = norm["reason"] in (
                 "APPEND_ONLY_SUPERSEDE",
-                "DESTRUCTIVE_DELETE_BLOCKED",
                 "EXPLICIT_COMPLIANCE_ERASE",
             )
-            if had_valid_target and (norm["reason"] == "APPEND_ONLY_SUPERSEDE" or raw_action == "DELETE"):
+            if had_valid_target and norm.get("effective_write") is True:
                 effective_mutation_count += 1
             else:
                 noop_or_malformed_count += 1
@@ -834,7 +838,12 @@ def _score_via_logprob_endpoint(
 ) -> tuple[float, str] | None:
     prompt = build_qwen_reranker_prompt(query, passage)
     base_url = endpoint.split(",")[0].strip().rstrip("/")
-    url = base_url if base_url.endswith("/v1/chat/completions") else f"{base_url}/v1/chat/completions"
+    if base_url.endswith("/v1/chat/completions"):
+        url = base_url
+    elif base_url.endswith("/v1"):
+        url = f"{base_url}/chat/completions"
+    else:
+        url = f"{base_url}/v1/chat/completions"
     payload = {
         "model": reranker_model,
         "messages": [
@@ -1031,7 +1040,10 @@ def _build_expanded_entries(
             source_type = "raw_window"
 
         win_id = str(win.get("window_id") or win.get("windowId") or f"win_{idx}")
-        order_key = int(win.get("window_index", win.get("windowIndex", idx)) or idx)
+        raw_order_key = win.get("window_index")
+        if raw_order_key is None:
+            raw_order_key = win.get("windowIndex")
+        order_key = int(raw_order_key) if raw_order_key is not None else idx
         entries.append(
             {
                 "entry_id": win_id,
@@ -1061,7 +1073,10 @@ def _build_unexpanded_entries(
         tok_count = win.get("token_count") if win.get("token_count") is not None else win.get("tokenCount")
         win_id = str(win.get("window_id") or win.get("windowId") or f"win_{idx}")
         t_indices = win.get("turn_indices") if win.get("turn_indices") is not None else win.get("turnIndices", [])
-        order_key = int(win.get("window_index", win.get("windowIndex", idx)) or idx)
+        raw_order_key = win.get("window_index")
+        if raw_order_key is None:
+            raw_order_key = win.get("windowIndex")
+        order_key = int(raw_order_key) if raw_order_key is not None else idx
         entries.append(
             {
                 "entry_id": win_id,
@@ -1314,18 +1329,32 @@ class RawRagIndex:
         self._windows: list[dict[str, Any]] = []
         self._vector_by_hash: dict[str, list[float]] = {}
         self._sidecar_records: list[dict[str, Any]] = []
+        self._tombstoned_turn_ids: set[str] = set()
         self._mutation_log: list[dict[str, Any]] = []
 
-    def _embed_missing_windows(self) -> None:
-        missing = [w for w in self._windows if w["content_hash"] not in self._vector_by_hash]
-        if not missing:
-            return
+    def _snapshot_turn(self, turn: dict[str, Any] | str) -> dict[str, Any] | str:
+        if isinstance(turn, Mapping):
+            return copy.deepcopy(dict(turn))
+        return turn
+
+    def _compute_missing_vectors(
+        self,
+        windows: Sequence[Mapping[str, Any]],
+        existing_vectors: Mapping[str, list[float]],
+    ) -> dict[str, list[float]]:
+        missing_by_hash: dict[str, Mapping[str, Any]] = {}
+        for win in windows:
+            content_hash = win["content_hash"]
+            if content_hash not in existing_vectors and content_hash not in missing_by_hash:
+                missing_by_hash[content_hash] = win
+        if not missing_by_hash:
+            return {}
+        missing = list(missing_by_hash.values())
         if self.offline:
-            for win in missing:
-                self._vector_by_hash[win["content_hash"]] = deterministic_token_vector(
-                    win["text"], dim=self.dimensions
-                )
-            return
+            return {
+                win["content_hash"]: deterministic_token_vector(win["text"], dim=self.dimensions)
+                for win in missing
+            }
 
         vectors = embed_batch(
             [w["text"] for w in missing],
@@ -1335,8 +1364,15 @@ class RawRagIndex:
             mode="document",
             domain=self.domain,
         )
-        for win, vec in zip(missing, vectors, strict=True):
-            self._vector_by_hash[win["content_hash"]] = vec
+        return {
+            win["content_hash"]: vec
+            for win, vec in zip(missing, vectors, strict=True)
+        }
+
+    def _embed_missing_windows(self) -> None:
+        new_vectors = self._compute_missing_vectors(self._windows, self._vector_by_hash)
+        if new_vectors:
+            self._vector_by_hash.update(new_vectors)
 
     def _compute_query_vector(self, query_text: str) -> list[float] | None:
         if self.offline:
@@ -1359,19 +1395,23 @@ class RawRagIndex:
                 "total_windows": len(self._windows),
                 "llm_ingestion_calls": 0,
             }
-        self._raw_turns.extend(new_turns)
+        snapshotted = [self._snapshot_turn(t) for t in new_turns]
+        staged_raw_turns = [*self._raw_turns, *snapshotted]
         chunked = chunk_conversation_windows(
-            self._raw_turns,
+            staged_raw_turns,
             window_tokens=self.window_tokens,
             overlap_tokens=self.overlap_tokens,
             isolate_phases=self.isolate_phases,
             id_prefix=self.id_prefix,
         )
+        new_vectors = self._compute_missing_vectors(chunked["windows"], self._vector_by_hash)
+        self._raw_turns = staged_raw_turns
         self._serialized_turns = chunked["serialized_turns"]
         self._windows = chunked["windows"]
-        self._embed_missing_windows()
+        if new_vectors:
+            self._vector_by_hash.update(new_vectors)
         return {
-            "added_turns": len(new_turns),
+            "added_turns": len(snapshotted),
             "total_turns": len(self._raw_turns),
             "total_windows": len(self._windows),
             "llm_ingestion_calls": 0,
@@ -1389,17 +1429,25 @@ class RawRagIndex:
             self._sidecar_records,
             explicit_compliance_erase=explicit_compliance_erase,
         )
-        self._mutation_log.append(norm)
 
         if norm["action"] == "ADD":
-            raw_id = proposal.get("new_id") or proposal.get("newId")
+            existing_ids = {str(r["id"]) for r in self._sidecar_records}
+            raw_id = proposal.get("new_id")
             if raw_id is None:
-                raw_id = (
-                    proposal.get("id")
-                    if str(proposal.get("action") or "").upper() == "ADD" and proposal.get("id") is not None
-                    else f"rec_{len(self._sidecar_records) + 1}"
-                )
-            record_id = str(raw_id)
+                raw_id = proposal.get("newId")
+            explicit_id_provided = raw_id is not None
+            if raw_id is None and str(proposal.get("action") or "").strip().upper() == "ADD":
+                raw_id = proposal.get("id")
+                explicit_id_provided = raw_id is not None
+            if explicit_id_provided:
+                record_id = str(raw_id)
+                if record_id in existing_ids:
+                    raise ValueError(f"Duplicate sidecar record id: {record_id}")
+            else:
+                next_num = len(self._sidecar_records) + 1
+                while f"rec_{next_num}" in existing_ids:
+                    next_num += 1
+                record_id = f"rec_{next_num}"
             entry = {
                 "id": record_id,
                 "text": norm["text"],
@@ -1408,7 +1456,6 @@ class RawRagIndex:
                 "speaker": proposal.get("speaker") or "MemoryNote",
                 "phase": proposal.get("phase"),
             }
-            self._sidecar_records.append(entry)
             content = (
                 f"[Supersedes {norm['supersedes_id']}] {entry['text']}"
                 if norm["supersedes_id"]
@@ -1425,10 +1472,40 @@ class RawRagIndex:
                     }
                 ]
             )
+            self._sidecar_records.append(entry)
+            self._mutation_log.append(norm)
         elif norm["action"] == "COMPLIANCE_TOMBSTONE" and norm["target_id"]:
+            target_id = str(norm["target_id"])
+            staged_raw_turns: list[dict[str, Any] | str] = []
+            for idx, turn in enumerate(self._raw_turns):
+                ser_id = serialize_conversation_turn(turn, idx)["turn_id"]
+                if ser_id == target_id:
+                    continue
+                staged_raw_turns.append(turn)
+            chunked = chunk_conversation_windows(
+                staged_raw_turns,
+                window_tokens=self.window_tokens,
+                overlap_tokens=self.overlap_tokens,
+                isolate_phases=self.isolate_phases,
+                id_prefix=self.id_prefix,
+            )
+            new_vectors = self._compute_missing_vectors(chunked["windows"], self._vector_by_hash)
+            active_hashes = {w["content_hash"] for w in chunked["windows"]}
+            merged_vectors = {**self._vector_by_hash, **new_vectors}
+            self._tombstoned_turn_ids.add(target_id)
+            self._raw_turns = staged_raw_turns
+            self._serialized_turns = chunked["serialized_turns"]
+            self._windows = chunked["windows"]
+            self._vector_by_hash = {
+                h: v for h, v in merged_vectors.items() if h in active_hashes
+            }
             for rec in self._sidecar_records:
-                if rec["id"] == norm["target_id"]:
+                if str(rec["id"]) == target_id:
                     rec["deleted"] = True
+                    rec["text"] = ""
+            self._mutation_log.append(norm)
+        else:
+            self._mutation_log.append(norm)
 
         return norm
 
@@ -1461,12 +1538,51 @@ class RawRagIndex:
                 "llm_ingestion_calls": 0,
             }
 
-        visible = [
-            win
-            for win in self._windows
-            if (max_phase is None or win["max_phase"] is None or win["max_phase"] <= max_phase)
-            and (max_timestamp is None or win["max_timestamp"] is None or win["max_timestamp"] <= max_timestamp)
-        ]
+        visible: list[dict[str, Any]] = []
+        boundary_candidates: list[dict[str, Any]] = []
+        for win in self._windows:
+            orig_indices = list(win["turn_indices"])
+            eligible_indices = [
+                t_idx
+                for t_idx in orig_indices
+                if 0 <= t_idx < len(self._serialized_turns)
+                and self._serialized_turns[t_idx]["turn_id"] not in self._tombstoned_turn_ids
+                and (
+                    max_phase is None
+                    or self._serialized_turns[t_idx]["phase"] is None
+                    or self._serialized_turns[t_idx]["phase"] <= max_phase
+                )
+                and (
+                    max_timestamp is None
+                    or self._serialized_turns[t_idx]["timestamp"] is None
+                    or self._serialized_turns[t_idx]["timestamp"] <= max_timestamp
+                )
+            ]
+            if not eligible_indices:
+                continue
+            if len(eligible_indices) == len(orig_indices):
+                visible.append(copy.deepcopy(win))
+            else:
+                eligible_turns = [self._serialized_turns[i] for i in eligible_indices]
+                b_text = "\n".join(t["serialized"] for t in eligible_turns)
+                b_hash = hashlib.sha256(b_text.encode("utf-8")).hexdigest()
+                b_phases = [t["phase"] for t in eligible_turns if t["phase"] is not None]
+                b_timestamps = [t["timestamp"] for t in eligible_turns if t["timestamp"] is not None]
+                b_win = {
+                    **copy.deepcopy(win),
+                    "text": b_text,
+                    "content_hash": b_hash,
+                    "token_count": estimate_token_count(b_text),
+                    "turn_indices": list(eligible_indices),
+                    "turn_ids": [t["turn_id"] for t in eligible_turns],
+                    "min_phase": min(b_phases) if b_phases else None,
+                    "max_phase": max(b_phases) if b_phases else None,
+                    "min_timestamp": min(b_timestamps) if b_timestamps else None,
+                    "max_timestamp": max(b_timestamps) if b_timestamps else None,
+                }
+                visible.append(b_win)
+                boundary_candidates.append(b_win)
+
         if not visible:
             return {
                 "query": clean_query,
@@ -1480,13 +1596,20 @@ class RawRagIndex:
                 "llm_ingestion_calls": 0,
             }
 
+        ephemeral_vectors = (
+            self._compute_missing_vectors(boundary_candidates, self._vector_by_hash)
+            if boundary_candidates
+            else {}
+        )
         q_vec = self._compute_query_vector(clean_query) or [0.0] * self.dimensions
         cand_k = max(1, int(dense_candidate_k or self.dense_candidate_k))
         rerank_k = max(1, int(final_rerank_k or self.final_rerank_k))
 
         dense_scored: list[dict[str, Any]] = []
         for win in visible:
-            doc_vec = self._vector_by_hash.get(win["content_hash"], [])
+            doc_vec = self._vector_by_hash.get(win["content_hash"])
+            if doc_vec is None:
+                doc_vec = ephemeral_vectors.get(win["content_hash"], [])
             raw_cos = cosine_similarity(q_vec, doc_vec) if doc_vec else 0.0
             calibrated = (
                 max(0.0, raw_cos)
@@ -1495,7 +1618,7 @@ class RawRagIndex:
             )
             dense_scored.append(
                 {
-                    **win,
+                    **copy.deepcopy(win),
                     "raw_cosine": round(raw_cos, 6),
                     "dense_score": round(calibrated, 6),
                 }
@@ -2635,8 +2758,16 @@ def displace_evidence_token_neutral(
     pinned_total = current_total - max_evictable
 
     admitted = dedup_incoming
+    max_incoming_budget: int | None = None
     if cap > 0 and enforce_hard_cap:
         max_incoming_budget = max(0, cap - pinned_total)
+    if use_strict_swap:
+        max_incoming_budget = (
+            max_evictable
+            if max_incoming_budget is None
+            else min(max_incoming_budget, max_evictable)
+        )
+    if max_incoming_budget is not None:
         admitted = []
         acc = 0
         for item in dedup_incoming:
@@ -2807,6 +2938,19 @@ def execute_constraint_relaxation(
             vals = active.get(key)
             if not isinstance(vals, list) or not vals:
                 continue
+            if key in pin_keys:
+                missing_pinned = [val for val in vals if not has_postings_fn(key, val)]
+                if missing_pinned:
+                    trace.append({"stage": "halt_empty_pinned", "key": key, "missing": missing_pinned, "hits": 0})
+                    return {
+                        "ids": [],
+                        "active_constraints": active,
+                        "pruned_values": pruned_values,
+                        "relaxed_keys": [],
+                        "exhausted": True,
+                        "trace": trace,
+                    }
+                continue
             live: list[Any] = []
             dead: list[Any] = []
             for val in vals:
@@ -2956,24 +3100,31 @@ class GovernedTopicDag:
 
     def _assert_acyclic(self) -> None:
         color: dict[str, int] = {}
-
-        def _visit(code: str) -> None:
-            color[code] = 1
-            topic = self._topics.get(code)
-            if topic is not None:
-                for parent in sorted(topic["parents"]):
-                    if parent not in self._topics:
-                        continue
-                    st = color.get(parent, 0)
-                    if st == 1:
-                        raise ValueError(f"taxonomy cycle at {parent}")
-                    if st == 0:
-                        _visit(parent)
-            color[code] = 2
-
-        for code in sorted(self._topics):
-            if color.get(code, 0) == 0:
-                _visit(code)
+        for start in sorted(self._topics):
+            if color.get(start, 0) != 0:
+                continue
+            start_topic = self._topics.get(start)
+            start_parents = sorted(start_topic["parents"]) if start_topic is not None else []
+            color[start] = 1
+            stack: list[tuple[str, list[str], int]] = [(start, start_parents, 0)]
+            while stack:
+                code, parents, idx = stack[-1]
+                if idx >= len(parents):
+                    color[code] = 2
+                    stack.pop()
+                    continue
+                parent = parents[idx]
+                stack[-1] = (code, parents, idx + 1)
+                if parent not in self._topics:
+                    continue
+                st = color.get(parent, 0)
+                if st == 1:
+                    raise ValueError(f"taxonomy cycle at {parent}")
+                if st == 0:
+                    p_topic = self._topics.get(parent)
+                    p_parents = sorted(p_topic["parents"]) if p_topic is not None else []
+                    color[parent] = 1
+                    stack.append((parent, p_parents, 0))
 
     def _children_of(self, code: str) -> list[str]:
         return sorted(c for c, t in self._topics.items() if code in t["parents"])
@@ -3049,6 +3200,9 @@ class GovernedTopicDag:
         if s in self._topics and s != code:
             raise ValueError(f"alias conflicts with existing topic code: {s}")
         if s != code:
+            old_target = self._alias_to_topic.get(s)
+            if old_target is not None and old_target != code and old_target in self._topics:
+                self._topics[old_target]["aliases"].discard(s)
             self._topics[code]["aliases"].add(s)
             self._alias_to_topic[s] = code
             self._oplog.append(f"alias {s} -> {code}")
@@ -3177,15 +3331,25 @@ class GovernedTopicDag:
                 win_obj["usage"].update(lo_obj["usage"])
                 for alias in lo_obj["aliases"] | {lo}:
                     if alias != win_code:
+                        prev_target = self._alias_to_topic.get(alias)
+                        if prev_target is not None and prev_target != win_code and prev_target in self._topics:
+                            self._topics[prev_target]["aliases"].discard(alias)
                         win_obj["aliases"].add(alias)
                         self._alias_to_topic[alias] = win_code
                 for surf, tgt in list(self._alias_to_topic.items()):
                     if tgt == lo:
-                        self._alias_to_topic[surf] = win_code
+                        if surf == win_code:
+                            del self._alias_to_topic[surf]
+                            win_obj["aliases"].discard(surf)
+                        else:
+                            win_obj["aliases"].add(surf)
+                            self._alias_to_topic[surf] = win_code
                 del self._topics[lo]
                 rewrite[lo] = win_code
                 self._oplog.append(f"merge {lo} -> {win_code}")
-            self._assert_acyclic()
+            problems = self.check_invariants()
+            if problems:
+                raise ValueError(f"merge violates taxonomy invariants: {'; '.join(problems)}")
             return rewrite
         except Exception:
             self._topics = backup_topics
@@ -3219,22 +3383,26 @@ class GovernedTopicDag:
             c for c, t in self._topics.items() if not t["parents"] and t["status"] != "deprecated"
         )
         lines: list[str] = []
+        children_map: dict[str, list[str]] = {c: [] for c in self._topics}
+        for c, t in self._topics.items():
+            for p in t["parents"]:
+                if p in children_map:
+                    children_map[p].append(c)
+        for p in children_map:
+            children_map[p].sort()
 
-        def _walk(code: str, depth: int) -> None:
-            if len(lines) >= max_lines:
-                return
+        stack: list[tuple[str, int]] = [(root, 0) for root in reversed(roots)]
+        while stack and len(lines) < max_lines:
+            code, depth = stack.pop()
             t = self._topics.get(code)
             if t is None or t["status"] == "deprecated":
-                return
+                continue
             if t["status"] == "candidate" and not include_candidates:
-                return
+                continue
             suffix = "?" if t["status"] == "candidate" else ""
             lines.append("  " * depth + code + suffix)
-            for ch in self._children_of(code):
-                _walk(ch, depth + 1)
-
-        for root in roots:
-            _walk(root, 0)
+            for ch in reversed(children_map.get(code, ())):
+                stack.append((ch, depth + 1))
         return "\n".join(lines)
 
     def snapshot(self) -> dict[str, Any]:
