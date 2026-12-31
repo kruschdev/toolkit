@@ -408,6 +408,315 @@ def _merge_branch_override(
         overrides[key] = candidate
 
 
+_SCALAR_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "type",
+        "const",
+        "enum",
+        "minLength",
+        "maxLength",
+        "format",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    }
+)
+
+
+def _float_matches_exact_int(float_val: float, int_val: int, original_val: Any) -> bool:
+    """Return True if `int_val` is the exact integer form of `float_val` from `original_val`."""
+    if not _is_valid_json_int(int_val) or not isinstance(float_val, float):
+        return False
+    if math.isnan(float_val) or math.isinf(float_val):
+        return False
+    if float_val == int_val:
+        return True
+    if isinstance(original_val, str):
+        stripped = original_val.strip()
+        if stripped and (stripped.isdigit() or (stripped[0] in "+-" and stripped[1:].isdigit())):
+            try:
+                exact_int = int(stripped)
+                return exact_int == int_val and float(exact_int) == float_val
+            except (ValueError, OverflowError):
+                return False
+    return False
+
+
+def _merge_scalar_candidate(
+    original_val: Any,
+    current: Any,
+    branch_scalar_coerced: bool,
+    candidate_val: Any,
+) -> tuple[Any, bool]:
+    """Merge a scalar combinator output without clobbering coercion or exact ints."""
+    if _value_changed(original_val, candidate_val):
+        if not branch_scalar_coerced:
+            return candidate_val, True
+        if _float_matches_exact_int(current, candidate_val, original_val):
+            return candidate_val, True
+        return current, True
+    if not branch_scalar_coerced:
+        return candidate_val, False
+    return current, True
+
+
+def _resolve_branch_additional_schemas(
+    key: str,
+    branch_additional_schemas_by_key: Mapping[str, list[Mapping[str, Any]]],
+    branch_additional_rules: Sequence[tuple[frozenset[str], Mapping[str, Any]]],
+) -> list[Mapping[str, Any]]:
+    resolved = list(branch_additional_schemas_by_key.get(key, ()))
+    for covered_keys, rule_schema in branch_additional_rules:
+        if key not in covered_keys:
+            resolved.append(rule_schema)
+    return resolved
+
+
+def _check_branch_combined_constraints(
+    *,
+    schema: Mapping[str, Any],
+    branch: Mapping[str, Any],
+    original_val: Any,
+    candidate_val: Any,
+    current: Any,
+    branch_scalar_coerced: bool,
+    all_of_branches: Sequence[Mapping[str, Any]],
+    selected_any_of_branch: Mapping[str, Any] | None,
+    branch_declared_props: set[str],
+    branch_prop_schemas: Mapping[str, list[Mapping[str, Any]]],
+    branch_additional_schemas_by_key: Mapping[str, list[Mapping[str, Any]]],
+    branch_additional_rules: Sequence[tuple[frozenset[str], Mapping[str, Any]]],
+    branch_item_schemas: Sequence[Mapping[str, Any]],
+    branch_unique_items: bool,
+    b_declared: set[str],
+    b_additional: set[str],
+    b_prop_schemas: Mapping[str, list[Mapping[str, Any]]],
+    b_add_schemas: Mapping[str, list[Mapping[str, Any]]],
+    b_add_rules: Sequence[tuple[frozenset[str], Mapping[str, Any]]],
+    b_item_schemas: Sequence[Mapping[str, Any]],
+    b_unique_items: bool,
+    path: str,
+    depth: int,
+    max_depth: int,
+    coerce: bool,
+    strip_unknown: bool,
+    active_payload_ids: set[int],
+    active_schema_ids: set[int],
+    preserve_outer_keys: bool,
+) -> tuple[bool, list[dict[str, Any]], Any, bool]:
+    """
+    Validate a candidate `anyOf`/`oneOf` branch combined with already-known parent
+    and sibling `allOf` constraints before committing or counting the branch.
+    """
+    combined_issues: list[dict[str, Any]] = []
+
+    if isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
+        parent_props_raw = schema.get("properties")
+        parent_props: Mapping[str, Any] = (
+            parent_props_raw if isinstance(parent_props_raw, Mapping) else {}
+        )
+        parent_add_props = schema.get("additionalProperties")
+
+        keys_to_check: set[str] = set(b_declared) | set(b_additional)
+        if b_add_rules:
+            for pk in set(parent_props.keys()) | branch_declared_props:
+                if pk in _FORBIDDEN_OBJECT_KEYS:
+                    continue
+                if pk in original_val or pk in candidate_val:
+                    keys_to_check.add(pk)
+                elif (
+                    pk in parent_props
+                    and isinstance(parent_props[pk], Mapping)
+                    and "default" in parent_props[pk]
+                ):
+                    keys_to_check.add(pk)
+
+        for key in keys_to_check:
+            if key in _FORBIDDEN_OBJECT_KEYS:
+                continue
+            cand_schemas: list[Mapping[str, Any]] = [
+                *b_prop_schemas.get(key, ()),
+                *_resolve_branch_additional_schemas(key, b_add_schemas, b_add_rules),
+            ]
+            if not cand_schemas:
+                continue
+
+            parent_schemas: list[Mapping[str, Any]] = []
+            if key in parent_props and isinstance(parent_props[key], Mapping):
+                parent_schemas.append(parent_props[key])
+            parent_schemas.extend(branch_prop_schemas.get(key, ()))
+            parent_schemas.extend(
+                _resolve_branch_additional_schemas(
+                    key, branch_additional_schemas_by_key, branch_additional_rules
+                )
+            )
+            if key not in parent_props and isinstance(parent_add_props, Mapping):
+                parent_schemas.append(parent_add_props)
+
+            if not parent_schemas:
+                continue
+
+            if key in original_val:
+                raw_k_val = original_val[key]
+            elif key in candidate_val:
+                raw_k_val = candidate_val[key]
+            elif (
+                key in parent_props
+                and isinstance(parent_props[key], Mapping)
+                and "default" in parent_props[key]
+            ):
+                raw_k_val = copy.deepcopy(parent_props[key]["default"])
+            else:
+                continue
+
+            k_issues: list[dict[str, Any]] = []
+            _validate_node(
+                {"allOf": [*parent_schemas, *cand_schemas]},
+                raw_k_val,
+                path=f"{path}.{key}",
+                depth=depth + 1,
+                max_depth=max_depth,
+                coerce=coerce,
+                strip_unknown=strip_unknown,
+                active_payload_ids=active_payload_ids,
+                active_schema_ids=active_schema_ids,
+                issues=k_issues,
+                _preserve_outer_keys=preserve_outer_keys,
+            )
+            if k_issues:
+                combined_issues.extend(k_issues)
+
+        if combined_issues:
+            return False, combined_issues, current, branch_scalar_coerced
+        return True, [], current, branch_scalar_coerced
+
+    if isinstance(candidate_val, list):
+        parent_item_schemas: list[Mapping[str, Any]] = []
+        if isinstance(schema.get("items"), Mapping):
+            parent_item_schemas.append(schema["items"])
+        parent_item_schemas.extend(branch_item_schemas)
+        parent_unique = schema.get("uniqueItems") is True or branch_unique_items
+        has_parent_array = bool(parent_item_schemas) or parent_unique
+        has_branch_array = bool(b_item_schemas) or b_unique_items
+        if has_parent_array and has_branch_array and isinstance(original_val, (list, tuple)):
+            merged_item_schemas = [*parent_item_schemas, *b_item_schemas]
+            arr_check_schema: dict[str, Any] = {}
+            if len(merged_item_schemas) > 1:
+                arr_check_schema["items"] = {"allOf": merged_item_schemas}
+            elif len(merged_item_schemas) == 1:
+                arr_check_schema["items"] = merged_item_schemas[0]
+            if parent_unique or b_unique_items:
+                arr_check_schema["uniqueItems"] = True
+            for arr_kw in ("minItems", "maxItems"):
+                if arr_kw in schema:
+                    arr_check_schema[arr_kw] = schema[arr_kw]
+            _validate_node(
+                arr_check_schema,
+                original_val,
+                path=path,
+                depth=depth,
+                max_depth=max_depth,
+                coerce=coerce,
+                strip_unknown=strip_unknown,
+                active_payload_ids=active_payload_ids,
+                active_schema_ids=active_schema_ids,
+                issues=combined_issues,
+                _preserve_outer_keys=preserve_outer_keys,
+            )
+            if combined_issues:
+                return False, combined_issues, current, branch_scalar_coerced
+        return True, [], current, branch_scalar_coerced
+
+    test_val, test_coerced = _merge_scalar_candidate(
+        original_val, current, branch_scalar_coerced, candidate_val
+    )
+    parent_leaf_schema = {k: v for k, v in schema.items() if k in _SCALAR_SCHEMA_KEYWORDS}
+    parent_probed_val: Any = None
+    parent_probed = False
+    if coerce and not test_coerced and parent_leaf_schema:
+        probe_issues: list[dict[str, Any]] = []
+        probe_val = _validate_node(
+            parent_leaf_schema,
+            original_val,
+            path=path,
+            depth=depth,
+            max_depth=max_depth,
+            coerce=True,
+            strip_unknown=strip_unknown,
+            active_payload_ids=active_payload_ids,
+            active_schema_ids=active_schema_ids,
+            issues=probe_issues,
+        )
+        if not probe_issues and _value_changed(original_val, probe_val):
+            test_val, test_coerced = _merge_scalar_candidate(
+                original_val, test_val, test_coerced, probe_val
+            )
+            parent_probed = True
+            parent_probed_val = probe_val
+
+    if test_coerced:
+        if _value_changed(candidate_val, test_val):
+            _validate_node(
+                branch,
+                test_val,
+                path=path,
+                depth=depth,
+                max_depth=max_depth,
+                coerce=False,
+                strip_unknown=strip_unknown,
+                active_payload_ids=active_payload_ids,
+                active_schema_ids=active_schema_ids,
+                issues=combined_issues,
+            )
+        if all_of_branches and _value_changed(current, test_val):
+            for all_branch in all_of_branches:
+                _validate_node(
+                    all_branch,
+                    test_val,
+                    path=path,
+                    depth=depth,
+                    max_depth=max_depth,
+                    coerce=False,
+                    strip_unknown=strip_unknown,
+                    active_payload_ids=active_payload_ids,
+                    active_schema_ids=active_schema_ids,
+                    issues=combined_issues,
+                )
+        if selected_any_of_branch is not None and _value_changed(current, test_val):
+            _validate_node(
+                selected_any_of_branch,
+                test_val,
+                path=path,
+                depth=depth,
+                max_depth=max_depth,
+                coerce=False,
+                strip_unknown=strip_unknown,
+                active_payload_ids=active_payload_ids,
+                active_schema_ids=active_schema_ids,
+                issues=combined_issues,
+            )
+        if parent_leaf_schema and (not parent_probed or _value_changed(parent_probed_val, test_val)):
+            _validate_node(
+                parent_leaf_schema,
+                test_val,
+                path=path,
+                depth=depth,
+                max_depth=max_depth,
+                coerce=False,
+                strip_unknown=strip_unknown,
+                active_payload_ids=active_payload_ids,
+                active_schema_ids=active_schema_ids,
+                issues=combined_issues,
+            )
+
+    if combined_issues:
+        return False, combined_issues, current, branch_scalar_coerced
+    return True, [], test_val, test_coerced
+
+
 def _validate_node(
     schema: Mapping[str, Any],
     val: Any,
@@ -426,7 +735,9 @@ def _validate_node(
     _out_allow_additional: list[bool] | None = None,
     _out_prop_schemas: dict[str, list[Mapping[str, Any]]] | None = None,
     _out_additional_schemas_by_key: dict[str, list[Mapping[str, Any]]] | None = None,
+    _out_additional_rules: list[tuple[frozenset[str], Mapping[str, Any]]] | None = None,
     _out_item_schemas: list[Mapping[str, Any]] | None = None,
+    _out_unique_items: list[bool] | None = None,
 ) -> Any:
     if depth > max_depth:
         raise _SchemaBailoutError(
@@ -464,10 +775,14 @@ def _validate_node(
         branch_normalized_overrides: dict[str, Any] = {}
         branch_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
         branch_additional_schemas_by_key: dict[str, list[Mapping[str, Any]]] = {}
+        branch_additional_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
         branch_item_schemas: list[Mapping[str, Any]] = []
+        branch_unique_items = False
         branch_allow_additional = False
         branch_had_object_match = False
         branch_scalar_coerced = False
+        all_of_branches_seq: Sequence[Mapping[str, Any]] = ()
+        selected_any_of_branch: Mapping[str, Any] | None = None
 
         # 1. `allOf` / `anyOf` / `oneOf` branch evaluation against original input
         if "allOf" in schema:
@@ -483,6 +798,7 @@ def _validate_node(
                     f"allOf at {path} must be a non-empty list of schema mappings",
                     path,
                 )
+            all_of_branches_seq = all_of_branches
 
             any_all_of_issue = False
             if payload_id is not None:
@@ -494,7 +810,9 @@ def _validate_node(
                     b_allow_add: list[bool] = [False]
                     b_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
                     b_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                    b_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
                     b_item_schemas: list[Mapping[str, Any]] = []
+                    b_unique_items: list[bool] = [False]
                     b_issues: list[dict[str, Any]] = []
                     candidate_val = _validate_node(
                         branch,
@@ -513,7 +831,9 @@ def _validate_node(
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
                         _out_additional_schemas_by_key=b_add_schemas,
+                        _out_additional_rules=b_add_rules,
                         _out_item_schemas=b_item_schemas,
+                        _out_unique_items=b_unique_items,
                     )
                     if b_issues:
                         any_all_of_issue = True
@@ -528,11 +848,14 @@ def _validate_node(
                             branch_prop_schemas.setdefault(pk, []).extend(ps_list)
                         for ak, as_list in b_add_schemas.items():
                             branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
+                        branch_additional_rules.extend(b_add_rules)
                         for k in b_declared | b_additional:
                             if k in candidate_val:
                                 _merge_branch_override(branch_normalized_overrides, original_val, k, candidate_val[k])
                     elif isinstance(candidate_val, list):
                         branch_item_schemas.extend(b_item_schemas)
+                        if b_unique_items[0]:
+                            branch_unique_items = True
                         if isinstance(original_val, list):
                             if not branch_scalar_coerced:
                                 current = candidate_val
@@ -540,18 +863,11 @@ def _validate_node(
                             current = candidate_val
                             branch_scalar_coerced = True
                     else:
-                        if _value_changed(original_val, candidate_val):
-                            if not branch_scalar_coerced:
-                                current = candidate_val
-                                branch_scalar_coerced = True
-                            elif (
-                                _is_valid_json_int(candidate_val)
-                                and isinstance(current, float)
-                                and current == candidate_val
-                            ):
-                                current = candidate_val
-                        elif not branch_scalar_coerced:
-                            current = candidate_val
+                        if b_unique_items[0]:
+                            branch_unique_items = True
+                        current, branch_scalar_coerced = _merge_scalar_candidate(
+                            original_val, current, branch_scalar_coerced, candidate_val
+                        )
                 if (
                     branch_scalar_coerced
                     and not any_all_of_issue
@@ -605,7 +921,9 @@ def _validate_node(
                     b_allow_add: list[bool] = [False]
                     b_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
                     b_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                    b_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
                     b_item_schemas: list[Mapping[str, Any]] = []
+                    b_unique_items: list[bool] = [False]
                     candidate_val = _validate_node(
                         branch,
                         original_val,
@@ -623,9 +941,47 @@ def _validate_node(
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
                         _out_additional_schemas_by_key=b_add_schemas,
+                        _out_additional_rules=b_add_rules,
                         _out_item_schemas=b_item_schemas,
+                        _out_unique_items=b_unique_items,
                     )
                     if not candidate_issues:
+                        combined_ok, combined_issues, merged_scalar, merged_coerced = (
+                            _check_branch_combined_constraints(
+                                schema=schema,
+                                branch=branch,
+                                original_val=original_val,
+                                candidate_val=candidate_val,
+                                current=current,
+                                branch_scalar_coerced=branch_scalar_coerced,
+                                all_of_branches=all_of_branches_seq,
+                                selected_any_of_branch=None,
+                                branch_declared_props=branch_declared_props,
+                                branch_prop_schemas=branch_prop_schemas,
+                                branch_additional_schemas_by_key=branch_additional_schemas_by_key,
+                                branch_additional_rules=branch_additional_rules,
+                                branch_item_schemas=branch_item_schemas,
+                                branch_unique_items=branch_unique_items,
+                                b_declared=b_declared,
+                                b_additional=b_additional,
+                                b_prop_schemas=b_prop_schemas,
+                                b_add_schemas=b_add_schemas,
+                                b_add_rules=b_add_rules,
+                                b_item_schemas=b_item_schemas,
+                                b_unique_items=b_unique_items[0],
+                                path=path,
+                                depth=depth,
+                                max_depth=max_depth,
+                                coerce=coerce,
+                                strip_unknown=strip_unknown,
+                                active_payload_ids=active_payload_ids,
+                                active_schema_ids=active_schema_ids,
+                                preserve_outer_keys=_preserve_outer_keys,
+                            )
+                        )
+                        if not combined_ok:
+                            branch_failures.append(combined_issues)
+                            continue
                         if isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
                             branch_had_object_match = True
                             branch_declared_props.update(b_declared)
@@ -636,14 +992,19 @@ def _validate_node(
                                 branch_prop_schemas.setdefault(pk, []).extend(ps_list)
                             for ak, as_list in b_add_schemas.items():
                                 branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
+                            branch_additional_rules.extend(b_add_rules)
                             for k in b_declared | b_additional:
                                 if k in candidate_val:
                                     _merge_branch_override(branch_normalized_overrides, original_val, k, candidate_val[k])
                         elif isinstance(candidate_val, list):
                             branch_item_schemas.extend(b_item_schemas)
+                            if b_unique_items[0]:
+                                branch_unique_items = True
                             current = candidate_val
                         else:
-                            current = candidate_val
+                            current = merged_scalar
+                            branch_scalar_coerced = merged_coerced
+                            selected_any_of_branch = branch
                         matched_any = True
                         break
                     branch_failures.append(candidate_issues)
@@ -678,12 +1039,16 @@ def _validate_node(
 
             match_count = 0
             matched_one_val: Any = original_val
+            matched_one_scalar: Any = current
+            matched_one_coerced = branch_scalar_coerced
             matched_one_declared: set[str] = set()
             matched_one_additional: set[str] = set()
             matched_one_allow_add = False
             matched_one_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
             matched_one_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+            matched_one_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
             matched_one_item_schemas: list[Mapping[str, Any]] = []
+            matched_one_unique_items = False
             one_of_failures: list[list[dict[str, Any]]] = []
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
@@ -695,7 +1060,9 @@ def _validate_node(
                     b_allow_add = [False]
                     b_prop_schemas = {}
                     b_add_schemas = {}
+                    b_add_rules = []
                     b_item_schemas = []
+                    b_unique_items = [False]
                     candidate_val = _validate_node(
                         branch,
                         original_val,
@@ -713,18 +1080,60 @@ def _validate_node(
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
                         _out_additional_schemas_by_key=b_add_schemas,
+                        _out_additional_rules=b_add_rules,
                         _out_item_schemas=b_item_schemas,
+                        _out_unique_items=b_unique_items,
                     )
                     if not candidate_issues:
+                        combined_ok, combined_issues, merged_scalar, merged_coerced = (
+                            _check_branch_combined_constraints(
+                                schema=schema,
+                                branch=branch,
+                                original_val=original_val,
+                                candidate_val=candidate_val,
+                                current=current,
+                                branch_scalar_coerced=branch_scalar_coerced,
+                                all_of_branches=all_of_branches_seq,
+                                selected_any_of_branch=selected_any_of_branch,
+                                branch_declared_props=branch_declared_props,
+                                branch_prop_schemas=branch_prop_schemas,
+                                branch_additional_schemas_by_key=branch_additional_schemas_by_key,
+                                branch_additional_rules=branch_additional_rules,
+                                branch_item_schemas=branch_item_schemas,
+                                branch_unique_items=branch_unique_items,
+                                b_declared=b_declared,
+                                b_additional=b_additional,
+                                b_prop_schemas=b_prop_schemas,
+                                b_add_schemas=b_add_schemas,
+                                b_add_rules=b_add_rules,
+                                b_item_schemas=b_item_schemas,
+                                b_unique_items=b_unique_items[0],
+                                path=path,
+                                depth=depth,
+                                max_depth=max_depth,
+                                coerce=coerce,
+                                strip_unknown=strip_unknown,
+                                active_payload_ids=active_payload_ids,
+                                active_schema_ids=active_schema_ids,
+                                preserve_outer_keys=_preserve_outer_keys,
+                            )
+                        )
+                        if not combined_ok:
+                            one_of_failures.append(combined_issues)
+                            continue
                         match_count += 1
                         if match_count == 1:
                             matched_one_val = candidate_val
+                            matched_one_scalar = merged_scalar
+                            matched_one_coerced = merged_coerced
                             matched_one_declared = b_declared
                             matched_one_additional = b_additional
                             matched_one_allow_add = b_allow_add[0]
                             matched_one_prop_schemas = b_prop_schemas
                             matched_one_add_schemas = b_add_schemas
+                            matched_one_add_rules = b_add_rules
                             matched_one_item_schemas = b_item_schemas
+                            matched_one_unique_items = b_unique_items[0]
                     else:
                         one_of_failures.append(candidate_issues)
             finally:
@@ -760,14 +1169,18 @@ def _validate_node(
                     branch_prop_schemas.setdefault(pk, []).extend(ps_list)
                 for ak, as_list in matched_one_add_schemas.items():
                     branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
+                branch_additional_rules.extend(matched_one_add_rules)
                 for k in matched_one_declared | matched_one_additional:
                     if k in matched_one_val:
                         _merge_branch_override(branch_normalized_overrides, original_val, k, matched_one_val[k])
             elif isinstance(matched_one_val, list):
                 branch_item_schemas.extend(matched_one_item_schemas)
+                if matched_one_unique_items:
+                    branch_unique_items = True
                 current = matched_one_val
             else:
-                current = matched_one_val
+                current = matched_one_scalar
+                branch_scalar_coerced = matched_one_coerced
 
         if branch_had_object_match and isinstance(original_val, Mapping):
             merged_obj = dict(original_val)
@@ -957,6 +1370,9 @@ def _validate_node(
             all_item_schemas.extend(branch_item_schemas)
             if _out_item_schemas is not None:
                 _out_item_schemas.extend(all_item_schemas)
+            effective_unique_items = schema.get("uniqueItems") is True or branch_unique_items
+            if _out_unique_items is not None and effective_unique_items:
+                _out_unique_items[0] = True
             out_items: list[Any] = []
             if len(all_item_schemas) > 1:
                 combined_item_schema: Mapping[str, Any] = {"allOf": all_item_schemas}
@@ -1016,7 +1432,7 @@ def _validate_node(
                         )
                     )
 
-            if schema.get("uniqueItems") is True:
+            if effective_unique_items:
                 seen_items: list[Any] = []
                 for idx, item in enumerate(out_items):
                     if any(_json_equals(item, prev) for prev in seen_items):
@@ -1101,6 +1517,12 @@ def _validate_node(
                     if ak in _FORBIDDEN_OBJECT_KEYS:
                         continue
                     _out_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
+            if _out_additional_rules is not None:
+                if isinstance(additional_props, Mapping):
+                    _out_additional_rules.append(
+                        (frozenset(clean_in.keys()) | frozenset(declared_here), additional_props)
+                    )
+                _out_additional_rules.extend(branch_additional_rules)
             if _out_additional_keys is not None:
                 _out_additional_keys.update(branch_additional_keys)
 
@@ -1116,7 +1538,9 @@ def _validate_node(
                     else item_val
                 )
                 extra_branch_schemas = branch_prop_schemas.get(key, [])
-                branch_add_schemas_for_key = branch_additional_schemas_by_key.get(key, [])
+                branch_add_schemas_for_key = _resolve_branch_additional_schemas(
+                    key, branch_additional_schemas_by_key, branch_additional_rules
+                )
                 if key in properties:
                     prop_schema = properties[key]
                     if not isinstance(prop_schema, Mapping):
@@ -1338,6 +1762,8 @@ def _validate_node(
             return current
 
         if isinstance(current, (tuple, set, frozenset)):
+            if _out_unique_items is not None and (schema.get("uniqueItems") is True or branch_unique_items):
+                _out_unique_items[0] = True
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
                 payload_id = None

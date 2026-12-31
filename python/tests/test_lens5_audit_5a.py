@@ -1012,3 +1012,156 @@ def test_schema_r03_array_mixed_additional_props_combinators_and_scalar_coercion
         assert res_qn["ok"] is True
         assert res_qn["data"] == {"q": 12}
         assert type(res_qn["data"]["q"]) is int
+
+
+def test_schema_r04_lens5_p1_regressions() -> None:
+    # Astra P1 #1: uniqueItems enforced after composed array coercion in both branch orders
+    arr_items = {"additionalProperties": {"items": {"type": "integer"}}}
+    arr_unique = {"additionalProperties": {"uniqueItems": True}}
+    for branches in ([arr_items, arr_unique], [arr_unique, arr_items]):
+        res = validate_json_schema({"allOf": branches}, {"cfg": ["1", 1]}, coerce=True)
+        assert res["ok"] is False
+        codes_paths = {(i["code"], i["path"]) for i in res["error"]["details"]["issues"]}
+        assert ("UNIQUE_ITEMS", "$.cfg[1]") in codes_paths
+
+    # Also root allOf array composition after stripping unknown keys
+    res_strip_dup = validate_json_schema(
+        {
+            "allOf": [
+                {"items": {"type": "object", "properties": {"a": {"type": "integer"}}}},
+                {"uniqueItems": True},
+            ]
+        },
+        [{"a": 1, "extra": 1}, {"a": 1, "extra": 2}],
+        strip_unknown=True,
+    )
+    assert res_strip_dup["ok"] is False
+    assert any(i["code"] == "UNIQUE_ITEMS" for i in res_strip_dup["error"]["details"]["issues"])
+
+    # Tuple coerced to array + uniqueItems in either branch order
+    tup_arr = {"type": "array", "items": {"type": "integer"}}
+    tup_uniq = {"uniqueItems": True}
+    for branches in ([tup_arr, tup_uniq], [tup_uniq, tup_arr]):
+        res_tup = validate_json_schema({"allOf": branches}, ("1", 1), coerce=True)
+        assert res_tup["ok"] is False
+        assert any(i["code"] == "UNIQUE_ITEMS" for i in res_tup["error"]["details"]["issues"])
+
+    # Astra P1 #2: parent defaults do not bypass branch additionalProperties requirements
+    default_req_schema = {
+        "type": "object",
+        "properties": {"cfg": {"default": {"y": 2}}},
+        "allOf": [{"additionalProperties": {"required": ["x"]}}],
+    }
+    for payload in ({}, {"cfg": {"y": 2}}):
+        res_def = validate_json_schema(default_req_schema, payload)
+        assert res_def["ok"] is False, f"expected REQUIRED failure for payload={payload}"
+        codes_paths = {(i["code"], i["path"]) for i in res_def["error"]["details"]["issues"]}
+        assert ("REQUIRED", "$.cfg.x") in codes_paths
+
+    # Sibling branch default is also checked against other branch's additionalProperties
+    sibling_def_schema = {
+        "type": "object",
+        "allOf": [
+            {"properties": {"cfg": {"default": {"y": 2}}}},
+            {"additionalProperties": {"required": ["x"]}},
+        ],
+    }
+    res_sib_def = validate_json_schema(sibling_def_schema, {})
+    assert res_sib_def["ok"] is False
+    assert ("REQUIRED", "$.cfg.x") in {
+        (i["code"], i["path"]) for i in res_sib_def["error"]["details"]["issues"]
+    }
+
+    # Astra P1 #2 scoping: branch's own additionalProperties must NOT apply to key declared in same branch
+    self_scoped_def_schema = {
+        "type": "object",
+        "properties": {"cfg": {"default": {"y": 2}}},
+        "allOf": [
+            {
+                "properties": {"cfg": {"type": "object"}},
+                "additionalProperties": {"required": ["x"]},
+            }
+        ],
+    }
+    res_self_scoped = validate_json_schema(self_scoped_def_schema, {})
+    assert res_self_scoped["ok"] is True
+    assert res_self_scoped["data"] == {"cfg": {"y": 2}}
+
+    # Astra P1 #3: anyOf and oneOf evaluate combined coercion against parent before committing/counting
+    min_20 = {"additionalProperties": {"minimum": 20}}
+    unrestricted = {}
+    for combinator in ("anyOf", "oneOf"):
+        for branches in ([min_20, unrestricted], [unrestricted, min_20]):
+            schema_comb = {
+                "type": "object",
+                "properties": {"q": {"type": "integer"}},
+                combinator: branches,
+            }
+            res_comb = validate_json_schema(schema_comb, {"q": "12"}, coerce=True)
+            assert res_comb["ok"] is True, f"{combinator} failed for {branches}: {res_comb}"
+            assert res_comb["data"] == {"q": 12}
+            assert type(res_comb["data"]["q"]) is int
+
+    # oneOf still rejects when both branches pass combined validation
+    res_one_dup = validate_json_schema(
+        {
+            "type": "object",
+            "properties": {"q": {"type": "integer"}},
+            "oneOf": [{"additionalProperties": {"minimum": 10}}, {}],
+        },
+        {"q": "12"},
+        coerce=True,
+    )
+    assert res_one_dup["ok"] is False
+    assert any(i["code"] == "ONE_OF_MULTIPLE_MATCHES" for i in res_one_dup["error"]["details"]["issues"])
+
+    # Array anyOf/oneOf combined check with parent items coercion + uniqueItems
+    for combinator in ("anyOf", "oneOf"):
+        for branches in ([{"uniqueItems": True}, {}], [{}, {"uniqueItems": True}]):
+            res_arr_comb = validate_json_schema(
+                {"type": "array", "items": {"type": "integer"}, combinator: branches},
+                ["1", 1],
+                coerce=True,
+            )
+            assert res_arr_comb["ok"] is True
+            assert res_arr_comb["data"] == [1, 1]
+
+    # Astra P1 #3 also covers parent default + anyOf/oneOf additionalProperties
+    for combinator in ("anyOf", "oneOf"):
+        res_def_comb = validate_json_schema(
+            {
+                "type": "object",
+                "properties": {"cfg": {"default": {"y": 2}}},
+                combinator: [{"additionalProperties": {"required": ["x"]}}, {}],
+            },
+            {},
+        )
+        assert res_def_comb["ok"] is True
+        assert res_def_comb["data"] == {"cfg": {"y": 2}}
+
+    # Astra P1 #4: nested combinators preserve scalar coercion and enforce sibling minimum
+    for inner_comb in ("anyOf", "oneOf"):
+        nested_int = {"additionalProperties": {"allOf": [{"type": "integer"}], inner_comb: [{}]}}
+        add_min_20 = {"additionalProperties": {"minimum": 20}}
+        for branches in ([nested_int, add_min_20], [add_min_20, nested_int]):
+            res_fail = validate_json_schema({"allOf": branches}, {"q": "12"}, coerce=True)
+            assert res_fail["ok"] is False, f"{inner_comb} bypassed MINIMUM: {res_fail}"
+            assert any(i["code"] == "MINIMUM" for i in res_fail["error"]["details"]["issues"])
+
+            res_ok = validate_json_schema({"allOf": branches}, {"q": "25"}, coerce=True)
+            assert res_ok["ok"] is True
+            assert res_ok["data"] == {"q": 25}
+            assert type(res_ok["data"]["q"]) is int
+
+    # Astra P1 #5: exact integer selection beyond IEEE-754 float64 precision in both orders
+    big_num = {"additionalProperties": {"type": "number"}}
+    big_int = {"additionalProperties": {"type": "integer"}}
+    for raw_str, expected in (
+        ("9007199254740993", 9007199254740993),
+        ("-9007199254740993", -9007199254740993),
+    ):
+        for branches in ([big_num, big_int], [big_int, big_num]):
+            res_big = validate_json_schema({"allOf": branches}, {"q": raw_str}, coerce=True)
+            assert res_big["ok"] is True, f"failed for {raw_str} order={branches}: {res_big}"
+            assert res_big["data"] == {"q": expected}
+            assert type(res_big["data"]["q"]) is int
