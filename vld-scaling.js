@@ -838,8 +838,14 @@ export function createVldScalingEngine(config = {}) {
                     return seen.has(value) ? seen.get(value) : value;
                 }
                 if (typeof value.toJSON === 'function') {
-                    // Preserve original receiver so custom toJSON() methods can access private fields (#v).
-                    return value;
+                    // Preserve original receiver so custom toJSON() methods can access private fields (#v),
+                    // while routing any returned arrays/objects back through buildSignatureView so cached
+                    // indexed array getters are never evaluated twice.
+                    return {
+                        toJSON(key) {
+                            return buildSignatureView(value.toJSON(key), seen, propCache, arrayLengths, viewCache);
+                        }
+                    };
                 }
                 if (Array.isArray(value)) {
                     const origLength = arrayLengths?.has(value) ? arrayLengths.get(value) : value.length;
@@ -871,6 +877,13 @@ export function createVldScalingEngine(config = {}) {
                         Object.defineProperty(objView, key, {
                             ...desc,
                             value: buildSignatureView(desc.value, seen, propCache, arrayLengths, viewCache)
+                        });
+                    } else if ('get' in desc && typeof desc.get === 'function') {
+                        Object.defineProperty(objView, key, {
+                            ...desc,
+                            get() {
+                                return buildSignatureView(desc.get.call(value), seen, propCache, arrayLengths, viewCache);
+                            }
                         });
                     } else {
                         Object.defineProperty(objView, key, desc);

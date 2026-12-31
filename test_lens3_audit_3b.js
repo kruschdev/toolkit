@@ -1026,4 +1026,41 @@ test('R07 P0-03 & P1-01 vld-scaling: default signature preserves private-field t
     assert.equal(getterCalls, 1);
     assert.equal(res.passHistory[0].stateSignature, '{"idx":["first"]}');
     assert.deepEqual(res.finalState.idx, ['first']);
+
+    // Custom toJSON() returning a cached-getter array and own private-field getter
+    let nestedGetterCalls = 0;
+    const nestedArr = [];
+    Object.defineProperty(nestedArr, 0, {
+        configurable: true,
+        enumerable: true,
+        get() {
+            nestedGetterCalls += 1;
+            this.length = 0;
+            return 'cached-via-tojson';
+        }
+    });
+    class Wrap {
+        #secret = 's';
+        items = nestedArr;
+        toJSON() {
+            return { s: this.#secret, items: this.items };
+        }
+    }
+    class OwnGetter {
+        #g = 7;
+        constructor() {
+            Object.defineProperty(this, 'val', {
+                enumerable: true,
+                get: () => this.#g
+            });
+        }
+    }
+    const wrapEngine = createVldScalingEngine();
+    const wrapRes = await wrapEngine.executeVldPipeline(
+        { w: new Wrap(), og: new OwnGetter() },
+        [(s) => s],
+        { pattern: VLD_PATTERNS.SEQUENCE, vldFactor: 1 }
+    );
+    assert.equal(nestedGetterCalls, 1);
+    assert.equal(wrapRes.passHistory[0].stateSignature, '{"w":{"s":"s","items":["cached-via-tojson"]},"og":{"val":7}}');
 });
