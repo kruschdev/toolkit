@@ -29,8 +29,19 @@ function findJsonStringEnd(source, start) {
     return -1;
 }
 
+function isJsonStringStart(source, idx) {
+    let prev = idx - 1;
+    while (prev >= 0 && (source[prev] === ' ' || source[prev] === '\t')) {
+        prev--;
+    }
+    if (prev < 0) {
+        return true;
+    }
+    const prevCh = source[prev];
+    return prevCh === ':' || prevCh === ',' || prevCh === '[' || prevCh === '{' || prevCh === '\n' || prevCh === '\r';
+}
+
 function findClosingThinkTag(source, fromIdx) {
-    let fallbackClose = -1;
     for (let i = fromIdx; i <= source.length - 8; i++) {
         const ch = source[i];
         if (ch === '{' || ch === '[') {
@@ -40,26 +51,11 @@ function findClosingThinkTag(source, fromIdx) {
                 continue;
             }
         }
-        if (ch === '"') {
-            const strEnd = findJsonStringEnd(source, i);
-            if (strEnd !== -1) {
-                if (fallbackClose === -1) {
-                    for (let j = i + 1; j <= strEnd - 9; j++) {
-                        if (source[j] === '<' && source[j + 1] === '/' && startsWithCaseInsensitive(source, j, '</think>')) {
-                            fallbackClose = j;
-                            break;
-                        }
-                    }
-                }
-                i = strEnd - 1;
-                continue;
-            }
-        }
         if (ch === '<' && source[i + 1] === '/' && startsWithCaseInsensitive(source, i, '</think>')) {
             return i;
         }
     }
-    return fallbackClose;
+    return -1;
 }
 
 function stripTrailingExternalThink(source) {
@@ -94,6 +90,14 @@ function stripExternalCodeFences(source) {
             if (jsonEnd !== -1) {
                 out += source.slice(i, jsonEnd);
                 i = jsonEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '"' && isJsonStringStart(source, i)) {
+            const strEnd = findJsonStringEnd(source, i);
+            if (strEnd !== -1) {
+                out += source.slice(i, strEnd);
+                i = strEnd - 1;
                 continue;
             }
         }

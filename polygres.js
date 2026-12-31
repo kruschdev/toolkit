@@ -364,7 +364,8 @@ export class PolygresClient {
                AND id = $2
                AND source_clip = $3
                AND start_sec = ROUND($4::numeric, 3)
-               AND end_sec = ROUND($5::numeric, 3)`,
+               AND end_sec = ROUND($5::numeric, 3)
+               AND (start_sec <> TRUNC(start_sec) OR end_sec <> TRUNC(end_sec))`,
             [projectId, legacyId, ev.sourceClip, ev.startSec, ev.endSec]
           );
         }

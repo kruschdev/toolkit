@@ -281,6 +281,46 @@ test('R04 parseAIJson preserves embedded backticks with trailing nested <think> 
     );
 });
 
+test('R05 parseAIJson ignores prose double-quotes inside <think> and preserves embedded backticks in split-fence JSON', () => {
+    // Astra P1-01 + Carbon P1: Prose double-quote inside <think> must not swallow real </think>
+    assert.deepEqual(
+        parseAIJson('<think>12" screen {"tag":"</think>","draft":{"draft":1}}</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>say "hi</think> ```json {"a": "1"} ``` <think>{"wrong":true}</think>', { allowPartial: false }),
+        { a: '1' }
+    );
+    assert.deepEqual(
+        parseAIJson('<think>{"draft":1} say "hi</think> {"a": "1"} <think>done</think>', { allowPartial: false }),
+        { a: '1' }
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis: <think>{"draft":1} say "hi</think> ```json {"a": "1"} ``` <think>{"wrong":true}</think>', { allowPartial: true }),
+        { a: '1' }
+    );
+    assert.deepEqual(
+        parseAIJson('<think>{"draft":1} say "hi</think> {"a": "x", "b": "</think>"}', { allowPartial: true }),
+        { a: 'x', b: '</think>' }
+    );
+
+    // Astra P0-02: Split-fence JSON keeps embedded markdown backticks verbatim
+    assert.deepEqual(
+        parseAIJson('```json\n{"code":"```js hi```",\n```\n```json\n"ok":true}\n```'),
+        { code: '```js hi```', ok: true }
+    );
+    // Split-fence with escaped quotes and leading horizontal space before value string
+    assert.deepEqual(
+        parseAIJson('```json\n{"code": "```js console.log(\\"hi\\")```",\n```\n```json\n"ok": true}\n```'),
+        { code: '```js console.log("hi")```', ok: true }
+    );
+    // Inch-mark prose before fenced JSON still strips external fences cleanly
+    assert.deepEqual(
+        parseAIJson('12" screen ```json {"a":1} ``` '),
+        { a: 1 }
+    );
+});
+
 // ============================================================================
 // react.js
 // ============================================================================

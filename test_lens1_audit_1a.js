@@ -193,6 +193,7 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     assert.deepEqual(deletes[0].params, ['proj-1', 'evidence-clip.mp4-1-2', 'clip.mp4', 1.1, 2.1]);
     assert.match(deletes[0].sql, /start_sec = ROUND\(\$4::numeric, 3\)/);
     assert.match(deletes[0].sql, /end_sec = ROUND\(\$5::numeric, 3\)/);
+    assert.match(deletes[0].sql, /start_sec <> TRUNC\(start_sec\) OR end_sec <> TRUNC\(end_sec\)/);
     assert.doesNotMatch(deletes[0].sql, /<= 0\.5\b/);
     assert.doesNotMatch(deletes[0].sql, /<= 0\.005\b/);
 
@@ -335,6 +336,94 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     assert.ok(legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1 && r.end_sec === 2));
     assert.ok(!legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1.001));
     assert.ok(legacySubRows.some((r) => r.id === 'evidence-clip.mp4-1.001-2.001'));
+
+    // R05 (Astra P0-01): PG decimal half-away-from-zero ROUND(2.9995::numeric, 3) === 3 must NOT delete exact-integer [3,4]
+    const pgRound3 = (val) => {
+        const str = String(val);
+        const match = str.match(/^(-?)(\d+)(?:\.(\d+))?$/);
+        if (!match) return Number(Number(val).toFixed(3));
+        const sign = match[1] === '-' ? -1n : 1n;
+        const intPart = match[2];
+        const fracPart = match[3] || '';
+        const padded = fracPart.padEnd(4, '0');
+        let scaled = BigInt(intPart + padded.slice(0, 3));
+        if (Number(padded[3]) >= 5) {
+            scaled += 1n;
+        }
+        return Number(sign * scaled) / 1000;
+    };
+    const r05Rows = [];
+    const r05Client = new PolygresClient({ connectionString: 'postgresql://u:p@localhost:5432/db' });
+    r05Client.pool = {
+        async connect() {
+            return {
+                async query(sql, params) {
+                    if (sql.includes('DELETE FROM roughin_video_evidence')) {
+                        const guardsIntegers =
+                            /start_sec <> TRUNC\(start_sec\) OR end_sec <> TRUNC\(end_sec\)/.test(sql);
+                        const [pid, lid, clip, s, e] = params;
+                        for (let i = r05Rows.length - 1; i >= 0; i--) {
+                            const row = r05Rows[i];
+                            const hasFraction =
+                                row.start_sec !== Math.trunc(row.start_sec) ||
+                                row.end_sec !== Math.trunc(row.end_sec);
+                            if (
+                                row.project_id === pid &&
+                                row.id === lid &&
+                                row.source_clip === clip &&
+                                pgRound3(row.start_sec) === pgRound3(s) &&
+                                pgRound3(row.end_sec) === pgRound3(e) &&
+                                (!guardsIntegers || hasFraction)
+                            ) {
+                                r05Rows.splice(i, 1);
+                            }
+                        }
+                    } else if (sql.includes('INSERT INTO roughin_video_evidence')) {
+                        const row = {
+                            project_id: params[1],
+                            id: params[0],
+                            source_clip: params[2],
+                            start_sec: pgRound3(params[3]),
+                            end_sec: pgRound3(params[4]),
+                        };
+                        const existingIdx = r05Rows.findIndex(
+                            (r) => r.project_id === row.project_id && r.id === row.id
+                        );
+                        if (existingIdx !== -1) r05Rows[existingIdx] = row;
+                        else r05Rows.push(row);
+                    }
+                    return { rows: [], rowCount: 1 };
+                },
+                release() {},
+            };
+        },
+    };
+    // Verify JS toFixed(3) vs PG decimal half-up divergence directly
+    assert.equal(pgRound3(2.9995), 3);
+    assert.equal(pgRound3(3.9995), 4);
+    assert.equal((2.9995).toFixed(3), '2.999');
+    assert.equal((3.9995).toFixed(3), '3.999');
+
+    // Pre-seed genuine legacy subsecond row on a separate project so it is NOT overwritten by the [3,4] upsert first
+    r05Rows.push({
+        project_id: 'proj-r05-leg',
+        id: 'evidence-clip.mp4-3-4',
+        source_clip: 'clip.mp4',
+        start_sec: 3.123,
+        end_sec: 4.123,
+    });
+    const evqaR05 = new EvidenceGroundingEngine('proj-r05');
+    evqaR05.indexEvidence({ sourceClip: 'clip.mp4', startSec: 3, endSec: 4, description: 'exact int' });
+    evqaR05.indexEvidence({ sourceClip: 'clip.mp4', startSec: 2.9995, endSec: 3.9995, description: 'half-up boundary' });
+    await r05Client.syncEvidenceIndex(evqaR05);
+    assert.ok(r05Rows.some((r) => r.project_id === 'proj-r05' && r.id === 'evidence-clip.mp4-3-4' && r.start_sec === 3 && r.end_sec === 4));
+    assert.ok(r05Rows.some((r) => r.project_id === 'proj-r05' && r.id === 'evidence-clip.mp4-2.999-3.999'));
+
+    const evqaR05Leg = new EvidenceGroundingEngine('proj-r05-leg');
+    evqaR05Leg.indexEvidence({ sourceClip: 'clip.mp4', startSec: 3.123, endSec: 4.123, description: 'migrate subsecond legacy' });
+    await r05Client.syncEvidenceIndex(evqaR05Leg);
+    assert.ok(!r05Rows.some((r) => r.project_id === 'proj-r05-leg' && r.id === 'evidence-clip.mp4-3-4' && r.start_sec === 3.123));
+    assert.ok(r05Rows.some((r) => r.project_id === 'proj-r05-leg' && r.id === 'evidence-clip.mp4-3.123-4.123'));
 
     // 3. loadEvidenceEngine restores bbox, confidence=0, and forwards row.id to indexEvidence()
     const origIndexEvidence = EvidenceGroundingEngine.prototype.indexEvidence;
