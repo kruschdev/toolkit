@@ -1209,3 +1209,88 @@ def test_swarm_director_r02_env_precedence_and_test_mode_skips_init_db() -> None
                 cfg_llm = mock_draft.call_args.args[2]
                 assert cfg_llm["agent_base_url"] == "http://cfg-host:9999/v1"
                 assert cfg_llm["agent_api_key"] == "cfg-key"
+
+
+def test_reasoning_resolve_checkpoint_path_resolves_symlinks_before_dotdot(tmp_path) -> None:
+    rel_a = tmp_path / "releases" / "teamA" / "v2"
+    rel_b = tmp_path / "releases" / "teamB" / "v2"
+    rel_a.mkdir(parents=True)
+    rel_b.mkdir(parents=True)
+    model_a = tmp_path / "releases" / "teamA" / "model.pt"
+    model_b = tmp_path / "releases" / "teamB" / "model.pt"
+    model_a.write_bytes(b"a")
+    model_b.write_bytes(b"b")
+    link_a = tmp_path / "teamA"
+    link_b = tmp_path / "teamB"
+    link_a.symlink_to(rel_a)
+    link_b.symlink_to(rel_b)
+
+    path_a = str(link_a / ".." / "model.pt")
+    path_b = str(link_b / ".." / "model.pt")
+
+    fake_pre = types.ModuleType("pre_reasoning")
+    created: list[str | None] = []
+
+    def _fake_get_engine(checkpoint_path=None, device="auto"):
+        created.append(checkpoint_path)
+        return SimpleNamespace(ckpt=checkpoint_path, device=device)
+
+    fake_pre.get_engine = _fake_get_engine
+
+    with patch.dict(sys.modules, {"pre_reasoning": fake_pre}), patch.dict(
+        reasoning._engine_cache, {}, clear=True
+    ):
+        eng_a = reasoning.get_engine(checkpoint_path=path_a, device="cpu")
+        eng_b = reasoning.get_engine(checkpoint_path=path_b, device="cpu")
+        assert eng_a is not eng_b
+        assert eng_a.ckpt == str(model_a.resolve())
+        assert eng_b.ckpt == str(model_b.resolve())
+        assert created == [str(model_a.resolve()), str(model_b.resolve())]
+
+
+def test_raw_rag_add_turns_prereserves_explicit_ids_and_rejects_collisions_atomically() -> None:
+    index = raw_rag.create_raw_rag_index(offline=True, window_tokens=64, overlap_tokens=8)
+    index.add_turns(
+        [
+            {"turn_id": "external", "content": "imported"},
+            "second",
+            {"turn_id": "turn_0", "content": "zero"},
+        ]
+    )
+    ids = [ser["turn_id"] for ser in index._serialized_turns]
+    assert len(ids) == 3
+    assert len(set(ids)) == 3
+    assert ids[0] == "external"
+    assert ids[2] == "turn_0"
+    assert ids[1] == "turn_1"
+
+    # Seed a sidecar record and a tombstoned id
+    index.apply_write_proposal({"action": "ADD", "id": "sc_active", "text": "active sidecar"})
+    index.apply_write_proposal({"action": "ADD", "id": "sc_erased", "text": "erase me"})
+    index.apply_write_proposal(
+        {"action": "DELETE", "target_id": "sc_erased"},
+        explicit_compliance_erase=True,
+    )
+
+    prev_stats = index.get_stats()
+    prev_turns = list(index._raw_turns)
+    prev_serialized = list(index._serialized_turns)
+    prev_next_seq = index._next_turn_seq
+    prev_windows = list(index._windows)
+    prev_vectors = dict(index._vector_by_hash)
+
+    for bad_batch in (
+        [{"turn_id": "turn_0", "content": "dup existing"}],
+        [{"turn_id": "sc_active", "content": "collides sidecar"}],
+        [{"turn_id": "sc_erased", "content": "collides tombstone"}],
+        [{"turn_id": "dup_in_batch", "content": "one"}, {"turn_id": "dup_in_batch", "content": "two"}],
+        ["auto_ok", {"turn_id": "dup_in_batch", "content": "one"}, {"turn_id": "dup_in_batch", "content": "two"}],
+    ):
+        with pytest.raises(ValueError, match="Duplicate turn_id"):
+            index.add_turns(bad_batch)
+        assert index.get_stats() == prev_stats
+        assert index._raw_turns == prev_turns
+        assert index._serialized_turns == prev_serialized
+        assert index._next_turn_seq == prev_next_seq
+        assert index._windows == prev_windows
+        assert index._vector_by_hash == prev_vectors

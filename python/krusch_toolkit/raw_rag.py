@@ -1480,9 +1480,15 @@ class RawRagIndex:
             }
         reserved = self._all_reserved_ids()
         staged_next_seq = self._next_turn_seq
+        snapshots = [self._snapshot_turn(t) for t in new_turns]
+        for snap in snapshots:
+            explicit_id = self._extract_turn_id(snap)
+            if explicit_id is not None:
+                if explicit_id in reserved:
+                    raise ValueError(f"Duplicate turn_id: {explicit_id}")
+                reserved.add(explicit_id)
         snapshotted: list[dict[str, Any] | str] = []
-        for t in new_turns:
-            snap = self._snapshot_turn(t)
+        for snap in snapshots:
             stamped, staged_next_seq = self._stamp_turn_with_stable_id(snap, reserved, staged_next_seq)
             snapshotted.append(stamped)
         staged_raw_turns = [*self._raw_turns, *snapshotted]

@@ -19,7 +19,7 @@ def _resolve_checkpoint_path(checkpoint_path: Optional[str]) -> Optional[str]:
     raw_ckpt = str(checkpoint_path).strip()
     if not raw_ckpt:
         return None
-    return os.path.realpath(os.path.abspath(os.path.expanduser(raw_ckpt)))
+    return os.path.realpath(os.path.expanduser(raw_ckpt))
 
 
 def _normalize_engine_key(checkpoint_path: Optional[str], device: str) -> Tuple[Optional[str], str]:

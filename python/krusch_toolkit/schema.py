@@ -383,6 +383,31 @@ def _is_exact_multiple(current: int | float, multiple_of: int | float) -> bool:
         return False
 
 
+def _value_changed(before: Any, after: Any) -> bool:
+    if type(before) is not type(after):
+        return True
+    if isinstance(before, float) and math.isnan(before) and math.isnan(after):
+        return False
+    return bool(before != after)
+
+
+def _merge_branch_override(
+    overrides: dict[str, Any],
+    original_val: Mapping[str, Any],
+    key: str,
+    candidate: Any,
+) -> None:
+    if key not in overrides:
+        overrides[key] = candidate
+        return
+    if (
+        key in original_val
+        and _value_changed(original_val[key], candidate)
+        and not _value_changed(original_val[key], overrides[key])
+    ):
+        overrides[key] = candidate
+
+
 def _validate_node(
     schema: Mapping[str, Any],
     val: Any,
@@ -400,7 +425,8 @@ def _validate_node(
     _out_additional_keys: set[str] | None = None,
     _out_allow_additional: list[bool] | None = None,
     _out_prop_schemas: dict[str, list[Mapping[str, Any]]] | None = None,
-    _out_additional_schemas: list[Mapping[str, Any]] | None = None,
+    _out_additional_schemas_by_key: dict[str, list[Mapping[str, Any]]] | None = None,
+    _out_item_schemas: list[Mapping[str, Any]] | None = None,
 ) -> Any:
     if depth > max_depth:
         raise _SchemaBailoutError(
@@ -437,9 +463,11 @@ def _validate_node(
         branch_additional_keys: set[str] = set()
         branch_normalized_overrides: dict[str, Any] = {}
         branch_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
-        branch_additional_schemas: list[Mapping[str, Any]] = []
+        branch_additional_schemas_by_key: dict[str, list[Mapping[str, Any]]] = {}
+        branch_item_schemas: list[Mapping[str, Any]] = []
         branch_allow_additional = False
         branch_had_object_match = False
+        branch_scalar_coerced = False
 
         # 1. `allOf` / `anyOf` / `oneOf` branch evaluation against original input
         if "allOf" in schema:
@@ -456,6 +484,7 @@ def _validate_node(
                     path,
                 )
 
+            any_all_of_issue = False
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
             try:
@@ -464,7 +493,8 @@ def _validate_node(
                     b_additional: set[str] = set()
                     b_allow_add: list[bool] = [False]
                     b_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
-                    b_add_schemas: list[Mapping[str, Any]] = []
+                    b_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                    b_item_schemas: list[Mapping[str, Any]] = []
                     b_issues: list[dict[str, Any]] = []
                     candidate_val = _validate_node(
                         branch,
@@ -482,9 +512,11 @@ def _validate_node(
                         _out_additional_keys=b_additional,
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
-                        _out_additional_schemas=b_add_schemas,
+                        _out_additional_schemas_by_key=b_add_schemas,
+                        _out_item_schemas=b_item_schemas,
                     )
                     if b_issues:
+                        any_all_of_issue = True
                         issues.extend(b_issues)
                     elif isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
                         branch_had_object_match = True
@@ -494,12 +526,54 @@ def _validate_node(
                             branch_allow_additional = True
                         for pk, ps_list in b_prop_schemas.items():
                             branch_prop_schemas.setdefault(pk, []).extend(ps_list)
-                        branch_additional_schemas.extend(b_add_schemas)
+                        for ak, as_list in b_add_schemas.items():
+                            branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
                         for k in b_declared | b_additional:
                             if k in candidate_val:
-                                branch_normalized_overrides[k] = candidate_val[k]
+                                _merge_branch_override(branch_normalized_overrides, original_val, k, candidate_val[k])
+                    elif isinstance(candidate_val, list):
+                        branch_item_schemas.extend(b_item_schemas)
+                        if isinstance(original_val, list):
+                            if not branch_scalar_coerced:
+                                current = candidate_val
+                        elif not branch_scalar_coerced:
+                            current = candidate_val
+                            branch_scalar_coerced = True
                     else:
-                        current = candidate_val
+                        if _value_changed(original_val, candidate_val):
+                            if not branch_scalar_coerced:
+                                current = candidate_val
+                                branch_scalar_coerced = True
+                            elif (
+                                _is_valid_json_int(candidate_val)
+                                and isinstance(current, float)
+                                and current == candidate_val
+                            ):
+                                current = candidate_val
+                        elif not branch_scalar_coerced:
+                            current = candidate_val
+                if (
+                    branch_scalar_coerced
+                    and not any_all_of_issue
+                    and not isinstance(original_val, (Mapping, list))
+                    and not isinstance(current, (Mapping, list))
+                ):
+                    for branch in all_of_branches:
+                        recheck_issues: list[dict[str, Any]] = []
+                        _validate_node(
+                            branch,
+                            current,
+                            path=path,
+                            depth=depth,
+                            max_depth=max_depth,
+                            coerce=False,
+                            strip_unknown=strip_unknown,
+                            active_payload_ids=active_payload_ids,
+                            active_schema_ids=active_schema_ids,
+                            issues=recheck_issues,
+                        )
+                        if recheck_issues:
+                            issues.extend(recheck_issues)
             finally:
                 if payload_id is not None:
                     active_payload_ids.add(payload_id)
@@ -530,7 +604,8 @@ def _validate_node(
                     b_additional: set[str] = set()
                     b_allow_add: list[bool] = [False]
                     b_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
-                    b_add_schemas: list[Mapping[str, Any]] = []
+                    b_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                    b_item_schemas: list[Mapping[str, Any]] = []
                     candidate_val = _validate_node(
                         branch,
                         original_val,
@@ -547,7 +622,8 @@ def _validate_node(
                         _out_additional_keys=b_additional,
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
-                        _out_additional_schemas=b_add_schemas,
+                        _out_additional_schemas_by_key=b_add_schemas,
+                        _out_item_schemas=b_item_schemas,
                     )
                     if not candidate_issues:
                         if isinstance(original_val, Mapping) and isinstance(candidate_val, Mapping):
@@ -558,10 +634,14 @@ def _validate_node(
                                 branch_allow_additional = True
                             for pk, ps_list in b_prop_schemas.items():
                                 branch_prop_schemas.setdefault(pk, []).extend(ps_list)
-                            branch_additional_schemas.extend(b_add_schemas)
+                            for ak, as_list in b_add_schemas.items():
+                                branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
                             for k in b_declared | b_additional:
                                 if k in candidate_val:
-                                    branch_normalized_overrides[k] = candidate_val[k]
+                                    _merge_branch_override(branch_normalized_overrides, original_val, k, candidate_val[k])
+                        elif isinstance(candidate_val, list):
+                            branch_item_schemas.extend(b_item_schemas)
+                            current = candidate_val
                         else:
                             current = candidate_val
                         matched_any = True
@@ -602,7 +682,8 @@ def _validate_node(
             matched_one_additional: set[str] = set()
             matched_one_allow_add = False
             matched_one_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
-            matched_one_add_schemas: list[Mapping[str, Any]] = []
+            matched_one_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+            matched_one_item_schemas: list[Mapping[str, Any]] = []
             one_of_failures: list[list[dict[str, Any]]] = []
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
@@ -613,7 +694,8 @@ def _validate_node(
                     b_additional = set()
                     b_allow_add = [False]
                     b_prop_schemas = {}
-                    b_add_schemas = []
+                    b_add_schemas = {}
+                    b_item_schemas = []
                     candidate_val = _validate_node(
                         branch,
                         original_val,
@@ -630,7 +712,8 @@ def _validate_node(
                         _out_additional_keys=b_additional,
                         _out_allow_additional=b_allow_add,
                         _out_prop_schemas=b_prop_schemas,
-                        _out_additional_schemas=b_add_schemas,
+                        _out_additional_schemas_by_key=b_add_schemas,
+                        _out_item_schemas=b_item_schemas,
                     )
                     if not candidate_issues:
                         match_count += 1
@@ -641,6 +724,7 @@ def _validate_node(
                             matched_one_allow_add = b_allow_add[0]
                             matched_one_prop_schemas = b_prop_schemas
                             matched_one_add_schemas = b_add_schemas
+                            matched_one_item_schemas = b_item_schemas
                     else:
                         one_of_failures.append(candidate_issues)
             finally:
@@ -674,10 +758,14 @@ def _validate_node(
                     branch_allow_additional = True
                 for pk, ps_list in matched_one_prop_schemas.items():
                     branch_prop_schemas.setdefault(pk, []).extend(ps_list)
-                branch_additional_schemas.extend(matched_one_add_schemas)
+                for ak, as_list in matched_one_add_schemas.items():
+                    branch_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
                 for k in matched_one_declared | matched_one_additional:
                     if k in matched_one_val:
-                        branch_normalized_overrides[k] = matched_one_val[k]
+                        _merge_branch_override(branch_normalized_overrides, original_val, k, matched_one_val[k])
+            elif isinstance(matched_one_val, list):
+                branch_item_schemas.extend(matched_one_item_schemas)
+                current = matched_one_val
             else:
                 current = matched_one_val
 
@@ -863,13 +951,25 @@ def _validate_node(
                 )
 
             item_schema = schema.get("items")
-            out_items: list[Any] = []
+            all_item_schemas: list[Mapping[str, Any]] = []
             if isinstance(item_schema, Mapping):
+                all_item_schemas.append(item_schema)
+            all_item_schemas.extend(branch_item_schemas)
+            if _out_item_schemas is not None:
+                _out_item_schemas.extend(all_item_schemas)
+            out_items: list[Any] = []
+            if len(all_item_schemas) > 1:
+                combined_item_schema: Mapping[str, Any] = {"allOf": all_item_schemas}
                 for idx, item in enumerate(current):
+                    raw_item = (
+                        original_val[idx]
+                        if isinstance(original_val, (list, tuple)) and idx < len(original_val)
+                        else item
+                    )
                     out_items.append(
                         _validate_node(
-                            item_schema,
-                            item,
+                            combined_item_schema,
+                            raw_item,
                             path=f"{path}[{idx}]",
                             depth=depth + 1,
                             max_depth=max_depth,
@@ -878,6 +978,30 @@ def _validate_node(
                             active_payload_ids=active_payload_ids,
                             active_schema_ids=active_schema_ids,
                             issues=issues,
+                            _preserve_outer_keys=_preserve_outer_keys,
+                        )
+                    )
+            elif len(all_item_schemas) == 1:
+                single_item_schema = all_item_schemas[0]
+                for idx, item in enumerate(current):
+                    raw_item = (
+                        original_val[idx]
+                        if isinstance(original_val, (list, tuple)) and idx < len(original_val)
+                        else item
+                    )
+                    out_items.append(
+                        _validate_node(
+                            single_item_schema,
+                            raw_item,
+                            path=f"{path}[{idx}]",
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            coerce=coerce,
+                            strip_unknown=strip_unknown,
+                            active_payload_ids=active_payload_ids,
+                            active_schema_ids=active_schema_ids,
+                            issues=issues,
+                            _preserve_outer_keys=_preserve_outer_keys,
                         )
                     )
             else:
@@ -972,10 +1096,11 @@ def _validate_node(
                 additional_props is True or isinstance(additional_props, Mapping) or branch_allow_additional
             ):
                 _out_allow_additional[0] = True
-            if _out_additional_schemas is not None:
-                if isinstance(additional_props, Mapping):
-                    _out_additional_schemas.append(additional_props)
-                _out_additional_schemas.extend(branch_additional_schemas)
+            if _out_additional_schemas_by_key is not None:
+                for ak, as_list in branch_additional_schemas_by_key.items():
+                    if ak in _FORBIDDEN_OBJECT_KEYS:
+                        continue
+                    _out_additional_schemas_by_key.setdefault(ak, []).extend(as_list)
             if _out_additional_keys is not None:
                 _out_additional_keys.update(branch_additional_keys)
 
@@ -991,6 +1116,7 @@ def _validate_node(
                     else item_val
                 )
                 extra_branch_schemas = branch_prop_schemas.get(key, [])
+                branch_add_schemas_for_key = branch_additional_schemas_by_key.get(key, [])
                 if key in properties:
                     prop_schema = properties[key]
                     if not isinstance(prop_schema, Mapping):
@@ -999,10 +1125,14 @@ def _validate_node(
                             f"Property schema for '{key}' at {path} must be a dict",
                             prop_path,
                         )
-                    if extra_branch_schemas and isinstance(raw_item_val, Mapping):
-                        combined_prop_schema = {"allOf": [prop_schema, *extra_branch_schemas]}
+                    applicable_schemas: list[Mapping[str, Any]] = [
+                        prop_schema,
+                        *extra_branch_schemas,
+                        *branch_add_schemas_for_key,
+                    ]
+                    if len(applicable_schemas) > 1:
                         out_obj[key] = _validate_node(
-                            combined_prop_schema,
+                            {"allOf": applicable_schemas},
                             raw_item_val,
                             path=prop_path,
                             depth=depth + 1,
@@ -1026,13 +1156,19 @@ def _validate_node(
                             active_payload_ids=active_payload_ids,
                             active_schema_ids=active_schema_ids,
                             issues=issues,
+                            _preserve_outer_keys=_preserve_outer_keys,
                         )
                     own_prop_count += 1
                 elif key in branch_declared_props:
-                    if len(extra_branch_schemas) > 1 and isinstance(raw_item_val, Mapping):
-                        combined_branch_schema: Mapping[str, Any] = {"allOf": extra_branch_schemas}
+                    applicable_schemas = [
+                        *extra_branch_schemas,
+                        *branch_add_schemas_for_key,
+                    ]
+                    if isinstance(additional_props, Mapping):
+                        applicable_schemas.append(additional_props)
+                    if len(applicable_schemas) > 1:
                         out_obj[key] = _validate_node(
-                            combined_branch_schema,
+                            {"allOf": applicable_schemas},
                             raw_item_val,
                             path=prop_path,
                             depth=depth + 1,
@@ -1044,9 +1180,9 @@ def _validate_node(
                             issues=issues,
                             _preserve_outer_keys=_preserve_outer_keys,
                         )
-                    elif len(extra_branch_schemas) == 1 and isinstance(raw_item_val, Mapping):
+                    elif len(applicable_schemas) == 1:
                         out_obj[key] = _validate_node(
-                            extra_branch_schemas[0],
+                            applicable_schemas[0],
                             raw_item_val,
                             path=prop_path,
                             depth=depth + 1,
@@ -1066,6 +1202,11 @@ def _validate_node(
                             max_depth,
                             active_payload_ids,
                         )
+                    if isinstance(additional_props, Mapping):
+                        if _out_additional_keys is not None:
+                            _out_additional_keys.add(key)
+                        if _out_additional_schemas_by_key is not None:
+                            _out_additional_schemas_by_key.setdefault(key, []).append(additional_props)
                     own_prop_count += 1
                 elif additional_props is False:
                     issues.append(
@@ -1076,10 +1217,10 @@ def _validate_node(
                         }
                     )
                 elif isinstance(additional_props, Mapping):
-                    if branch_additional_schemas and isinstance(raw_item_val, Mapping):
-                        combined_add_schema = {"allOf": [additional_props, *branch_additional_schemas]}
+                    applicable_schemas = [additional_props, *branch_add_schemas_for_key]
+                    if len(applicable_schemas) > 1:
                         out_obj[key] = _validate_node(
-                            combined_add_schema,
+                            {"allOf": applicable_schemas},
                             raw_item_val,
                             path=prop_path,
                             depth=depth + 1,
@@ -1103,9 +1244,12 @@ def _validate_node(
                             active_payload_ids=active_payload_ids,
                             active_schema_ids=active_schema_ids,
                             issues=issues,
+                            _preserve_outer_keys=_preserve_outer_keys,
                         )
                     if _out_additional_keys is not None:
                         _out_additional_keys.add(key)
+                    if _out_additional_schemas_by_key is not None:
+                        _out_additional_schemas_by_key.setdefault(key, []).append(additional_props)
                     own_prop_count += 1
                 elif (
                     key in branch_additional_keys
@@ -1113,9 +1257,23 @@ def _validate_node(
                     or branch_allow_additional
                     or not (has_any_declared_props and strip_unknown)
                 ):
-                    if len(branch_additional_schemas) > 1 and key in branch_additional_keys and isinstance(raw_item_val, Mapping):
+                    if len(branch_add_schemas_for_key) > 1 and key in branch_additional_keys:
                         out_obj[key] = _validate_node(
-                            {"allOf": branch_additional_schemas},
+                            {"allOf": branch_add_schemas_for_key},
+                            raw_item_val,
+                            path=prop_path,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            coerce=coerce,
+                            strip_unknown=strip_unknown,
+                            active_payload_ids=active_payload_ids,
+                            active_schema_ids=active_schema_ids,
+                            issues=issues,
+                            _preserve_outer_keys=_preserve_outer_keys,
+                        )
+                    elif len(branch_add_schemas_for_key) == 1 and key in branch_additional_keys:
+                        out_obj[key] = _validate_node(
+                            branch_add_schemas_for_key[0],
                             raw_item_val,
                             path=prop_path,
                             depth=depth + 1,

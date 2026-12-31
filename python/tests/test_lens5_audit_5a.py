@@ -795,3 +795,220 @@ def test_schema_r02_nested_combinators_additional_props_cardinality_and_large_mu
 
     assert validate_json_schema({"type": "number", "multipleOf": 0.1}, 0.3)["ok"] is True
     assert validate_json_schema({"type": "number", "multipleOf": 0.5}, 1.2)["ok"] is False
+
+
+def test_async_session_scope_cancel_not_masked_by_close_failure() -> None:
+    events: list[str] = []
+
+    async def runner() -> None:
+        closing = asyncio.Event()
+
+        class FailingSlowCloseSession:
+            async def commit(self) -> None:
+                events.append("commit")
+
+            async def rollback(self) -> None:
+                events.append("rollback")
+
+            async def close(self) -> None:
+                events.append("close_start")
+                closing.set()
+                await asyncio.sleep(0.03)
+                events.append("close_raise")
+                raise RuntimeError("close failed")
+
+        async def work() -> None:
+            async with async_session_scope(lambda: FailingSlowCloseSession()):
+                pass
+
+        task = asyncio.create_task(work())
+        await closing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+        assert task.cancelled() is True
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == "close failed"
+
+    asyncio.run(runner())
+    assert events == ["commit", "close_start", "close_raise"]
+
+
+def test_schema_r03_array_mixed_additional_props_combinators_and_scalar_coercion() -> None:
+    # Astra P0 #1: array-valued additionalProperties across allOf preserve fields in both orders
+    arr_a = {
+        "additionalProperties": {
+            "type": "array",
+            "items": {"type": "object", "properties": {"a": {"type": "integer"}}},
+        }
+    }
+    arr_b = {
+        "additionalProperties": {
+            "type": "array",
+            "items": {"type": "object", "properties": {"b": {"type": "integer"}}},
+        }
+    }
+    for branches in ([arr_a, arr_b], [arr_b, arr_a]):
+        res = validate_json_schema(
+            {"type": "object", "allOf": branches},
+            {"cfg": [{"a": 1, "b": 2, "extra": 99}]},
+            strip_unknown=True,
+        )
+        assert res["ok"] is True
+        assert res["data"] == {"cfg": [{"a": 1, "b": 2}]}
+
+    # Astra P0 #2: mixed declared properties and schema-valued additionalProperties in both orders
+    decl_a = {
+        "properties": {"cfg": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+    }
+    add_b = {
+        "additionalProperties": {"type": "object", "properties": {"b": {"type": "integer"}}}
+    }
+    for branches in ([decl_a, add_b], [add_b, decl_a]):
+        res = validate_json_schema(
+            {"type": "object", "allOf": branches},
+            {"cfg": {"a": 1, "b": 2, "extra": 99}},
+            strip_unknown=True,
+        )
+        assert res["ok"] is True
+        assert res["data"] == {"cfg": {"a": 1, "b": 2}}
+
+    # Carbon P1 #1: outer properties.extra + combinator (allOf / anyOf / oneOf) additionalProperties
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        schema = {
+            "type": "object",
+            "properties": {
+                "extra": {
+                    "type": "object",
+                    "properties": {"y": {"type": "integer"}},
+                    "required": ["y"],
+                }
+            },
+            combinator: [
+                {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                    },
+                }
+            ],
+        }
+        res = validate_json_schema(schema, {"extra": {"x": "a", "y": 2}}, strip_unknown=True)
+        assert res["ok"] is True, f"failed for combinator={combinator}: {res}"
+        assert res["data"] == {"extra": {"x": "a", "y": 2}}
+
+        res_extra = validate_json_schema(
+            schema,
+            {"extra": {"x": "a", "y": 2, "z": 99}},
+            strip_unknown=True,
+        )
+        assert res_extra["ok"] is True
+        assert res_extra["data"] == {"extra": {"x": "a", "y": 2}}
+
+    # Carbon P1 #2: outer additionalProperties applies to keys declared only in subschema branches
+    outer_add_schema = {
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"],
+        },
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "extra": {
+                        "type": "object",
+                        "properties": {"y": {"type": "integer"}},
+                        "required": ["y"],
+                    }
+                },
+            }
+        ],
+    }
+    res_missing_x = validate_json_schema(
+        outer_add_schema,
+        {"extra": {"y": 2}},
+        strip_unknown=True,
+    )
+    assert res_missing_x["ok"] is False
+    codes_paths = {(i["code"], i["path"]) for i in res_missing_x["error"]["details"]["issues"]}
+    assert ("REQUIRED", "$.extra.x") in codes_paths
+
+    outer_add_coerce_schema = {
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "properties": {"x": {"type": "integer"}},
+            "required": ["x"],
+        },
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "meta": {
+                        "type": "object",
+                        "properties": {"y": {"type": "string"}},
+                        "required": ["y"],
+                    }
+                },
+            }
+        ],
+    }
+    res_coerced = validate_json_schema(
+        outer_add_coerce_schema,
+        {"meta": {"x": "42", "y": "ok", "drop": True}},
+        coerce=True,
+        strip_unknown=True,
+    )
+    assert res_coerced["ok"] is True
+    assert res_coerced["data"] == {"meta": {"x": 42, "y": "ok"}}
+
+    # Per-key scoping: branch additionalProperties must not apply to keys declared in the same branch
+    scoped_schema = {
+        "type": "object",
+        "allOf": [
+            {"properties": {"cfg": {"type": "object", "properties": {"a": {"type": "integer"}}}}},
+            {
+                "properties": {"cfg": {"type": "object", "properties": {"b": {"type": "integer"}}}},
+                "additionalProperties": {"type": "string"},
+            },
+        ],
+    }
+    res_scoped = validate_json_schema(scoped_schema, {"cfg": {"a": 1, "b": 2}}, strip_unknown=True)
+    assert res_scoped["ok"] is True
+    assert res_scoped["data"] == {"cfg": {"a": 1, "b": 2}}
+
+    # Astra P1 #4: unchanged additionalProperties: {} must not overwrite coerced scalar in either order
+    q_int = {"properties": {"q": {"type": "integer"}}}
+    add_empty = {"additionalProperties": {}}
+    for branches in ([q_int, add_empty], [add_empty, q_int]):
+        res_q = validate_json_schema(
+            {"allOf": branches},
+            {"q": "12"},
+            coerce=True,
+        )
+        assert res_q["ok"] is True
+        assert res_q["data"] == {"q": 12}
+        assert type(res_q["data"]["q"]) is int
+
+    # Coerced scalar is still validated against numeric constraints from other branches in either order
+    add_min = {"additionalProperties": {"minimum": 20}}
+    for branches in ([q_int, add_min], [add_min, q_int]):
+        res_q_fail = validate_json_schema(
+            {"allOf": branches},
+            {"q": "12"},
+            coerce=True,
+        )
+        assert res_q_fail["ok"] is False
+        assert any(i["code"] == "MINIMUM" for i in res_q_fail["error"]["details"]["issues"])
+
+    # Coercing integer vs number prefers exact int in either order
+    q_num = {"additionalProperties": {"type": "number"}}
+    for branches in ([q_int, q_num], [q_num, q_int]):
+        res_qn = validate_json_schema({"allOf": branches}, {"q": "12"}, coerce=True)
+        assert res_qn["ok"] is True
+        assert res_qn["data"] == {"q": 12}
+        assert type(res_qn["data"]["q"]) is int

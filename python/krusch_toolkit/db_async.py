@@ -901,10 +901,17 @@ async def _maybe_await(value: Any, *, shielded: bool = False) -> Any:
                 cancelled_exc = exc
                 if fut.done():
                     break
-        result = fut.result() if not fut.cancelled() else None
+            except BaseException:
+                if fut.done():
+                    break
+                raise
         if cancelled_exc is not None:
+            if not fut.cancelled():
+                cleanup_exc = fut.exception()
+                if cleanup_exc is not None:
+                    raise cancelled_exc from cleanup_exc
             raise cancelled_exc
-        return result
+        return fut.result() if not fut.cancelled() else None
     return await value
 
 
