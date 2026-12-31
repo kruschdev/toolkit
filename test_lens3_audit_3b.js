@@ -982,3 +982,48 @@ test('R06 P1-03 vld-scaling: self-deleting and self-replacing indexed array gett
         assert.equal(restored.paramMap.get(restored.urls[0].searchParams), 'meta-one', `mode=${mode}`);
     }
 });
+
+test('R07 P0-03 & P1-01 vld-scaling: default signature preserves private-field toJSON receiver and self-truncating getter cache', async () => {
+    class Sample {
+        #v = 42;
+        toJSON() {
+            return this.#v;
+        }
+    }
+
+    for (const pattern of [VLD_PATTERNS.SEQUENCE, VLD_PATTERNS.CYCLE]) {
+        const engine = createVldScalingEngine();
+        const res = await engine.executeVldPipeline(
+            { record: new Sample() },
+            [(s) => s],
+            { pattern, vldFactor: 1 }
+        );
+        assert.equal(res.passHistory[0].stateSignature, '{"record":42}', `private-field toJSON pattern=${pattern}`);
+    }
+
+    const engine = createVldScalingEngine();
+    let getterCalls = 0;
+    const idx = [];
+    Object.defineProperty(idx, 0, {
+        configurable: true,
+        enumerable: true,
+        get() {
+            getterCalls += 1;
+            this.length = 0;
+            return 'first';
+        }
+    });
+    const res = await engine.executeVldPipeline(
+        { idx },
+        [(s) => s],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            scoreFn: (_s, pass) => (pass === 1 ? 1.0 : (pass === 2 ? 0.5 : 0.1)),
+            regressionTolerance: 0.05
+        }
+    );
+    assert.equal(getterCalls, 1);
+    assert.equal(res.passHistory[0].stateSignature, '{"idx":["first"]}');
+    assert.deepEqual(res.finalState.idx, ['first']);
+});

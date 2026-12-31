@@ -4369,10 +4369,23 @@ export function createGroundedHarnessLoop(options = {}) {
         const removeEntryFromAmbiguousGroups = (queueKey, execId) => {
             if (!queueKey || !execId) return;
             const groups = ambiguousCompletedByGroup.get(queueKey);
-            if (!groups) return;
-            for (const group of groups.values()) {
+            if (!Array.isArray(groups)) return;
+            for (const group of groups) {
                 group.candidateIds.delete(execId);
             }
+        };
+        const setsEqual = (a, b) => {
+            if (a.size !== b.size) return false;
+            for (const item of a) {
+                if (!b.has(item)) return false;
+            }
+            return true;
+        };
+        const isSubsetOf = (sub, sup) => {
+            for (const item of sub) {
+                if (!sup.has(item)) return false;
+            }
+            return true;
         };
         const retireAmbiguousQueueIfExhausted = (queueKey, q) => {
             if (!Array.isArray(q) || q.length === 0) {
@@ -4381,75 +4394,63 @@ export function createGroundedHarnessLoop(options = {}) {
                 return true;
             }
             const groups = ambiguousCompletedByGroup.get(queueKey);
-            if (!groups || groups.size === 0) return false;
+            if (!Array.isArray(groups) || groups.length === 0) return false;
             const retiredIds = new Set();
             const retiredDigestKeys = new Set();
             const removeIdsFromGroups = (ids) => {
                 if (!ids || ids.size === 0) return;
-                for (const grp of groups.values()) {
+                for (const grp of groups) {
                     for (const id of ids) grp.candidateIds.delete(id);
                 }
             };
             let changed = true;
             while (changed) {
                 changed = false;
-                for (const [digestKey, group] of Array.from(groups.entries())) {
-                    if (!group || group.candidateIds.size === 0) {
-                        groups.delete(digestKey);
-                        changed = true;
-                        continue;
-                    }
-                    if (group.completedCount >= group.candidateIds.size) {
-                        const newlyRetired = new Set();
-                        for (const id of group.candidateIds) {
-                            if (!retiredIds.has(id)) {
-                                retiredIds.add(id);
-                                newlyRetired.add(id);
-                            }
-                        }
-                        if (digestKey) retiredDigestKeys.add(digestKey);
-                        groups.delete(digestKey);
-                        removeIdsFromGroups(newlyRetired);
+                for (let i = groups.length - 1; i >= 0; i -= 1) {
+                    const group = groups[i];
+                    if (!group || group.candidateIds.size === 0 || group.completedCount <= 0) {
+                        groups.splice(i, 1);
                         changed = true;
                     }
                 }
-                const wholeGroup = groups.get('');
-                if (wholeGroup && wholeGroup.candidateIds.size > 0) {
-                    let coveredCompleted = wholeGroup.completedCount;
-                    const coveredGroups = [''];
-                    for (const [digestKey, group] of groups.entries()) {
-                        if (!digestKey || !group || group.candidateIds.size === 0) continue;
-                        let isSubset = true;
-                        for (const id of group.candidateIds) {
-                            if (!wholeGroup.candidateIds.has(id)) {
-                                isSubset = false;
-                                break;
-                            }
-                        }
-                        if (isSubset) {
-                            coveredCompleted += group.completedCount;
-                            coveredGroups.push(digestKey);
+                for (let i = 0; i < groups.length; i += 1) {
+                    const target = groups[i];
+                    if (!target || target.candidateIds.size === 0) continue;
+                    let coveredCompleted = 0;
+                    const coveredIndices = [];
+                    for (let j = 0; j < groups.length; j += 1) {
+                        const grp = groups[j];
+                        if (!grp || grp.candidateIds.size === 0 || grp.completedCount <= 0) continue;
+                        if (isSubsetOf(grp.candidateIds, target.candidateIds)) {
+                            coveredCompleted += grp.completedCount;
+                            coveredIndices.push(j);
                         }
                     }
-                    if (coveredCompleted >= wholeGroup.candidateIds.size) {
+                    if (coveredCompleted >= target.candidateIds.size) {
                         const newlyRetired = new Set();
-                        for (const id of wholeGroup.candidateIds) {
+                        for (const id of target.candidateIds) {
                             if (!retiredIds.has(id)) {
                                 retiredIds.add(id);
                                 newlyRetired.add(id);
                             }
                         }
-                        for (const key of coveredGroups) {
-                            if (key) retiredDigestKeys.add(key);
-                            groups.delete(key);
+                        for (let k = coveredIndices.length - 1; k >= 0; k -= 1) {
+                            const removed = groups[coveredIndices[k]];
+                            if (removed?.digestKey) retiredDigestKeys.add(removed.digestKey);
+                            groups.splice(coveredIndices[k], 1);
                         }
                         removeIdsFromGroups(newlyRetired);
                         changed = true;
+                        break;
                     }
                 }
             }
             if (retiredIds.size > 0) {
                 for (const id of retiredIds) {
+                    const retiredMeta = pendingExecutions.get(id);
+                    if (retiredMeta?.currentDigest) {
+                        retiredDigestKeys.add(retiredMeta.currentDigest);
+                    }
                     pendingExecutions.delete(id);
                 }
                 for (let i = q.length - 1; i >= 0; i -= 1) {
@@ -4466,7 +4467,7 @@ export function createGroundedHarnessLoop(options = {}) {
                     markDigestRetired(queueKey, digestKey);
                 }
             }
-            if (groups.size === 0) {
+            if (groups.length === 0) {
                 ambiguousCompletedByGroup.delete(queueKey);
             }
             return false;
@@ -4594,22 +4595,26 @@ export function createGroundedHarnessLoop(options = {}) {
                     ambiguousQueueMutating = q.some((m) => m?.isMutating);
                     ambiguousQueueTargetPath = q[0]?.targetPath ?? '';
                     const groupDigestKey = matchingByDigest.length > 1 ? cleanExplicitOutcomeDigest : '';
+                    const candidateIdSet = new Set(
+                        (groupDigestKey ? matchingByDigest : q)
+                            .map((entry) => entry?.executionId)
+                            .filter(Boolean)
+                    );
                     let groups = ambiguousCompletedByGroup.get(sig);
-                    if (!groups) {
-                        groups = new Map();
+                    if (!Array.isArray(groups)) {
+                        groups = [];
                         ambiguousCompletedByGroup.set(sig, groups);
                     }
-                    let group = groups.get(groupDigestKey);
+                    let group = groups.find(
+                        (g) => g.digestKey === groupDigestKey && setsEqual(g.candidateIds, candidateIdSet)
+                    );
                     if (!group) {
-                        const candidateEntries = groupDigestKey ? matchingByDigest : q;
                         group = {
                             digestKey: groupDigestKey,
-                            candidateIds: new Set(
-                                candidateEntries.map((entry) => entry?.executionId).filter(Boolean)
-                            ),
+                            candidateIds: candidateIdSet,
                             completedCount: 0
                         };
-                        groups.set(groupDigestKey, group);
+                        groups.push(group);
                     }
                     group.completedCount += 1;
                     retireAmbiguousQueueIfExhausted(sig, q);

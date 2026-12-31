@@ -607,7 +607,7 @@ export function createVldScalingEngine(config = {}) {
                 return val;
             };
 
-            const preRegisterUrls = (node, seen, visited = new WeakSet(), propCache = new WeakMap()) => {
+            const preRegisterUrls = (node, seen, visited = new WeakSet(), propCache = new WeakMap(), arrayLengths = new WeakMap()) => {
                 if (node === null || typeof node !== 'object') return;
                 if (visited.has(node)) return;
                 visited.add(node);
@@ -639,30 +639,32 @@ export function createVldScalingEngine(config = {}) {
                 }
                 if (node instanceof Map) {
                     for (const [k, v] of node.entries()) {
-                        preRegisterUrls(k, seen, visited, propCache);
-                        preRegisterUrls(v, seen, visited, propCache);
+                        preRegisterUrls(k, seen, visited, propCache, arrayLengths);
+                        preRegisterUrls(v, seen, visited, propCache, arrayLengths);
                     }
                     return;
                 }
                 if (node instanceof Set) {
                     for (const v of node.values()) {
-                        preRegisterUrls(v, seen, visited, propCache);
+                        preRegisterUrls(v, seen, visited, propCache, arrayLengths);
                     }
                     return;
                 }
                 if (Array.isArray(node)) {
+                    const origLength = node.length;
+                    if (!arrayLengths.has(node)) arrayLengths.set(node, origLength);
                     const cachedMap = propCache?.get(node);
-                    for (let i = 0; i < node.length; i += 1) {
+                    for (let i = 0; i < origLength; i += 1) {
                         if (cachedMap && cachedMap.has(i)) {
-                            preRegisterUrls(cachedMap.get(i), seen, visited, propCache);
+                            preRegisterUrls(cachedMap.get(i), seen, visited, propCache, arrayLengths);
                             continue;
                         }
                         const desc = Object.getOwnPropertyDescriptor(node, i);
                         if (!desc) continue;
                         if ('value' in desc) {
-                            preRegisterUrls(desc.value, seen, visited, propCache);
+                            preRegisterUrls(desc.value, seen, visited, propCache, arrayLengths);
                         } else if ('get' in desc && typeof desc.get === 'function') {
-                            preRegisterUrls(readCachedOwnProp(node, i, propCache), seen, visited, propCache);
+                            preRegisterUrls(readCachedOwnProp(node, i, propCache), seen, visited, propCache, arrayLengths);
                         }
                     }
                     return;
@@ -670,23 +672,22 @@ export function createVldScalingEngine(config = {}) {
                 for (const key of Reflect.ownKeys(node)) {
                     const desc = Object.getOwnPropertyDescriptor(node, key);
                     if (desc && 'value' in desc) {
-                        preRegisterUrls(desc.value, seen, visited, propCache);
+                        preRegisterUrls(desc.value, seen, visited, propCache, arrayLengths);
                     }
                 }
             };
 
-            const cloneCheckpointState = (value, seen, propCache) => {
+            const cloneCheckpointState = (value, seen, propCache, arrayLengths) => {
                 if (!seen) {
                     seen = new WeakMap();
                     propCache = new WeakMap();
-                    if (typeof URL !== 'undefined') {
-                        preRegisterUrls(value, seen, new WeakSet(), propCache);
-                    }
+                    arrayLengths = new WeakMap();
+                    preRegisterUrls(value, seen, new WeakSet(), propCache, arrayLengths);
                 }
                 if (value === null || typeof value !== 'object') return value;
                 if (seen.has(value)) return seen.get(value);
                 if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache);
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache, arrayLengths);
                     const bufCopy = Buffer.from(clonedBuf, value.byteOffset, value.byteLength);
                     seen.set(value, bufCopy);
                     return bufCopy;
@@ -713,7 +714,7 @@ export function createVldScalingEngine(config = {}) {
                     return sabCopy;
                 }
                 if (ArrayBuffer.isView(value)) {
-                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache);
+                    const clonedBuf = cloneCheckpointState(value.buffer, seen, propCache, arrayLengths);
                     const viewCopy = value instanceof DataView
                         ? new DataView(clonedBuf, value.byteOffset, value.byteLength)
                         : new value.constructor(clonedBuf, value.byteOffset, value.byteLength / value.BYTES_PER_ELEMENT);
@@ -756,7 +757,10 @@ export function createVldScalingEngine(config = {}) {
                     const mapCopy = new Map();
                     seen.set(value, mapCopy);
                     for (const [k, v] of value.entries()) {
-                        mapCopy.set(cloneCheckpointState(k, seen, propCache), cloneCheckpointState(v, seen, propCache));
+                        mapCopy.set(
+                            cloneCheckpointState(k, seen, propCache, arrayLengths),
+                            cloneCheckpointState(v, seen, propCache, arrayLengths)
+                        );
                     }
                     return mapCopy;
                 }
@@ -764,26 +768,27 @@ export function createVldScalingEngine(config = {}) {
                     const setCopy = new Set();
                     seen.set(value, setCopy);
                     for (const v of value.values()) {
-                        setCopy.add(cloneCheckpointState(v, seen, propCache));
+                        setCopy.add(cloneCheckpointState(v, seen, propCache, arrayLengths));
                     }
                     return setCopy;
                 }
                 if (Array.isArray(value)) {
-                    const arrCopy = new Array(value.length);
+                    const origLength = arrayLengths?.has(value) ? arrayLengths.get(value) : value.length;
+                    const arrCopy = new Array(origLength);
                     seen.set(value, arrCopy);
                     const cachedMap = propCache?.get(value);
-                    for (let i = 0; i < value.length; i += 1) {
+                    for (let i = 0; i < origLength; i += 1) {
                         if (cachedMap && cachedMap.has(i)) {
-                            arrCopy[i] = cloneCheckpointState(cachedMap.get(i), seen, propCache);
+                            arrCopy[i] = cloneCheckpointState(cachedMap.get(i), seen, propCache, arrayLengths);
                             continue;
                         }
                         const desc = Object.getOwnPropertyDescriptor(value, i);
                         if (!desc) continue;
                         if ('value' in desc) {
-                            arrCopy[i] = cloneCheckpointState(desc.value, seen, propCache);
+                            arrCopy[i] = cloneCheckpointState(desc.value, seen, propCache, arrayLengths);
                         } else if ('get' in desc && typeof desc.get === 'function') {
                             const elem = propCache ? readCachedOwnProp(value, i, propCache) : value[i];
-                            arrCopy[i] = cloneCheckpointState(elem, seen, propCache);
+                            arrCopy[i] = cloneCheckpointState(elem, seen, propCache, arrayLengths);
                         } else {
                             arrCopy[i] = undefined;
                         }
@@ -799,13 +804,92 @@ export function createVldScalingEngine(config = {}) {
                     if ('value' in desc) {
                         Object.defineProperty(objCopy, key, {
                             ...desc,
-                            value: cloneCheckpointState(desc.value, seen, propCache)
+                            value: cloneCheckpointState(desc.value, seen, propCache, arrayLengths)
                         });
                     } else {
                         Object.defineProperty(objCopy, key, desc);
                     }
                 }
                 return objCopy;
+            };
+
+            const buildSignatureView = (value, seen, propCache, arrayLengths, viewCache = new WeakMap()) => {
+                if (value === null || typeof value !== 'object') return value;
+                if (viewCache.has(value)) return viewCache.get(value);
+                if (
+                    (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) ||
+                    value instanceof Date ||
+                    value instanceof RegExp ||
+                    value instanceof ArrayBuffer ||
+                    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
+                    ArrayBuffer.isView(value) ||
+                    (typeof URL !== 'undefined' && value instanceof URL) ||
+                    (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) ||
+                    value instanceof String ||
+                    value instanceof Number ||
+                    value instanceof Boolean ||
+                    value instanceof Map ||
+                    value instanceof Set
+                ) {
+                    return seen.has(value) ? seen.get(value) : value;
+                }
+                const objTag = Object.prototype.toString.call(value);
+                if (objTag === '[object BigInt]' || objTag === '[object Symbol]') {
+                    return seen.has(value) ? seen.get(value) : value;
+                }
+                if (typeof value.toJSON === 'function') {
+                    // Preserve original receiver so custom toJSON() methods can access private fields (#v).
+                    return value;
+                }
+                if (Array.isArray(value)) {
+                    const origLength = arrayLengths?.has(value) ? arrayLengths.get(value) : value.length;
+                    const arrView = new Array(origLength);
+                    viewCache.set(value, arrView);
+                    const cachedMap = propCache?.get(value);
+                    for (let i = 0; i < origLength; i += 1) {
+                        if (cachedMap && cachedMap.has(i)) {
+                            arrView[i] = buildSignatureView(cachedMap.get(i), seen, propCache, arrayLengths, viewCache);
+                            continue;
+                        }
+                        const desc = Object.getOwnPropertyDescriptor(value, i);
+                        if (!desc) continue;
+                        if ('value' in desc) {
+                            arrView[i] = buildSignatureView(desc.value, seen, propCache, arrayLengths, viewCache);
+                        } else if ('get' in desc && typeof desc.get === 'function') {
+                            arrView[i] = buildSignatureView(readCachedOwnProp(value, i, propCache), seen, propCache, arrayLengths, viewCache);
+                        }
+                    }
+                    return arrView;
+                }
+                const proto = Object.getPrototypeOf(value);
+                const objView = proto === null ? Object.create(null) : Object.create(proto);
+                viewCache.set(value, objView);
+                for (const key of Reflect.ownKeys(value)) {
+                    const desc = Object.getOwnPropertyDescriptor(value, key);
+                    if (!desc) continue;
+                    if ('value' in desc) {
+                        Object.defineProperty(objView, key, {
+                            ...desc,
+                            value: buildSignatureView(desc.value, seen, propCache, arrayLengths, viewCache)
+                        });
+                    } else {
+                        Object.defineProperty(objView, key, desc);
+                    }
+                }
+                return objView;
+            };
+
+            const snapshotAndSign = (state) => {
+                const seen = new WeakMap();
+                const propCache = new WeakMap();
+                const arrayLengths = new WeakMap();
+                preRegisterUrls(state, seen, new WeakSet(), propCache, arrayLengths);
+                const stateSnapshot = cloneCheckpointState(state, seen, propCache, arrayLengths);
+                const sigInput = hasCustomSignatureFn
+                    ? state
+                    : buildSignatureView(state, seen, propCache, arrayLengths);
+                const stateSignature = signatureFn(sigInput);
+                return { stateSnapshot, stateSignature };
             };
 
             if (compiled.pattern === VLD_PATTERNS.SEQUENCE) {
@@ -817,8 +901,7 @@ export function createVldScalingEngine(config = {}) {
                 }
 
                 const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, 1) : undefined;
-                const stateSnapshot = cloneCheckpointState(currentState);
-                const stateSignature = signatureFn(hasCustomSignatureFn ? currentState : stateSnapshot);
+                const { stateSnapshot, stateSignature } = snapshotAndSign(currentState);
                 passHistory.push({
                     passNumber: 1,
                     vldFactor: compiled.vldFactor,
@@ -840,8 +923,7 @@ export function createVldScalingEngine(config = {}) {
                     }
 
                     const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, pass) : undefined;
-                    const stateSnapshot = cloneCheckpointState(currentState);
-                    const stateSignature = signatureFn(hasCustomSignatureFn ? currentState : stateSnapshot);
+                    const { stateSnapshot, stateSignature } = snapshotAndSign(currentState);
 
                     passHistory.push({
                         passNumber: pass,
