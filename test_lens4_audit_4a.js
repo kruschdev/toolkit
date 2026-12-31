@@ -2083,6 +2083,21 @@ test('R08 blast-radius: regex prefix guards for export default, if(), property r
         assert.equal(syms['prop_ret.js'].exports.includes('default'), true);
         assert.equal(syms['upd_op.js'].hasDefaultExport, true);
         assert.equal(syms['upd_op.js'].exports.includes('default'), true);
+
+        // R09 Carbon P1s: nested parens inside control header & bare await (x) / 2
+        fs.writeFileSync(
+            path.join(tmp, 'nested_if.js'),
+            'if ((a) / 2) {} export default function real(){}; const y = 1 / 2;\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 'await_div.js'),
+            'async function g(){ await (x) / 2; } export default function real(){}; const y = 1 / 2;\n',
+            'utf8'
+        );
+        const g2 = extractRepoAstGraph(tmp);
+        assert.equal(g2.symbolsByFile['nested_if.js'].hasDefaultExport, true);
+        assert.equal(g2.symbolsByFile['await_div.js'].hasDefaultExport, true);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -170,6 +170,7 @@ function stripCommentsPreservingStrings(source) {
     let prevSigChar = '';
     let wordBuf = '';
     let prevWordBuf = '';
+    let prevPrevWordBuf = '';
     let wordEnded = false;
     let pendingPropAccess = false;
     let prevWordWasProp = false;
@@ -179,7 +180,10 @@ function stripCommentsPreservingStrings(source) {
     const noteChar = (c) => {
         if (/[A-Za-z0-9_$]/.test(c)) {
             if (wordEnded || !wordBuf) {
-                if (wordBuf) prevWordBuf = wordBuf;
+                if (wordBuf) {
+                    prevPrevWordBuf = prevWordBuf;
+                    prevWordBuf = wordBuf;
+                }
                 wordBuf = '';
                 wordEnded = false;
                 prevWordWasProp = pendingPropAccess;
@@ -193,15 +197,22 @@ function stripCommentsPreservingStrings(source) {
             wordEnded = true;
         } else {
             if (wordBuf) {
+                prevPrevWordBuf = prevWordBuf;
                 prevWordBuf = wordBuf;
                 wordBuf = '';
+            } else {
+                prevPrevWordBuf = '';
+                prevWordBuf = '';
             }
             wordEnded = false;
             if (c === '(') {
                 const isControl =
                     !prevWordWasProp &&
-                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) || prevWordBuf === 'await');
+                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) ||
+                        (prevWordBuf === 'await' && prevPrevWordBuf === 'for'));
                 parenControlStack.push(isControl);
+                prevPrevWordBuf = '';
+                prevWordBuf = '';
                 lastCloseWasControlParen = false;
             } else if (c === ')') {
                 lastCloseWasControlParen = parenControlStack.length > 0 ? parenControlStack.pop() : false;
@@ -389,6 +400,7 @@ function maskStringAndTemplateBodies(source) {
     let prevSigChar = '';
     let wordBuf = '';
     let prevWordBuf = '';
+    let prevPrevWordBuf = '';
     let wordEnded = false;
     let pendingPropAccess = false;
     let prevWordWasProp = false;
@@ -398,7 +410,10 @@ function maskStringAndTemplateBodies(source) {
     const noteChar = (c) => {
         if (/[A-Za-z0-9_$]/.test(c)) {
             if (wordEnded || !wordBuf) {
-                if (wordBuf) prevWordBuf = wordBuf;
+                if (wordBuf) {
+                    prevPrevWordBuf = prevWordBuf;
+                    prevWordBuf = wordBuf;
+                }
                 wordBuf = '';
                 wordEnded = false;
                 prevWordWasProp = pendingPropAccess;
@@ -412,15 +427,22 @@ function maskStringAndTemplateBodies(source) {
             wordEnded = true;
         } else {
             if (wordBuf) {
+                prevPrevWordBuf = prevWordBuf;
                 prevWordBuf = wordBuf;
                 wordBuf = '';
+            } else {
+                prevPrevWordBuf = '';
+                prevWordBuf = '';
             }
             wordEnded = false;
             if (c === '(') {
                 const isControl =
                     !prevWordWasProp &&
-                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) || prevWordBuf === 'await');
+                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) ||
+                        (prevWordBuf === 'await' && prevPrevWordBuf === 'for'));
                 parenControlStack.push(isControl);
+                prevPrevWordBuf = '';
+                prevWordBuf = '';
                 lastCloseWasControlParen = false;
             } else if (c === ')') {
                 lastCloseWasControlParen = parenControlStack.length > 0 ? parenControlStack.pop() : false;
