@@ -331,6 +331,11 @@ test('R06 parseAIJson preserves reopened inline-fence JSON strings and skips exa
     const quotedCloseThink = '<think>Use the literal "</think>" for closing. {"draft":1}</think>\n[1,2]';
     assert.deepEqual(parseAIJson(quotedCloseThink, { allowPartial: false }), [1, 2]);
     assert.deepEqual(parseAIJson(quotedCloseThink, { allowPartial: true }), [1, 2]);
+
+    // R07 Astra P1: Quoted "</think>" fallback must ignore closing tags inside subsequent JSON strings
+    const trailingJsonCloseThink = '<think>{"draft":1} say "hi"</think>"Final answer" {"a":"x","b":"</think>"}';
+    assert.deepEqual(parseAIJson(trailingJsonCloseThink, { allowPartial: false }), { a: 'x', b: '</think>' });
+    assert.deepEqual(parseAIJson(trailingJsonCloseThink, { allowPartial: true }), { a: 'x', b: '</think>' });
 });
 
 // ============================================================================

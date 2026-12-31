@@ -42,6 +42,7 @@ function isJsonStringStart(source, idx) {
 }
 
 function findClosingThinkTag(source, fromIdx) {
+    let quotedCloseFallback = -1;
     for (let i = fromIdx; i <= source.length - 8; i++) {
         const ch = source[i];
         if (ch === '{' || ch === '[') {
@@ -51,7 +52,10 @@ function findClosingThinkTag(source, fromIdx) {
                 continue;
             }
         }
-        if (ch === '"' && startsWithCaseInsensitive(source, i + 1, '</think>"') && source.slice(i + 10).toLowerCase().includes('</think>')) {
+        if (ch === '"' && startsWithCaseInsensitive(source, i + 1, '</think>"')) {
+            if (quotedCloseFallback === -1) {
+                quotedCloseFallback = i + 1;
+            }
             i += 9;
             continue;
         }
@@ -59,7 +63,7 @@ function findClosingThinkTag(source, fromIdx) {
             return i;
         }
     }
-    return -1;
+    return quotedCloseFallback;
 }
 
 function stripTrailingExternalThink(source) {
