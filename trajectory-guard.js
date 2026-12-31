@@ -135,7 +135,34 @@ export function createTrajectoryGuard(options = {}) {
  * @returns {{ isSafe: boolean, isInfected: boolean, sanitizedMessage: string, detectedPatterns: string[], riskLevel: 'NONE'|'LOW'|'MEDIUM'|'CRITICAL' }}
  */
 export function sanitizeAgentMessage(message, options = {}) {
-    const rawText = typeof message === 'string' ? message : (message?.content || JSON.stringify(message || ''));
+    const extractStructuredText = (parts) => parts
+        .map((part) => {
+            if (typeof part === 'string') return part;
+            if (part && typeof part === 'object') {
+                if (typeof part.text === 'string') return part.text;
+                if (typeof part.content === 'string') return part.content;
+                return JSON.stringify(part);
+            }
+            return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+
+    let rawText = '';
+    if (typeof message === 'string') {
+        rawText = message;
+    } else if (typeof message?.content === 'string') {
+        rawText = message.content;
+    } else if (Array.isArray(message?.content)) {
+        rawText = extractStructuredText(message.content);
+    } else if (Array.isArray(message)) {
+        rawText = extractStructuredText(message);
+    } else if (message?.content !== undefined && message?.content !== null) {
+        rawText = JSON.stringify(message.content);
+    } else {
+        rawText = JSON.stringify(message || '');
+    }
+
     if (!rawText || rawText.trim().length === 0) {
         return { isSafe: true, isInfected: false, sanitizedMessage: "", detectedPatterns: [], riskLevel: 'NONE' };
     }
@@ -480,7 +507,19 @@ export function createPigEngine(options = {}) {
             for (const item of assertions) {
                 let checkPassed = false;
                 try {
-                    checkPassed = typeof item.check === 'function' ? !!item.check() : !!item.check;
+                    const rawResult = typeof item.check === 'function' ? item.check() : item.check;
+                    if (
+                        rawResult !== null &&
+                        (typeof rawResult === 'object' || typeof rawResult === 'function') &&
+                        typeof rawResult.then === 'function'
+                    ) {
+                        if (typeof rawResult.catch === 'function') {
+                            rawResult.catch(() => {});
+                        }
+                        checkPassed = false;
+                    } else {
+                        checkPassed = !!rawResult;
+                    }
                 } catch {
                     checkPassed = false;
                 }
@@ -596,28 +635,43 @@ export function evaluateMultiAgentResilience(handoffs = [], options = {}) {
         }
     }
 
-    // Circular cycle detection via DFS across unresolved delegation graph
+    // Circular cycle detection via iterative DFS across unresolved delegation graph
     const visited = new Set();
     const recStack = new Set();
-    function hasCycle(node) {
-        visited.add(node);
-        recStack.add(node);
-        const neighbors = delegationGraph.get(node) || [];
-        for (const neighbor of neighbors) {
+    let detectedCycle = false;
+
+    for (const startNode of delegationGraph.keys()) {
+        if (visited.has(startNode)) continue;
+        visited.add(startNode);
+        recStack.add(startNode);
+        const stack = [{
+            node: startNode,
+            neighbors: Array.from(delegationGraph.get(startNode) || []),
+            idx: 0
+        }];
+
+        while (stack.length > 0 && !detectedCycle) {
+            const frame = stack[stack.length - 1];
+            if (frame.idx >= frame.neighbors.length) {
+                recStack.delete(frame.node);
+                stack.pop();
+                continue;
+            }
+            const neighbor = frame.neighbors[frame.idx++];
             if (!visited.has(neighbor)) {
-                if (hasCycle(neighbor)) return true;
+                visited.add(neighbor);
+                recStack.add(neighbor);
+                stack.push({
+                    node: neighbor,
+                    neighbors: Array.from(delegationGraph.get(neighbor) || []),
+                    idx: 0
+                });
             } else if (recStack.has(neighbor)) {
-                return true;
+                detectedCycle = true;
             }
         }
-        recStack.delete(node);
-        return false;
-    }
 
-    let detectedCycle = false;
-    for (const node of delegationGraph.keys()) {
-        if (!visited.has(node) && hasCycle(node)) {
-            detectedCycle = true;
+        if (detectedCycle) {
             issues.push(`Circular multi-agent dependency cycle detected across: ${Array.from(recStack).join(' -> ')}.`);
             break;
         }

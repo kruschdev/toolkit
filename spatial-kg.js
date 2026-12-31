@@ -39,7 +39,7 @@ export class InfrastructureEdge {
    * @param {object} [params.visualEvidence] - Video grounding proof
    */
   constructor({ sourceId, targetId, relation, properties = {}, visualEvidence = null }) {
-    this.id = `edge-${sourceId}-${relation}-${targetId}`;
+    this.id = `edge-${JSON.stringify([sourceId, relation, targetId])}`;
     this.sourceId = sourceId;
     this.targetId = targetId;
     this.relation = relation;
@@ -97,14 +97,18 @@ export class SpatialKnowledgeGraph {
 
     this.edges.set(edge.id, edge);
 
-    // Update forward adjacency
+    // Update forward adjacency without duplicating existing edge IDs
     const outEdges = this.adjacency.get(edge.sourceId) || [];
-    outEdges.push({ edgeId: edge.id, targetId: edge.targetId, relation: edge.relation });
+    if (!outEdges.some(e => e.edgeId === edge.id)) {
+      outEdges.push({ edgeId: edge.id, targetId: edge.targetId, relation: edge.relation });
+    }
     this.adjacency.set(edge.sourceId, outEdges);
 
-    // Update reverse adjacency
+    // Update reverse adjacency without duplicating existing edge IDs
     const inEdges = this.reverseAdjacency.get(edge.targetId) || [];
-    inEdges.push({ edgeId: edge.id, sourceId: edge.sourceId, relation: edge.relation });
+    if (!inEdges.some(e => e.edgeId === edge.id)) {
+      inEdges.push({ edgeId: edge.id, sourceId: edge.sourceId, relation: edge.relation });
+    }
     this.reverseAdjacency.set(edge.targetId, inEdges);
 
     return edge;

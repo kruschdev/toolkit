@@ -741,7 +741,7 @@ export function buildGeminiInteractionsTools(tools = [], options = {}) {
         const isStepEnvelope = Boolean(
             callStepOrArgs &&
             typeof callStepOrArgs === 'object' &&
-            ('arguments' in callStepOrArgs || 'call_id' in callStepOrArgs || callStepOrArgs.type === 'function_call')
+            ('arguments' in callStepOrArgs || 'args' in callStepOrArgs || 'call_id' in callStepOrArgs || callStepOrArgs.type === 'function_call')
         );
         const callId = String(callStepOrArgs?.id ?? callStepOrArgs?.call_id ?? callStepOrArgs?.callId ?? 'tsc_client_1');
         const callName = String(callStepOrArgs?.name ?? clientSearchName).trim() || clientSearchName;
@@ -756,7 +756,7 @@ export function buildGeminiInteractionsTools(tools = [], options = {}) {
             ? Math.floor(safeArgs.limit)
             : searchTopK;
 
-        const searchPoolLimit = requestedNamespace ? Math.max(limit * 4, safeTools.length) : limit * 2;
+        const searchPoolLimit = safeTools.length;
         const searchOut = bm25Bridge.search(query, searchPoolLimit);
         const candidates = Array.isArray(searchOut?.data?.matches) ? searchOut.data.matches : [];
 
@@ -966,11 +966,58 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     );
     const forceFnCallSignature = safeOpts.requireFunctionCallSignature === true;
 
+    const clientSearchName = typeof safeOpts.clientSearchName === 'string' && safeOpts.clientSearchName.trim()
+        ? safeOpts.clientSearchName.trim()
+        : 'search_tool_registry';
+    const clientSearchNames = new Set(
+        [
+            clientSearchName,
+            ...(Array.isArray(safeOpts.clientSearchNames) ? safeOpts.clientSearchNames : [])
+        ]
+            .map((name) => String(name ?? '').trim())
+            .filter(Boolean)
+    );
+
     const defects = [];
     const loadedSet = new Set();
+    const loadedMcpSet = new Set();
     const seenSearchCallIds = new Set();
     const pendingSearchCalls = new Map();
+    const seenClientSearchCallIds = new Set();
+    const pendingClientSearchCalls = new Map();
     let seenThoughtInTurn = false;
+
+    const recordLoadedEntries = (rawEntries, { requireDeclShape = false } = {}) => {
+        const loadedEntries = Array.isArray(rawEntries) ? rawEntries : [];
+        for (const entry of loadedEntries) {
+            if (!entry || typeof entry !== 'object') continue;
+            const entryType = String(entry.type ?? '').trim();
+            if (requireDeclShape) {
+                const looksLikeDecl =
+                    entryType === 'function' ||
+                    entryType === 'mcp_server' ||
+                    entryType === 'mcp_server_tool' ||
+                    (entry.parameters && typeof entry.parameters === 'object' && !Array.isArray(entry.parameters)) ||
+                    (entry.inputSchema && typeof entry.inputSchema === 'object' && !Array.isArray(entry.inputSchema));
+                if (!looksLikeDecl) continue;
+            }
+            const entryServer = String(entry.server_name ?? entry.serverName ?? '').trim();
+            const loadedName = extractToolIdentifier(entry);
+            if (entryType === 'mcp_server') {
+                if (loadedName) loadedMcpSet.add(loadedName);
+            } else if (entryServer) {
+                if (loadedName) {
+                    loadedMcpSet.add(loadedName.includes(':') ? loadedName : `${entryServer}:${loadedName}`);
+                }
+            } else if (loadedName) {
+                if (loadedName.includes(':')) {
+                    loadedMcpSet.add(loadedName);
+                } else {
+                    loadedSet.add(loadedName);
+                }
+            }
+        }
+    };
 
     for (let idx = 0; idx < safeSteps.length; idx += 1) {
         const step = safeSteps[idx];
@@ -985,14 +1032,14 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
             seenThoughtInTurn = true;
         }
 
+        const stepSig = typeof step.signature === 'string' ? step.signature.trim() : '';
         if (
             stepType === 'tool_search_call' ||
             stepType === 'tool_search_result' ||
             stepType === 'thought' ||
             (stepType === 'function_call' && (seenThoughtInTurn || forceFnCallSignature))
         ) {
-            const sig = typeof step.signature === 'string' ? step.signature.trim() : '';
-            if (!sig) {
+            if (!stepSig) {
                 defects.push({
                     code: 'MISSING_THOUGHT_SIGNATURE',
                     stepIndex: idx,
@@ -1006,29 +1053,72 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
         if (stepType === 'tool_search_call') {
             const callId = String(step.id ?? '').trim();
             if (callId) {
-                seenSearchCallIds.add(callId);
-                pendingSearchCalls.set(callId, idx);
+                if (seenSearchCallIds.has(callId)) {
+                    defects.push({
+                        code: 'DUPLICATE_TOOL_SEARCH_CALL_ID',
+                        stepIndex: idx,
+                        stepType,
+                        toolName: null,
+                        detail: `Duplicate tool_search_call id "${callId}" at index ${idx}.`
+                    });
+                } else {
+                    seenSearchCallIds.add(callId);
+                    pendingSearchCalls.set(callId, idx);
+                }
             }
         } else if (stepType === 'tool_search_result') {
             const callId = String(step.call_id ?? '').trim();
-            if (!callId || !seenSearchCallIds.has(callId)) {
+            if (!callId || !pendingSearchCalls.has(callId)) {
+                const isDuplicate = Boolean(callId && seenSearchCallIds.has(callId));
                 defects.push({
-                    code: 'ORPHANED_TOOL_SEARCH_RESULT',
+                    code: isDuplicate ? 'DUPLICATE_TOOL_SEARCH_RESULT' : 'ORPHANED_TOOL_SEARCH_RESULT',
                     stepIndex: idx,
                     stepType,
                     toolName: null,
-                    detail: `tool_search_result "${callId || '<missing>'}" at index ${idx} has no preceding matching tool_search_call step.`
+                    detail: isDuplicate
+                        ? `Duplicate tool_search_result for call_id "${callId}" at index ${idx} (already matched).`
+                        : `tool_search_result "${callId || '<missing>'}" at index ${idx} has no preceding matching tool_search_call step.`
                 });
             } else {
                 pendingSearchCalls.delete(callId);
-            }
-            const loadedEntries = Array.isArray(step.result) ? step.result : [];
-            for (const entry of loadedEntries) {
-                const loadedName = extractToolIdentifier(entry);
-                if (loadedName) loadedSet.add(loadedName);
+                if (stepSig) {
+                    recordLoadedEntries(step.result);
+                }
             }
         } else if (stepType === 'function_call' || stepType === 'function_result') {
             const fnName = String(step.name ?? '').trim();
+            if (stepType === 'function_call' && clientSearchNames.has(fnName)) {
+                const callId = String(step.id ?? step.call_id ?? '').trim();
+                if (callId) {
+                    if (seenClientSearchCallIds.has(callId)) {
+                        defects.push({
+                            code: 'DUPLICATE_TOOL_SEARCH_CALL_ID',
+                            stepIndex: idx,
+                            stepType,
+                            toolName: fnName,
+                            detail: `Duplicate client tool search call id "${callId}" at index ${idx}.`
+                        });
+                    } else {
+                        seenClientSearchCallIds.add(callId);
+                        pendingClientSearchCalls.set(callId, { idx, name: fnName });
+                    }
+                }
+            } else if (stepType === 'function_result' && clientSearchNames.has(fnName)) {
+                const callId = String(step.call_id ?? step.id ?? '').trim();
+                const pendingClient = callId ? pendingClientSearchCalls.get(callId) : null;
+                if (pendingClient && pendingClient.name === fnName) {
+                    pendingClientSearchCalls.delete(callId);
+                    recordLoadedEntries(step.result, { requireDeclShape: true });
+                } else if (callId && seenClientSearchCallIds.has(callId)) {
+                    defects.push({
+                        code: 'DUPLICATE_TOOL_SEARCH_RESULT',
+                        stepIndex: idx,
+                        stepType,
+                        toolName: fnName,
+                        detail: `Duplicate client tool search result for call_id "${callId}" at index ${idx}.`
+                    });
+                }
+            }
             if (fnName && deferredSet.has(fnName) && !loadedSet.has(fnName)) {
                 defects.push({
                     code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
@@ -1047,7 +1137,10 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
                 (qualifiedName && deferredSet.has(qualifiedName)) ||
                 (fnName && deferredSet.has(fnName))
             );
-            if (requiresSearch && !loadedSet.has(qualifiedName) && !loadedSet.has(fnName)) {
+            const isLoaded = serverName
+                ? (loadedMcpSet.has(qualifiedName) || loadedMcpSet.has(serverName))
+                : (loadedMcpSet.has(qualifiedName) || loadedSet.has(fnName));
+            if (requiresSearch && !isLoaded) {
                 defects.push({
                     code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
                     stepIndex: idx,
@@ -1071,7 +1164,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
 
     return {
         valid: defects.length === 0,
-        loadedToolNames: Array.from(loadedSet),
+        loadedToolNames: Array.from(new Set([...loadedSet, ...loadedMcpSet])),
         defects
     };
 }
@@ -1336,6 +1429,12 @@ export function createDeltaContextTracker({
         return true;
     }
 
+    function getFileDigest(relPath) {
+        const normPath = normalizeTrackablePath(relPath);
+        if (!normPath) return null;
+        return seenFileDigests.get(normPath) ?? null;
+    }
+
     function hasSeenFileDigest(relPath, digest) {
         const normPath = normalizeTrackablePath(relPath);
         if (!normPath) return false;
@@ -1353,7 +1452,7 @@ export function createDeltaContextTracker({
         return matched;
     }
 
-    function checkReadMemo(callSignature) {
+    function checkReadMemo(callSignature, expectedDigest) {
         const key = String(callSignature ?? '').trim();
         const entry = key ? readMemo.get(key) : undefined;
         if (!entry) {
@@ -1362,9 +1461,24 @@ export function createDeltaContextTracker({
                 callSignature: key,
                 preview: null,
                 result: null,
+                digest: null,
                 hits: 0,
                 recordedAtMs: null
             };
+        }
+        if (expectedDigest !== undefined) {
+            const cleanExpected = typeof expectedDigest === 'string' ? expectedDigest.trim() : '';
+            if (!cleanExpected || !entry.digest || entry.digest !== cleanExpected) {
+                return {
+                    hit: false,
+                    callSignature: key,
+                    preview: null,
+                    result: null,
+                    digest: entry.digest ?? null,
+                    hits: 0,
+                    recordedAtMs: null
+                };
+            }
         }
         entry.hits += 1;
         memoizedReadHits += 1;
@@ -1373,6 +1487,7 @@ export function createDeltaContextTracker({
             callSignature: key,
             preview: entry.preview,
             result: entry.result,
+            digest: entry.digest ?? null,
             hits: entry.hits,
             recordedAtMs: entry.recordedAtMs
         };
@@ -1382,15 +1497,17 @@ export function createDeltaContextTracker({
         const key = String(callSignature ?? '').trim();
         if (!key) return null;
         const normalizedEntry = typeof entry === 'string'
-            ? { preview: entry, result: null }
+            ? { preview: entry, result: null, digest: null }
             : {
                 preview: String(entry?.preview ?? ''),
-                result: entry?.result ?? null
+                result: entry?.result ?? null,
+                digest: typeof entry?.digest === 'string' && entry.digest.trim() ? entry.digest.trim() : null
             };
         const stored = {
             callSignature: key,
             preview: normalizedEntry.preview,
             result: normalizedEntry.result,
+            digest: normalizedEntry.digest,
             hits: 0,
             recordedAtMs: Date.now()
         };
@@ -1418,6 +1535,7 @@ export function createDeltaContextTracker({
     return {
         seedTurnZero,
         filterDeltaChunks,
+        getFileDigest,
         hasSeenFileDigest,
         recordFileDigest,
         checkReadMemo,
@@ -1486,9 +1604,27 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
 
     const mode = resolveSnippetLanguageMode(keyHint);
     const len = text.length;
-    let out = '';
+    const isStringState = (s) =>
+        s === 'SINGLE' || s === 'DOUBLE' || s === 'BACKTICK' || s === 'TRIPLE_SINGLE' || s === 'TRIPLE_DOUBLE';
+    const lines = [];
+    let currentLine = '';
+    let lineStartedInString = false;
     let state = 'NORMAL';
     let i = 0;
+
+    function emit(chunk) {
+        for (let k = 0; k < chunk.length; k += 1) {
+            const c = chunk[k];
+            if (c === '\n') {
+                const endedInString = isStringState(state);
+                lines.push({ text: currentLine, startedInString: lineStartedInString, endedInString });
+                currentLine = '';
+                lineStartedInString = endedInString;
+            } else {
+                currentLine += c;
+            }
+        }
+    }
 
     while (i < len) {
         const ch = text[i];
@@ -1500,7 +1636,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
                 continue;
             }
             if (ch === '\n') {
-                out += '\n';
+                emit('\n');
             }
             i += 1;
             continue;
@@ -1508,50 +1644,50 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
 
         if (state === 'TRIPLE_SINGLE') {
             if (ch === '\\' && i + 1 < len) {
-                out += ch + text[i + 1];
+                emit(ch + text[i + 1]);
                 i += 2;
                 continue;
             }
             if (text.startsWith("'''", i)) {
-                out += "'''";
+                emit("'''");
                 state = 'NORMAL';
                 i += 3;
                 continue;
             }
-            out += ch;
+            emit(ch);
             i += 1;
             continue;
         }
 
         if (state === 'TRIPLE_DOUBLE') {
             if (ch === '\\' && i + 1 < len) {
-                out += ch + text[i + 1];
+                emit(ch + text[i + 1]);
                 i += 2;
                 continue;
             }
             if (text.startsWith('"""', i)) {
-                out += '"""';
+                emit('"""');
                 state = 'NORMAL';
                 i += 3;
                 continue;
             }
-            out += ch;
+            emit(ch);
             i += 1;
             continue;
         }
 
         if (state === 'SINGLE') {
             if (ch === '\\' && i + 1 < len) {
-                out += ch + text[i + 1];
+                emit(ch + text[i + 1]);
                 i += 2;
                 continue;
             }
             if (mode === 'sql' && ch === "'" && text[i + 1] === "'") {
-                out += "''";
+                emit("''");
                 i += 2;
                 continue;
             }
-            out += ch;
+            emit(ch);
             if (ch === "'") {
                 state = 'NORMAL';
             }
@@ -1561,16 +1697,16 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
 
         if (state === 'DOUBLE') {
             if (ch === '\\' && i + 1 < len) {
-                out += ch + text[i + 1];
+                emit(ch + text[i + 1]);
                 i += 2;
                 continue;
             }
             if (mode === 'sql' && ch === '"' && text[i + 1] === '"') {
-                out += '""';
+                emit('""');
                 i += 2;
                 continue;
             }
-            out += ch;
+            emit(ch);
             if (ch === '"') {
                 state = 'NORMAL';
             }
@@ -1580,11 +1716,11 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
 
         if (state === 'BACKTICK') {
             if (ch === '\\' && i + 1 < len) {
-                out += ch + text[i + 1];
+                emit(ch + text[i + 1]);
                 i += 2;
                 continue;
             }
-            out += ch;
+            emit(ch);
             if (ch === '`') {
                 state = 'NORMAL';
             }
@@ -1593,38 +1729,38 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
         }
 
         if (mode !== 'sql' && text.startsWith("'''", i)) {
-            out += "'''";
             state = 'TRIPLE_SINGLE';
+            emit("'''");
             i += 3;
             continue;
         }
         if (mode !== 'sql' && text.startsWith('"""', i)) {
-            out += '"""';
             state = 'TRIPLE_DOUBLE';
+            emit('"""');
             i += 3;
             continue;
         }
         if (ch === "'") {
-            out += ch;
             state = 'SINGLE';
+            emit(ch);
             i += 1;
             continue;
         }
         if (ch === '"') {
-            out += ch;
             state = 'DOUBLE';
+            emit(ch);
             i += 1;
             continue;
         }
         if (ch === '`') {
-            out += ch;
             state = 'BACKTICK';
+            emit(ch);
             i += 1;
             continue;
         }
 
         if (mode === 'shell' && ch === '\\' && i + 1 < len) {
-            out += ch + text[i + 1];
+            emit(ch + text[i + 1]);
             i += 2;
             continue;
         }
@@ -1660,14 +1796,14 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
             continue;
         }
 
-        out += ch;
+        emit(ch);
         i += 1;
     }
 
-    return out
-        .split('\n')
-        .map((line) => line.replace(/[ \t]+$/g, ''))
-        .filter((line) => line.length > 0)
+    lines.push({ text: currentLine, startedInString: lineStartedInString, endedInString: isStringState(state) });
+    return lines
+        .map((line) => (line.endedInString ? line.text : line.text.replace(/[ \t]+$/g, '')))
+        .filter((line, idx) => line.length > 0 || (lines[idx].startedInString && lines[idx].endedInString))
         .join('\n');
 }
 
@@ -3545,6 +3681,7 @@ export function createGroundedHarnessLoop(options = {}) {
 
     let pendingDiffsCount = 0;
     let latestVerificationPassed = true;
+    let mutatedSinceVerification = false;
     let diffVerifyRetriesUsed = 0;
     let serializedRescueCount = 0;
     let defectRetriesUsed = 0;
@@ -3967,7 +4104,8 @@ export function createGroundedHarnessLoop(options = {}) {
 
             if (opts?.blockSpinLoop === true && executedSignatures.has(callSignature)) {
                 stats.spinLoopsBlocked += 1;
-                const memoEntry = !isMutating ? deltaTracker.checkReadMemo(callSignature) : null;
+                const providedDigestEarly = opts?.currentDigest ?? opts?.fileDigest ?? opts?.digest ?? effectiveArgs?.sha256 ?? effectiveArgs?.digest;
+                const memoEntry = !isMutating ? deltaTracker.checkReadMemo(callSignature, providedDigestEarly) : null;
                 const reason = `Blocked repeat spin-loop call "${effectiveTool}" (${callSignature}) under blockSpinLoop=true.`;
                 return okEnvelope(
                     'grounded.intercept',
@@ -3990,9 +4128,11 @@ export function createGroundedHarnessLoop(options = {}) {
             }
         }
 
+        const providedDigest = opts?.currentDigest ?? opts?.fileDigest ?? opts?.digest ?? effectiveArgs?.sha256 ?? effectiveArgs?.digest;
+
         // 6. Memoized prior read -> escalates to BLOCK_SPIN_LOOP on 2nd repeat (maxReadStreak: 0 always)
         if (!isMutating) {
-            const memo = deltaTracker.checkReadMemo(callSignature);
+            const memo = deltaTracker.checkReadMemo(callSignature, providedDigest);
             if (memo.hit) {
                 if (opts?.blockSpinLoop !== false && memo.hits >= 2) {
                     stats.spinLoopsBlocked += 1;
@@ -4038,7 +4178,6 @@ export function createGroundedHarnessLoop(options = {}) {
             }
 
             // 7. Turn-0 SHA-256 file-digest short-circuit
-            const providedDigest = opts?.currentDigest ?? opts?.fileDigest ?? opts?.digest ?? effectiveArgs?.sha256 ?? effectiveArgs?.digest;
             if (
                 targetPath &&
                 !mutatedPaths.has(targetPath) &&
@@ -4069,7 +4208,8 @@ export function createGroundedHarnessLoop(options = {}) {
         pendingCalls.set(callSignature, {
             toolName: effectiveTool,
             isMutating,
-            targetPath
+            targetPath,
+            currentDigest: typeof providedDigest === 'string' && providedDigest.trim() ? providedDigest.trim() : null
         });
 
         return okEnvelope(
@@ -4109,6 +4249,9 @@ export function createGroundedHarnessLoop(options = {}) {
             reconciledCallSignature,
             readConsistency,
             authoritativeRead,
+            currentDigest,
+            fileDigest,
+            digest,
             partialStdout,
             stdout,
             stderr = '',
@@ -4162,15 +4305,19 @@ export function createGroundedHarnessLoop(options = {}) {
             if (effectiveMutating) {
                 stats.committedMutations += 1;
                 deltaTracker.clearReadMemo();
+                for (const [failedKey, failedEntry] of failedCallPreviews.entries()) {
+                    if (!failedEntry?.isMutating || failedEntry?.isVerification) {
+                        failedCallPreviews.delete(failedKey);
+                    }
+                }
+                if (typeof verificationPassed !== 'boolean') {
+                    latestVerificationPassed = false;
+                    mutatedSinceVerification = true;
+                }
                 if (sig) {
                     for (const existingKey of committedWriteCounts.keys()) {
                         if (existingKey !== sig) {
                             committedWriteCounts.delete(existingKey);
-                        }
-                    }
-                    for (const existingUcKey of unknownCommitWrites.keys()) {
-                        if (existingUcKey !== sig) {
-                            unknownCommitWrites.delete(existingUcKey);
                         }
                     }
                     committedWriteCounts.set(sig, (committedWriteCounts.get(sig) || 0) + 1);
@@ -4210,16 +4357,26 @@ export function createGroundedHarnessLoop(options = {}) {
                         );
                     }
                 } else if (effectiveRecon !== 'INCONCLUSIVE' && !isMetaRead) {
-                    if (targetReconSig && unknownCommitWrites.has(targetReconSig)) {
-                        unknownCommitWrites.get(targetReconSig).reconciledByRead = true;
-                    } else {
+                    if (targetReconSig) {
+                        if (unknownCommitWrites.has(targetReconSig)) {
+                            unknownCommitWrites.get(targetReconSig).reconciledByRead = true;
+                        }
+                    } else if (unknownCommitWrites.size === 1) {
                         for (const ucEntry of unknownCommitWrites.values()) {
                             ucEntry.reconciledByRead = true;
                         }
                     }
                 }
                 if (sig) {
-                    deltaTracker.recordReadMemo(sig, { preview: String(preview ?? ''), result });
+                    const explicitOutcomeDigest = currentDigest ?? fileDigest ?? digest;
+                    const memoDigest = (typeof explicitOutcomeDigest === 'string' && explicitOutcomeDigest.trim())
+                        ? explicitOutcomeDigest.trim()
+                        : (pendingMeta?.currentDigest || (resolvedTargetPath ? deltaTracker.getFileDigest(resolvedTargetPath) : null));
+                    deltaTracker.recordReadMemo(sig, {
+                        preview: String(preview ?? ''),
+                        result,
+                        digest: memoDigest
+                    });
                 }
             }
 
@@ -4228,6 +4385,7 @@ export function createGroundedHarnessLoop(options = {}) {
                 pendingDiffsCount = Math.max(0, pendingDiffsCount + deltaNum);
                 if (deltaNum > 0 && typeof verificationPassed !== 'boolean') {
                     latestVerificationPassed = false;
+                    mutatedSinceVerification = true;
                 }
             }
         } else if (isUnknownCommit && sig) {
@@ -4250,13 +4408,16 @@ export function createGroundedHarnessLoop(options = {}) {
             failedCallPreviews.set(sig, {
                 preview: failPreview,
                 result: formattedTimeout ?? result,
-                timedOut: isTimedOut
+                timedOut: isTimedOut,
+                isMutating: effectiveMutating,
+                isVerification: typeof verificationPassed === 'boolean'
             });
         }
 
         if (typeof verificationPassed === 'boolean') {
             latestVerificationPassed = verificationPassed;
             if (verificationPassed) {
+                mutatedSinceVerification = false;
                 diffVerifyRetriesUsed = 0;
             }
         }
@@ -4337,7 +4498,7 @@ export function createGroundedHarnessLoop(options = {}) {
             ? turnState.toolCalls
             : (Array.isArray(turnState?.tool_calls) ? turnState.tool_calls : []);
 
-        if (turnState?.stopRequested === false && activeToolCalls.length > 0) {
+        if (!turnState?.stopRequested && activeToolCalls.length > 0) {
             return okEnvelope(
                 'grounded.verify_stop',
                 'Turn has active tool calls; continuing normal execution.',
@@ -4451,12 +4612,13 @@ export function createGroundedHarnessLoop(options = {}) {
             }
         }
 
-        // 1. Staged-diff outer verification ONLY when pendingDiffsCount > 0 && !latestVerificationPassed
-        if (effPendingDiffs > 0 && !effVerificationPassed) {
+        // 1. Staged-diff or unverified-mutation outer verification when pendingDiffsCount > 0 or mutatedSinceVerification
+        const hasUnverifiedMutation = effPendingDiffs > 0 || (mutatedSinceVerification && turnState?.pendingDiffsCount === undefined);
+        if (hasUnverifiedMutation && !effVerificationPassed) {
             const diffGuard = evaluateVerifyOnStopGuard({
                 stopRequested: true,
                 pendingDiffsCount: effPendingDiffs,
-                mutatedFilesCount: 0,
+                mutatedFilesCount: mutatedSinceVerification ? 1 : 0,
                 latestVerificationPassed: false,
                 verificationCommand: effVerificationCmd,
                 verifyRetries: diffVerifyRetriesUsed,

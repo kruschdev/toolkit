@@ -140,36 +140,42 @@ export function planDisjointTaskWaves(params = {}) {
         const hop2Dependents = new Set();
         const touchedChokePoints = new Set();
 
+        // Bounded BFS traversal through configured maxBlastHops (up to 4)
+        const visited = new Set(targetFiles);
+        const queue = [];
         for (const tf of targetFiles) {
             if (isChokePointPath(tf, chokeSet)) {
                 touchedChokePoints.add(tf);
                 reservedOrchestratorFiles.add(tf);
             }
-            if (maxBlastHops < 1) continue;
+            if (maxBlastHops >= 1) {
+                queue.push({ file: tf, depth: 0 });
+            }
+        }
 
-            const callers1 = inboundCallers.get(tf) || new Set();
-            for (const c1 of callers1) {
-                if (isChokePointPath(c1, chokeSet)) {
-                    touchedChokePoints.add(c1);
-                    reservedOrchestratorFiles.add(c1);
+        while (queue.length > 0) {
+            const { file: current, depth } = queue.shift();
+            if (depth >= maxBlastHops) continue;
+
+            const callers = inboundCallers.get(current) || new Set();
+            for (const caller of callers) {
+                if (isChokePointPath(caller, chokeSet)) {
+                    touchedChokePoints.add(caller);
+                    reservedOrchestratorFiles.add(caller);
                     continue;
                 }
-                coneSet.add(c1);
-                if (!seenTarget.has(c1)) {
-                    hop1Dependents.add(c1);
-                }
+                if (visited.has(caller)) continue;
+                visited.add(caller);
 
-                if (maxBlastHops >= 2) {
-                    const callers2 = inboundCallers.get(c1) || new Set();
-                    for (const c2 of callers2) {
-                        if (isChokePointPath(c2, chokeSet)) {
-                            touchedChokePoints.add(c2);
-                            reservedOrchestratorFiles.add(c2);
-                        } else if (c2 !== tf && !seenTarget.has(c2) && !hop1Dependents.has(c2)) {
-                            hop2Dependents.add(c2);
-                            coneSet.add(c2);
-                        }
-                    }
+                const nextDepth = depth + 1;
+                coneSet.add(caller);
+                if (nextDepth === 1) {
+                    hop1Dependents.add(caller);
+                } else if (nextDepth === 2) {
+                    hop2Dependents.add(caller);
+                }
+                if (nextDepth < maxBlastHops) {
+                    queue.push({ file: caller, depth: nextDepth });
                 }
             }
         }
@@ -260,7 +266,8 @@ const SANDBOX_JSON_MARKER_PREFIX = '__KRUSCH_PERM_SANDBOX_JSON__:';
  * - Strips host `process.env` secrets (exposing only minimal `PATH`, `CI=true`, `NODE_NO_WARNINGS=1`, plus explicit `allowedEnv`)
  * - Restricts filesystem reads strictly to `workspaceDir` + `extraReadPaths` (`--allow-fs-read=...`)
  * - Denies all filesystem writes unless `allowWritePaths` are explicitly provided (`--allow-fs-write=...`)
- * - Denies child process spawning, worker threads, native addons, and network unless explicitly allowed
+ * - Denies child process spawning, worker threads, and native addons
+ * - Best-effort inline script network guard: deletes `globalThis.fetch` and `globalThis.WebSocket` when `allowNetwork !== true`; Note: Node 22 `--permission` does not isolate core `node:http`/`node:net`, so true network isolation requires OS-level network namespaces (`CONTRACT-09`)
  * - Enforces hard `SIGKILL` timeout and structured JSON marker extraction when `script` calls `__emitResult(obj)`
  *
  * @param {object} params
@@ -362,6 +369,7 @@ export async function runNodePermissionSandbox(params = {}) {
     const marker = `${SANDBOX_JSON_MARKER_PREFIX}${crypto.randomBytes(12).toString('hex')}:`;
 
     if (hasInlineScript) {
+        // Best-effort global guard; core node:http/node:net isolation requires OS-level network namespaces (CONTRACT-09)
         const networkLockLines =
             opts.allowNetwork === true
                 ? []

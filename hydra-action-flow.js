@@ -61,7 +61,8 @@ export class ActionFlowSequence {
 
   addVectors(vecs) {
     if (Array.isArray(vecs)) {
-      for (const v of vecs) this.addVector(v);
+      const snapshot = [...vecs];
+      for (const v of snapshot) this.addVector(v);
     }
     return this.vectors;
   }
@@ -107,10 +108,17 @@ export class HydraWorldModelEngine {
     }
 
     const predictedEntities = initialState.entities.map(e => ({ ...e }));
-    const vectors = actionFlow instanceof ActionFlowSequence ? actionFlow.vectors : actionFlow;
+    const rawVectors = actionFlow instanceof ActionFlowSequence ? actionFlow.vectors : actionFlow;
+    const vectors = Array.isArray(rawVectors) ? rawVectors : [];
 
     // Apply action flow displacements to nearest target entities
-    for (const vec of vectors) {
+    for (const rawVec of vectors) {
+      const vec = {
+        ...rawVec,
+        dx: rawVec.dx ?? 0,
+        dy: rawVec.dy ?? 0,
+        dz: rawVec.dz ?? 0
+      };
       // Find matching entity nearest to vector origin
       let nearest = null;
       let minDistance = Infinity;

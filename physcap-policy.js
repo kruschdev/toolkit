@@ -112,19 +112,28 @@ export class PhysCaPPolicyGenerator {
     const validations = [];
 
     // 1. Drain slope evaluation
-    if (spatialContext.runLengthFt && spatialContext.verticalDropInches !== undefined) {
+    if (
+      spatialContext.runLengthFt !== undefined && spatialContext.runLengthFt !== null &&
+      spatialContext.verticalDropInches !== undefined && spatialContext.verticalDropInches !== null
+    ) {
       const slopeEval = PhysicsConstraintEvaluator.evaluateDrainSlope(spatialContext);
       validations.push({ check: 'Drainage Slope (Hydraulics)', ...slopeEval });
     }
 
     // 2. Structural penetration evaluation
-    if (spatialContext.joistDepthInches && spatialContext.holeDiameterInches) {
+    if (
+      spatialContext.joistDepthInches !== undefined && spatialContext.joistDepthInches !== null &&
+      spatialContext.holeDiameterInches !== undefined && spatialContext.holeDiameterInches !== null
+    ) {
       const structEval = PhysicsConstraintEvaluator.evaluateStructuralPenetration(spatialContext);
       validations.push({ check: 'Structural Joist Penetration (IRC R502.8)', ...structEval });
     }
 
     // 3. Electrical gauge evaluation
-    if (spatialContext.wireGauge && spatialContext.breakerAmps) {
+    if (
+      spatialContext.wireGauge !== undefined && spatialContext.wireGauge !== null &&
+      spatialContext.breakerAmps !== undefined && spatialContext.breakerAmps !== null
+    ) {
       const elecEval = PhysicsConstraintEvaluator.evaluateCircuitWireGauge(spatialContext);
       validations.push({ check: 'Wire Ampacity & Gauge (NEC)', ...elecEval });
     }
@@ -132,25 +141,29 @@ export class PhysCaPPolicyGenerator {
     const isSafeToExecute = validations.every(v => v.compliant);
     const violations = validations.filter(v => !v.compliant).map(v => v.violation);
 
-    // Formulate executable code-as-policy representation
+    // Formulate executable code-as-policy representation with safe JS string literal serialization
+    const safeCommentIntent = String(taskIntent ?? '').replace(/[\r\n]+/g, ' ');
+    const safeViolationLiteral = JSON.stringify(`PhysCaP Safety Abort: Physical code constraints violated: ${violations.join('; ')}`);
+    const safeLogLiteral = JSON.stringify(`🚀 Executing grounded physical action: ${taskIntent}`);
+    const safeTaskLiteral = JSON.stringify(String(taskIntent ?? ''));
     const policyScript = `
-// 🤖 Auto-Generated PhysCaP Policy for: ${taskIntent}
+// 🤖 Auto-Generated PhysCaP Policy for: ${safeCommentIntent}
 // Generated At: ${new Date().toISOString()}
 
 export async function executePhysicalAction(robot) {
   const isSafe = ${isSafeToExecute};
   if (!isSafe) {
-    throw new Error("PhysCaP Safety Abort: Physical code constraints violated: ${violations.join('; ')}");
+    throw new Error(${safeViolationLiteral});
   }
 
-  console.log("🚀 Executing grounded physical action: ${taskIntent}");
+  console.log(${safeLogLiteral});
   // Policy actions:
-  await robot.alignToolhead({ x: ${spatialContext.x || 0}, y: ${spatialContext.y || 0}, z: ${spatialContext.z || 0} });
+  await robot.alignToolhead({ x: ${spatialContext.x ?? 0}, y: ${spatialContext.y ?? 0}, z: ${spatialContext.z ?? 0} });
   await robot.executeMotionTrajectory({
-    runLengthFt: ${spatialContext.runLengthFt || 0},
-    verticalDropInches: ${spatialContext.verticalDropInches || 0}
+    runLengthFt: ${spatialContext.runLengthFt ?? 0},
+    verticalDropInches: ${spatialContext.verticalDropInches ?? 0}
   });
-  return { status: "SUCCESS", task: "${taskIntent}" };
+  return { status: "SUCCESS", task: ${safeTaskLiteral} };
 }
 `.trim();
 

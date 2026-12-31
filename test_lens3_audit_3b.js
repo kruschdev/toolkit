@@ -1,0 +1,464 @@
+/**
+ * @file test_lens3_audit_3b.js
+ * @description Targeted regression test suite for Lens 3 Batch 3B P0/P1 fixes.
+ * Covers every verified R01 trigger across all 14 modules.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createSkillStateManager } from './skill-state.js';
+import { applySkillPatch } from './skillopt.js';
+import { SpatialKnowledgeGraph, InfrastructureEdge } from './spatial-kg.js';
+import { MatterportImporter, MatterportMeshMetadata } from './matterport-importer.js';
+import { EvidenceGroundingEngine } from './evqa-grounding.js';
+import { ActionFlowSequence, HydraWorldModelEngine } from './hydra-action-flow.js';
+import { VLD_PATTERNS, createVldScalingEngine } from './vld-scaling.js';
+import { createSecondThoughtEngine } from './second-thought.js';
+import { extractTrajectoryValue } from './dhd-deliberation.js';
+import { PhysCaPPolicyGenerator } from './physcap-policy.js';
+import { SparsePROptimizer, VideoTokenBlock } from './sparse-pr.js';
+import { evaluateSkillTransfer } from './skiller.js';
+import { planDisjointTaskWaves } from './parallel-planner.js';
+import { evaluatePlausibility } from './evaluator.js';
+
+function startMockChatServer(handler) {
+    return new Promise((resolve) => {
+        const server = http.createServer(async (req, res) => {
+            let body = '';
+            for await (const chunk of req) body += chunk;
+            let parsed = {};
+            try {
+                parsed = JSON.parse(body || '{}');
+            } catch {
+                parsed = {};
+            }
+            const reply = await handler(parsed, req);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                choices: [{ message: { content: typeof reply === 'string' ? reply : JSON.stringify(reply) } }]
+            }));
+        });
+        server.listen(0, '127.0.0.1', () => {
+            const addr = server.address();
+            resolve({
+                server,
+                apiUrl: `http://127.0.0.1:${addr.port}/v1/chat/completions`,
+                close: () => new Promise((r) => server.close(r))
+            });
+        });
+    });
+}
+
+// 1. skill-state.js
+test('Batch 3B #1: skill-state rollback truncates snapshots/ledger and deep-clones state on input and output', () => {
+    const mgr = createSkillStateManager({
+        skillSpec: 'Immutable test skill',
+        initialState: { nested: { count: 0 }, items: ['init'] },
+        stateValidator: (candidate, prev, delta) => {
+            // Mutate validator inputs maliciously; must not corrupt internal state
+            candidate.nested.count = 9999;
+            prev.items.push('validator-leak');
+            delta.nested.count = 8888;
+            return { valid: true };
+        }
+    });
+
+    const inputDelta = { nested: { count: 1 }, items: ['step1'] };
+    const r1 = mgr.applyStateMutation({ stateDelta: inputDelta, action: { name: 'op1' }, observationSummary: 'first' });
+    assert.equal(r1.success, true);
+    assert.equal(r1.step, 1);
+
+    // Mutate caller's input delta and returned state after commit
+    inputDelta.nested.count = -1;
+    r1.updatedState.nested.count = -2;
+    r1.updatedState.items.push('caller-leak');
+    assert.deepEqual(mgr.getState().nested, { count: 1 });
+    assert.deepEqual(mgr.getState().items, ['step1']);
+
+    // Commit step 2
+    const r2 = mgr.applyStateMutation({ stateDelta: { nested: { count: 2 }, items: ['step2'] }, action: { name: 'op2' }, observationSummary: 'second' });
+    assert.equal(r2.step, 2);
+    assert.equal(mgr.getExecutionLedger().length, 2);
+
+    // Invalid delta return must be a clone
+    const bad = mgr.applyStateMutation({ stateDelta: null });
+    assert.equal(bad.success, false);
+    bad.updatedState.nested.count = 777;
+    assert.equal(mgr.getState().nested.count, 2);
+
+    // Rollback to step 1 truncates snapshot for step 2 and ledger entries > 1
+    const rb = mgr.rollback(1);
+    assert.equal(rb.restored, true);
+    assert.equal(rb.step, 1);
+    rb.state.nested.count = 555;
+    assert.equal(mgr.getState().nested.count, 1);
+    assert.equal(mgr.getExecutionLedger().length, 1);
+    assert.equal(mgr.getExecutionLedger()[0].step, 1);
+
+    // Stale snapshot at step 2 must no longer exist
+    const staleRb = mgr.rollback(2);
+    assert.equal(staleRb.restored, false);
+    staleRb.state.nested.count = 444;
+    assert.equal(mgr.getState().nested.count, 1);
+
+    // Failed rollback preserves state; branch forward cleanly
+    const branch = mgr.applyStateMutation({ stateDelta: { nested: { count: 10 } }, action: { name: 'branch' } });
+    assert.equal(branch.step, 2);
+    assert.equal(mgr.getState().nested.count, 10);
+});
+
+// 2. skillopt.js
+test('Batch 3B #2: skillopt preserves literal $ sequences and protects ALL SLOW_UPDATE blocks', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'skillopt-3b-'));
+    const filePath = path.join(tmpDir, 'SKILL.md');
+    try {
+        const initial = [
+            '# Skill',
+            '<!-- SLOW_UPDATE_START -->',
+            'BLOCK_ONE price is $$100 and $& token $1',
+            '<!-- SLOW_UPDATE_END -->',
+            'Replace token: OLD_TEXT',
+            'Fuzzy   match:  FUZZY_OLD',
+            '<!-- SLOW_UPDATE_START -->',
+            'BLOCK_TWO rule stays intact $$200 $1',
+            '<!-- SLOW_UPDATE_END -->',
+            'End line'
+        ].join('\n');
+        await fs.writeFile(filePath, initial, 'utf8');
+
+        const updated = await applySkillPatch(filePath, [
+            { op: 'replace', target: 'OLD_TEXT', content: 'NEW $$100 $& $1 VALUE' },
+            { op: 'replace', target: 'Fuzzy match: FUZZY_OLD', content: 'FUZZY $$50 $& $2' },
+            { op: 'replace', target: 'BLOCK_TWO rule stays intact', content: 'TAMPERED' }
+        ]);
+
+        assert.ok(updated.includes('BLOCK_ONE price is $$100 and $& token $1'));
+        assert.ok(updated.includes('BLOCK_TWO rule stays intact $$200 $1'));
+        assert.ok(!updated.includes('TAMPERED'));
+        assert.ok(updated.includes('Replace token: NEW $$100 $& $1 VALUE'));
+        assert.ok(updated.includes('FUZZY $$50 $& $2'));
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+// 3. spatial-kg.js
+test('Batch 3B #3: spatial-kg avoids tuple edge ID collisions and duplicate adjacency entries', () => {
+    const kg = new SpatialKnowledgeGraph('prop-1');
+
+    const e1 = new InfrastructureEdge({ sourceId: 'a', relation: 'feeds', targetId: 'b-feeds-c' });
+    const e2 = new InfrastructureEdge({ sourceId: 'a-feeds-b', relation: 'feeds', targetId: 'c' });
+    assert.notEqual(e1.id, e2.id);
+
+    kg.addEdge(e1);
+    kg.addEdge(e2);
+    assert.equal(kg.edges.size, 2);
+
+    // Updating existing edge ID must not duplicate adjacency / reverseAdjacency entries
+    kg.addEdge({ sourceId: 'a', relation: 'feeds', targetId: 'b-feeds-c', properties: { diameter_in: 2 } });
+    assert.equal(kg.edges.size, 2);
+    assert.equal(kg.adjacency.get('a').filter(e => e.edgeId === e1.id).length, 1);
+    assert.equal(kg.reverseAdjacency.get('b-feeds-c').filter(e => e.edgeId === e1.id).length, 1);
+    assert.deepEqual(kg.edges.get(e1.id).properties, { diameter_in: 2 });
+});
+
+// 4. matterport-importer.js
+test('Batch 3B #4: matterport-importer normalizes both {x,y,z} and [x,y,z] coordinates', () => {
+    const importer = new MatterportImporter();
+    const stations = importer.parseSweepGraph([
+        { id: 's_obj', name: 'Obj Station', position: { x: 1.5, y: 2.5, z: -3.5 }, room: 'kitchen' },
+        { id: 's_arr', name: 'Arr Station', position: [4.0, 5.0, 6.0], room: 'hall' }
+    ]);
+
+    const meta = new MatterportMeshMetadata({ modelId: 'm-1' });
+    for (const s of stations) meta.addSweep(s);
+    // Also test direct plain object bypass into fuseWithSpatialGraph
+    meta.sweepStations.push({ sweepId: 's_raw_obj', label: 'Raw Obj', position: { x: 7, y: 8, z: 9 }, room: 'bath', panoramaUrl: null });
+
+    const { fusedGraph } = importer.fuseWithSpatialGraph(meta);
+    assert.deepEqual(fusedGraph.getNode('station-s_obj').location, { x: 1.5, y: 2.5, z: -3.5 });
+    assert.deepEqual(fusedGraph.getNode('station-s_arr').location, { x: 4.0, y: 5.0, z: 6.0 });
+    assert.deepEqual(fusedGraph.getNode('station-s_raw_obj').location, { x: 7, y: 8, z: 9 });
+});
+
+// 5. evqa-grounding.js
+test('Batch 3B #5: EvidenceGroundingEngine.fromJSON parses string input preserving propertyId and evidence', () => {
+    const engine = new EvidenceGroundingEngine('prop-abc');
+    engine.indexEvidence({
+        sourceClip: 'walk.mp4',
+        startSec: 12,
+        endSec: 18,
+        description: 'Main shutoff valve',
+        entities: ['shutoff_valve']
+    });
+
+    const jsonStr = JSON.stringify(engine.toJSON());
+    const hydrated = EvidenceGroundingEngine.fromJSON(jsonStr);
+
+    assert.equal(hydrated.propertyId, 'prop-abc');
+    assert.equal(hydrated.evidenceIndex.length, 1);
+    assert.equal(hydrated.evidenceIndex[0].sourceClip, 'walk.mp4');
+    assert.equal(hydrated.evidenceIndex[0].description, 'Main shutoff valve');
+});
+
+// 6. hydra-action-flow.js
+test('Batch 3B #6: hydra-action-flow snapshots addVectors input and defaults missing dx/dy/dz to 0', () => {
+    const seq = new ActionFlowSequence('self-copy');
+    seq.addVector({ x: 10, y: 20, dx: 5, dy: 0 });
+    // Exact R01 trigger: adding seq.vectors to itself must terminate with doubled length
+    seq.addVectors(seq.vectors);
+    assert.equal(seq.vectors.length, 2);
+
+    const engine = new HydraWorldModelEngine();
+    const res = engine.predictForward(
+        { timestep: 0, entities: [{ id: 'ent-1', x: 10, y: 20, z: 1 }] },
+        [{ x: 10, y: 20, dx: 3 }] // missing dy and dz
+    );
+    assert.equal(res.entities[0].x, 13);
+    assert.equal(res.entities[0].y, 20);
+    assert.equal(res.entities[0].z, 1);
+    assert.equal(Number.isNaN(res.entities[0].z), false);
+});
+
+// 7. vld-scaling.js
+test('Batch 3B #7: vld-scaling executes SEQUENCE in compiled order and deep-clones rollback checkpoints', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 3, defaultPattern: VLD_PATTERNS.SEQUENCE });
+    const trace = [];
+    const fns = [
+        (s) => { trace.push('L0'); return { ...s, seq: [...s.seq, 'L0'] }; },
+        (s) => { trace.push('L1'); return { ...s, seq: [...s.seq, 'L1'] }; },
+        (s) => { trace.push('L2'); return { ...s, seq: [...s.seq, 'L2'] }; }
+    ];
+
+    const seqRes = await engine.executeVldPipeline(
+        { seq: [] },
+        fns,
+        { pattern: VLD_PATTERNS.SEQUENCE, vldFactor: 1 }
+    );
+    assert.deepEqual(trace, ['L0', 'L0', 'L1', 'L1', 'L2', 'L2']);
+    assert.deepEqual(seqRes.finalState.seq, ['L0', 'L0', 'L1', 'L1', 'L2', 'L2']);
+
+    // Mutate state in-place across CYCLE passes; early rollback must preserve pass 1 snapshot cleanly
+    let passCount = 0;
+    const mutatingLayer = (state) => {
+        passCount++;
+        state.payload.items.push(`p${passCount}`);
+        state.score = passCount === 1 ? 0.95 : (passCount === 2 ? 0.50 : 0.20);
+        return state;
+    };
+
+    const rbRes = await engine.executeVldPipeline(
+        { payload: { items: [] }, score: 0 },
+        [mutatingLayer],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 4,
+            scoreFn: (s) => s.score
+        }
+    );
+    assert.equal(rbRes.haltedEarly, true);
+    assert.deepEqual(rbRes.finalState.payload.items, ['p1']);
+});
+
+// 8. second-thought.js
+test('Batch 3B #8: second-thought honors explicit ok/isError booleans and checks expectedObservationSignature', async () => {
+    const engine = createSecondThoughtEngine();
+
+    // Explicit ok:true + isError:false with error-like property names must match SUCCESS
+    const okRes = await engine.executeWithSecondThought({
+        action: { type: 'TOOL_CALL', name: 'check' },
+        executorFn: async () => ({ ok: true, isError: false, errors: [], failed: 0 }),
+        mockSpeculationFn: async () => ({
+            successHypothesis: { reasoning: 'Clean pass', nextAction: { name: 'done' } },
+            failureHypothesis: { reasoning: 'Should not trigger', recoveryAction: { name: 'retry' } }
+        })
+    });
+    assert.equal(okRes.speculationHit, true);
+    assert.equal(okRes.matchedBranch, 'SUCCESS');
+
+    // Explicit ok:false without error words must match FAILURE
+    const failRes = await engine.executeWithSecondThought({
+        action: { type: 'TOOL_CALL', name: 'check' },
+        executorFn: async () => ({ ok: false, status: 'nope' }),
+        mockSpeculationFn: async () => ({
+            successHypothesis: { reasoning: 'Should not trigger', nextAction: { name: 'done' } },
+            failureHypothesis: { reasoning: 'Recover', recoveryAction: { name: 'retry' } }
+        })
+    });
+    assert.equal(failRes.speculationHit, true);
+    assert.equal(failRes.matchedBranch, 'FAILURE');
+
+    // Mismatched expectedObservationSignature must return DIVERGENT
+    const divRes = await engine.executeWithSecondThought({
+        action: { type: 'TOOL_CALL', name: 'check' },
+        executorFn: async () => 'service standby mode',
+        mockSpeculationFn: async () => ({
+            successHypothesis: {
+                expectedObservationSignature: 'active (running)',
+                reasoning: 'Expected running',
+                nextAction: { name: 'proceed' }
+            }
+        })
+    });
+    assert.equal(divRes.speculationHit, false);
+    assert.equal(divRes.matchedBranch, 'DIVERGENT');
+    assert.equal(divRes.nextAction, null);
+});
+
+// 9. dhd-deliberation.js
+test('Batch 3B #9: dhd-deliberation deduplicates step names per candidate before consensus counting', () => {
+    const val = extractTrajectoryValue([
+        { id: 'c1', isCorrect: true, steps: [{ name: 'lint' }, { name: 'lint' }, { name: 'lint' }] },
+        { id: 'c2', isCorrect: true, steps: [{ name: 'test' }] },
+        { id: 'c3', isCorrect: true, steps: [{ name: 'test' }] }
+    ]);
+    // 'lint' appears in only 1/3 candidates (below 60% threshold ceil(3 * 0.6) = 2), even though repeated 3x
+    assert.equal(val.commonInvariants.some(i => i.includes('[lint]')), false);
+    assert.equal(val.commonInvariants.some(i => i.includes('[test]')), true);
+});
+
+// 10. physcap-policy.js
+test('Batch 3B #10: physcap-policy validates zero runLengthFt and safely serializes quotes in generated JS', async () => {
+    const gen = new PhysCaPPolicyGenerator();
+    const res = gen.generatePolicy('Install 2" PVC drain line', {
+        runLengthFt: 0,
+        verticalDropInches: 1
+    });
+
+    assert.equal(res.isSafeToExecute, false);
+    assert.equal(res.validations.length, 1);
+    assert.ok(res.violations[0].includes('greater than 0'));
+
+    // Generated policy script must be syntactically valid JavaScript despite inch marks (")
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'physcap-3b-'));
+    const scriptPath = path.join(tmpDir, 'policy.mjs');
+    try {
+        await fs.writeFile(scriptPath, res.policyScript, 'utf8');
+        const mod = await import(`${scriptPath}?t=${Date.now()}`);
+        assert.equal(typeof mod.executePhysicalAction, 'function');
+        await assert.rejects(() => mod.executePhysicalAction({}), /greater than 0/);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+// 11. sparse-pr.js
+test('Batch 3B #11: sparse-pr preserves explicit 0 for targetSparsity and residualWeight', () => {
+    const opt = new SparsePROptimizer({ targetSparsity: 0, residualWeight: 0 });
+    assert.equal(opt.targetSparsity, 0);
+    assert.equal(opt.residualWeight, 0);
+
+    const blocks = [
+        new VideoTokenBlock({ blockId: 'b1', frameIndex: 0, spatialCoords: [0, 0, 16, 16], embedding: [1, 0] }),
+        new VideoTokenBlock({ blockId: 'b2', frameIndex: 0, spatialCoords: [16, 0, 16, 16], embedding: [0, 1] })
+    ];
+    const part = opt.partitionSupport(blocks, [1, 0]);
+    assert.equal(part.denseSupport.length, 2);
+    assert.equal(part.sparseResidual.length, 0);
+
+    const recon = opt.reconstructResidual(blocks, 2);
+    assert.deepEqual(recon.residualBiasVector, [0, 0]);
+});
+
+// 12. skiller.js
+test('Batch 3B #12: skiller aligns fallback transferScore with passed when no evaluatorFn is provided', async () => {
+    const mock = await startMockChatServer(() => 'I cannot complete this task right now.');
+    try {
+        const res = await evaluateSkillTransfer({
+            skillMarkdown: '# Test Skill',
+            taskPrompt: 'Do task',
+            executorLlmConfig: { provider: 'ollama', apiUrl: mock.apiUrl, model: 'mock' }
+        });
+        assert.equal(res.passed, false);
+        assert.equal(res.transferScore, 0);
+    } finally {
+        await mock.close();
+    }
+});
+
+// 13. parallel-planner.js
+test('Batch 3B #13: parallel-planner performs bounded BFS up to maxBlastHops (3rd/4th hop)', () => {
+    const edges = [
+        { from: 'b.js', to: 'a.js' }, // hop 1
+        { from: 'c.js', to: 'b.js' }, // hop 2
+        { from: 'd.js', to: 'c.js' }, // hop 3
+        { from: 'e.js', to: 'd.js' }  // hop 4
+    ];
+
+    const plan4 = planDisjointTaskWaves({
+        tasks: [
+            { id: 'T1', targetFiles: ['a.js'] },
+            { id: 'T2', targetFiles: ['e.js'] }
+        ],
+        edges,
+        maxBlastHops: 4
+    });
+
+    assert.equal(plan4.ok, true);
+    assert.equal(plan4.data.waveCount, 2);
+    assert.equal(plan4.data.collisions.length, 1);
+    assert.deepEqual(plan4.data.collisions[0].sharedFiles, ['e.js']);
+
+    const t1 = plan4.data.leases.find(l => l.taskId === 'T1');
+    assert.ok(t1.leaseCone.includes('d.js'));
+    assert.ok(t1.leaseCone.includes('e.js'));
+    assert.deepEqual(t1.hop1Dependents, ['b.js']);
+    assert.deepEqual(t1.hop2Dependents, ['c.js']);
+
+    // With maxBlastHops=2, e.js is out of range so tasks stay in a single wave
+    const plan2 = planDisjointTaskWaves({
+        tasks: [
+            { id: 'T1', targetFiles: ['a.js'] },
+            { id: 'T2', targetFiles: ['e.js'] }
+        ],
+        edges,
+        maxBlastHops: 2
+    });
+    assert.equal(plan2.data.waveCount, 1);
+    assert.equal(plan2.data.collisions.length, 0);
+});
+
+// 14. evaluator.js
+test('Batch 3B #14: evaluator rejects string "false" and non-boolean values for isPlausible', async () => {
+    let responsePayload = { isPlausible: 'false', reasoning: 'Hallucinated claim' };
+    const mock = await startMockChatServer(() => responsePayload);
+    try {
+        const resFalseStr = await evaluatePlausibility('ctx', 'out', {
+            provider: 'ollama',
+            apiUrl: mock.apiUrl,
+            model: 'mock'
+        });
+        assert.equal(resFalseStr.isPlausible, false);
+
+        responsePayload = { isPlausible: 'true', reasoning: 'Grounded' };
+        const resTrueStr = await evaluatePlausibility('ctx', 'out', {
+            provider: 'ollama',
+            apiUrl: mock.apiUrl,
+            model: 'mock'
+        });
+        assert.equal(resTrueStr.isPlausible, true);
+
+        responsePayload = { isPlausible: 1, reasoning: 'Non-boolean number' };
+        const resNum = await evaluatePlausibility('ctx', 'out', {
+            provider: 'ollama',
+            apiUrl: mock.apiUrl,
+            model: 'mock'
+        });
+        assert.equal(resNum.isPlausible, false);
+
+        responsePayload = { isPlausible: true, reasoning: 'Explicit boolean true' };
+        const resBool = await evaluatePlausibility('ctx', 'out', {
+            provider: 'ollama',
+            apiUrl: mock.apiUrl,
+            model: 'mock'
+        });
+        assert.equal(resBool.isPlausible, true);
+    } finally {
+        await mock.close();
+    }
+});

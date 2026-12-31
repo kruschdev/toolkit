@@ -178,7 +178,15 @@ ${specText}
 ${filesPayload}`;
 
     const result = await chatJson(systemPrompt, userMessage, { ...llmConfig, temperature: llmConfig?.temperature ?? 0.0 }, { bypassCascade: true });
-    const findings = Array.isArray(result?.findings) ? result.findings : [];
+    const hasValidFindings = Boolean(result && typeof result === 'object' && Array.isArray(result.findings));
+    const findings = hasValidFindings
+        ? result.findings
+        : [{
+            file: files.length === 1 ? (files[0]?.path || 'spec') : 'aggregate',
+            invariant: 'INVALID-AUDIT-RESPONSE',
+            description: 'Primary auditor returned an invalid or malformed response without a findings array.',
+            severity: 'CRITICAL'
+        }];
 
     return {
         passNumber,
@@ -186,9 +194,9 @@ ${filesPayload}`;
         isReferee: false,
         model: llmConfig?.model || 'unknown',
         provider: llmConfig?.provider || 'unknown',
-        summary: result?.summary || "Audit pass completed.",
+        summary: result?.summary || (hasValidFindings ? 'Audit pass completed.' : 'Invalid auditor response.'),
         findings,
-        isClean: findings.length === 0,
+        isClean: hasValidFindings && findings.length === 0,
         timestamp: new Date().toISOString()
     };
 }
@@ -245,7 +253,15 @@ ${specText}
 ${filesPayload}`;
 
     const result = await chatJson(systemPrompt, userMessage, { ...llmConfig, temperature: llmConfig?.temperature ?? 0.0 }, { bypassCascade: true });
-    const findings = Array.isArray(result?.findings) ? result.findings : [];
+    const hasValidFindings = Boolean(result && typeof result === 'object' && Array.isArray(result.findings));
+    const findings = hasValidFindings
+        ? result.findings
+        : [{
+            file: files.length === 1 ? (files[0]?.path || 'spec') : 'aggregate',
+            invariant: 'INVALID-REFEREE-RESPONSE',
+            description: 'Independent referee returned an invalid or malformed response without a findings array.',
+            severity: 'CRITICAL'
+        }];
 
     return {
         passNumber,
@@ -253,9 +269,9 @@ ${filesPayload}`;
         isReferee: true,
         model: llmConfig?.model || 'unknown',
         provider: llmConfig?.provider || 'unknown',
-        summary: result?.summary || "Independent referee pass completed.",
+        summary: result?.summary || (hasValidFindings ? 'Independent referee pass completed.' : 'Invalid referee response.'),
         findings,
-        isClean: findings.length === 0,
+        isClean: hasValidFindings && findings.length === 0,
         timestamp: new Date().toISOString()
     };
 }
@@ -348,25 +364,35 @@ export async function runSystemOneRefereeAuditPass({ specText, files, llmConfig,
         },
     });
 
-    const a = res.answers || {};
+    const a = (res?.answers && typeof res.answers === 'object' && !Array.isArray(res.answers)) ? res.answers : {};
+    const verdictChoice = a.verdict?.choice;
+    const hasRecognizedVerdict = verdictChoice === 'clean' || verdictChoice === 'defect_found';
     const verdictProbs = a.verdict?.probabilities && typeof a.verdict.probabilities === 'object' && !Array.isArray(a.verdict.probabilities)
         ? a.verdict.probabilities
         : {};
     const rawDefectProb = Object.hasOwn(verdictProbs, 'defect_found')
         ? verdictProbs.defect_found
-        : (a.verdict?.choice === 'defect_found' ? a.verdict?.confidence : 0);
+        : (verdictChoice === 'defect_found' ? a.verdict?.confidence : 0);
     const defectProb = toFiniteSpecProb(rawDefectProb);
     const violationProb = toFiniteSpecProb(a.has_spec_violation?.noul);
     const bugProb = toFiniteSpecProb(a.has_security_or_logic_bug?.noul);
     const pct = (v) => `${Math.round(Math.max(0, Math.min(1, v)) * 100)}%`;
     const summary = `System-1 independent referee (${res.model}): defect ${pct(defectProb)}, spec_violation ${pct(violationProb)}, bug ${pct(bugProb)}`;
 
+    const attributedFile = files.length === 1 ? (files[0]?.path || 'spec') : 'aggregate';
     const findings = [];
-    if (a.verdict?.choice === 'defect_found' && defectProb >= 0.65 && (violationProb >= 0.60 || bugProb >= 0.60)) {
+    if (!hasRecognizedVerdict) {
+        findings.push({
+            file: attributedFile,
+            invariant: 'SYSTEM-ONE-INVALID-VERDICT',
+            description: `System-1 referee returned an unrecognized or missing verdict (${String(verdictChoice ?? 'missing')}).`,
+            severity: 'CRITICAL',
+        });
+    } else if (verdictChoice === 'defect_found' && defectProb >= 0.65 && (violationProb >= 0.60 || bugProb >= 0.60)) {
         const sevRaw = String(a.severity?.choice || 'WARNING').toUpperCase();
         const severity = ['CRITICAL', 'WARNING', 'NIT'].includes(sevRaw) ? sevRaw : 'WARNING';
         findings.push({
-            file: files[0]?.path || 'spec',
+            file: attributedFile,
             invariant: 'SYSTEM-ONE-SPEC-GATE',
             description: `System-1 referee flagged specification/logic defect (${summary}).`,
             severity,
@@ -381,7 +407,7 @@ export async function runSystemOneRefereeAuditPass({ specText, files, llmConfig,
         provider: 'systemone',
         summary,
         findings,
-        isClean: findings.length === 0,
+        isClean: hasRecognizedVerdict && findings.length === 0,
         timestamp: new Date().toISOString(),
     };
 }
@@ -479,7 +505,7 @@ export async function runThreeFamilyRefereeAudit({
     }));
     const hasContagion = consensus.some(c => c.hasContagion);
     const conv = checkConvergence(passes, requiredZeroPasses);
-    const allPassesClean = passes.every(p => p.isClean);
+    const allPassesClean = passes.every(p => p.isClean && Array.isArray(p.findings) && p.findings.length === 0);
 
     return {
         isConverged: allPassesClean && conv.isConverged && !hasContagion,
@@ -518,11 +544,19 @@ export function createSpecAuditRunner(options = {}) {
          * Records an external or manual audit pass.
          */
         recordPass: (passResult) => {
+            const hasValidFindings = Boolean(passResult && typeof passResult === 'object' && Array.isArray(passResult.findings));
             const normalized = {
                 passNumber: passResult.passNumber || history.length + 1,
                 role: passResult.role || (passResult.isReferee ? 'independent_referee' : 'primary_auditor'),
                 isReferee: !!passResult.isReferee,
-                findings: Array.isArray(passResult.findings) ? passResult.findings : [],
+                findings: hasValidFindings
+                    ? passResult.findings
+                    : [{
+                        file: 'spec',
+                        invariant: 'INVALID-AUDIT-RESPONSE',
+                        description: 'Recorded audit pass omitted a valid findings array.',
+                        severity: 'CRITICAL'
+                    }],
                 summary: passResult.summary || "",
                 timestamp: passResult.timestamp || new Date().toISOString()
             };
@@ -764,7 +798,7 @@ const RETRACTION_TAIL_RE = /^\s*(?:[,.;:—–-]|\s)*(?:this\s+is\s+(?:not\s+cor
 
 const HEDGE_COMMITMENT_RE = /\b(?:maybe|perhaps|possibly|probably|might\s+be|not\s+sure|rough\s+guess)\s+[-+]?\d/i;
 
-const ANCHORED_ANSWER_RE = /(?:therefore,?\s+the\s+(?:final\s+)?answer\s+is|the\s+final\s+answer\s+is|final\s+answer\s*[:=]|answer\s*[:=])\s*([^\n.?!;]+)/gi;
+const ANCHORED_ANSWER_RE = /(?:therefore,?\s+the\s+(?:final\s+)?answer\s+is|the\s+final\s+answer\s+is|final\s+answer\s*[:=]|answer\s*[:=])\s*((?:[^\n.?!;]|\.(?=\d))+)/gi;
 
 function isTruncatedSignal(finishReason = null, truncated = false) {
     if (truncated === true) return true;
@@ -913,6 +947,10 @@ function defaultCompareCommittedAnswers(committed, reference) {
     const normRef = normalizeCommittedValue(reference);
     if (normA === null || normRef === null) return false;
     if (normA === normRef) return true;
+    const intRe = /^[+-]?\d+$/;
+    if (intRe.test(normA) && intRe.test(normRef)) {
+        return BigInt(normA.replace(/^\+/, '')) === BigInt(normRef.replace(/^\+/, ''));
+    }
     const numA = Number(normA);
     const numRef = Number(normRef);
     if (Number.isFinite(numA) && Number.isFinite(numRef)) {

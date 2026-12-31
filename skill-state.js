@@ -77,19 +77,21 @@ export function createSkillStateManager(options = {}) {
         throw new Error("SKILL.state manager requires an immutable skill specification string.");
     }
 
-    let currentState = JSON.parse(JSON.stringify(initialState));
+    const cloneState = (value) => JSON.parse(JSON.stringify(value));
+
+    let currentState = cloneState(initialState);
     let stepCount = 0;
     const snapshots = [];
     const executionLedger = []; // Compact metadata ledger (no raw reasoning logs)
 
     // Save initial state snapshot
-    snapshots.push({ step: 0, state: JSON.parse(JSON.stringify(currentState)), timestamp: Date.now() });
+    snapshots.push({ step: 0, state: cloneState(currentState), timestamp: Date.now() });
 
     return {
         getSkillSpec: () => skillSpec,
-        getState: () => JSON.parse(JSON.stringify(currentState)),
+        getState: () => cloneState(currentState),
         getStepCount: () => stepCount,
-        getExecutionLedger: () => [...executionLedger],
+        getExecutionLedger: () => executionLedger.map(entry => ({ ...entry })),
 
         /**
          * Formats the strictly bounded input prompt for step t:
@@ -135,31 +137,36 @@ export function createSkillStateManager(options = {}) {
             if (typeof stateDelta !== 'object' || stateDelta === null || Array.isArray(stateDelta)) {
                 return {
                     success: false,
-                    updatedState: currentState,
+                    updatedState: cloneState(currentState),
                     step: stepCount,
                     evictedReasoningLength: 0,
                     error: "stateDelta must be a non-null key-value object."
                 };
             }
 
-            // Propose candidate state
-            const candidateState = {
-                ...currentState,
-                ...stateDelta,
+            // Deep-clone incoming state before validation and commit
+            const clonedDelta = cloneState(stateDelta);
+            const candidateState = cloneState({
+                ...cloneState(currentState),
+                ...clonedDelta,
                 _lastUpdatedStep: stepCount + 1,
                 _lastUpdatedTimestamp: Date.now()
-            };
+            });
 
-            // Run validator if provided
+            // Run validator if provided (pass isolated clones so validator mutations cannot corrupt state)
             if (typeof stateValidator === 'function') {
-                const validationResult = stateValidator(candidateState, currentState, stateDelta);
+                const validationResult = stateValidator(
+                    cloneState(candidateState),
+                    cloneState(currentState),
+                    cloneState(clonedDelta)
+                );
                 if (validationResult === false || (typeof validationResult === 'object' && validationResult.valid === false)) {
                     const errMsg = (typeof validationResult === 'object' && validationResult.error) 
                         ? validationResult.error 
                         : "State mutation failed validation.";
                     return {
                         success: false,
-                        updatedState: currentState,
+                        updatedState: cloneState(currentState),
                         step: stepCount,
                         evictedReasoningLength: 0,
                         error: errMsg
@@ -169,7 +176,7 @@ export function createSkillStateManager(options = {}) {
 
             // Commit state mutation
             stepCount++;
-            currentState = candidateState;
+            currentState = cloneState(candidateState);
 
             // Evict intermediate reasoning trace from persistent memory
             const evictedReasoningLength = intermediateReasoning ? intermediateReasoning.length : 0;
@@ -183,14 +190,14 @@ export function createSkillStateManager(options = {}) {
             });
 
             // Save snapshot
-            snapshots.push({ step: stepCount, state: JSON.parse(JSON.stringify(currentState)), timestamp: Date.now() });
+            snapshots.push({ step: stepCount, state: cloneState(currentState), timestamp: Date.now() });
             if (snapshots.length > maxSnapshots) {
                 snapshots.shift();
             }
 
             return {
                 success: true,
-                updatedState: JSON.parse(JSON.stringify(currentState)),
+                updatedState: cloneState(currentState),
                 step: stepCount,
                 evictedReasoningLength
             };
@@ -203,14 +210,20 @@ export function createSkillStateManager(options = {}) {
          * @returns {{ restored: boolean, step: number, state: object }}
          */
         rollback: (targetStep) => {
-            const found = snapshots.find(s => s.step === targetStep);
-            if (!found) {
-                return { restored: false, step: stepCount, state: currentState };
+            const idx = snapshots.findIndex(s => s.step === targetStep);
+            if (idx === -1) {
+                return { restored: false, step: stepCount, state: cloneState(currentState) };
             }
 
-            currentState = JSON.parse(JSON.stringify(found.state));
+            const found = snapshots[idx];
+            snapshots.length = idx + 1;
+            const keptLedger = executionLedger.filter(entry => entry.step <= targetStep);
+            executionLedger.length = 0;
+            executionLedger.push(...keptLedger);
+
+            currentState = cloneState(found.state);
             stepCount = found.step;
-            return { restored: true, step: stepCount, state: currentState };
+            return { restored: true, step: stepCount, state: cloneState(currentState) };
         },
 
         /**

@@ -93,6 +93,7 @@ export async function evaluateSkillTransfer({ skillMarkdown, taskPrompt, executo
     } else {
         // Basic heuristic: with-skill output should have greater structure/clarity
         passed = withSkillOutput.length > 50 && !withSkillOutput.includes("I cannot");
+        transferScore = passed ? 1.0 : 0.0;
     }
 
     return {

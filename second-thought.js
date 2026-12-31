@@ -111,7 +111,23 @@ Current State: ${JSON.stringify(context.state || {}, null, 2)}`;
 
             const obs = execResult.result;
             const obsText = typeof obs === 'string' ? obs : JSON.stringify(obs || '');
-            const isError = obs?.isError || /error|failed|exception|fatal|denied/i.test(obsText);
+            let isError;
+            if (obs && typeof obs === 'object' && typeof obs.isError === 'boolean') {
+                isError = obs.isError;
+            } else if (obs && typeof obs === 'object' && typeof obs.ok === 'boolean') {
+                isError = !obs.ok;
+            } else {
+                isError = /error|failed|exception|fatal|denied/i.test(obsText);
+            }
+
+            const matchesExpectedSignature = (hypothesis) => {
+                const sig = hypothesis?.expectedObservationSignature;
+                if (sig === undefined || sig === null) return true;
+                if (sig instanceof RegExp) return sig.test(obsText);
+                const trimmed = String(sig).trim();
+                if (!trimmed) return true;
+                return obsText.toLowerCase().includes(trimmed.toLowerCase());
+            };
 
             // 4. Match observation against speculative branches
             let matchedBranch = 'DIVERGENT';
@@ -120,12 +136,12 @@ Current State: ${JSON.stringify(context.state || {}, null, 2)}`;
             let speculationHit = false;
 
             if (speculativeBranches) {
-                if (!isError && speculativeBranches.successHypothesis) {
+                if (!isError && speculativeBranches.successHypothesis && matchesExpectedSignature(speculativeBranches.successHypothesis)) {
                     matchedBranch = 'SUCCESS';
                     nextAction = speculativeBranches.successHypothesis.nextAction || null;
                     contingencyReasoning = speculativeBranches.successHypothesis.reasoning || "Speculative success branch matched.";
                     speculationHit = true;
-                } else if (isError && speculativeBranches.failureHypothesis) {
+                } else if (isError && speculativeBranches.failureHypothesis && matchesExpectedSignature(speculativeBranches.failureHypothesis)) {
                     matchedBranch = 'FAILURE';
                     nextAction = speculativeBranches.failureHypothesis.recoveryAction || null;
                     contingencyReasoning = speculativeBranches.failureHypothesis.reasoning || "Speculative error recovery branch matched.";

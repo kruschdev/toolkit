@@ -50,9 +50,18 @@ ${generatedOutput}`;
 
     const result = await chatJson(systemPrompt, userMessage, resolvedConfig, options);
     
+    const rawPlausible = result?.isPlausible;
+    let isPlausible = false;
+    if (typeof rawPlausible === 'boolean') {
+        isPlausible = rawPlausible;
+    } else if (typeof rawPlausible === 'string') {
+        const normalized = rawPlausible.trim().toLowerCase();
+        isPlausible = normalized === 'true';
+    }
+
     return {
-        isPlausible: !!result.isPlausible,
-        reason: result.reasoning || "No reason provided."
+        isPlausible,
+        reason: result?.reasoning || "No reason provided."
     };
 }
 

@@ -545,6 +545,16 @@ function evaluateAgainstFloor(toolName, args, mergedRules, mergedProtectedPaths,
 export function createFrozenPolicyFloor(options = {}) {
     const extraRules = Array.isArray(options?.extraRules) ? options.extraRules : [];
     const customPaths = Array.isArray(options?.protectedPaths) ? options.protectedPaths : [];
+    const seenRuleIds = new Set(HARDLINE_POLICY_RULES.map((rule) => rule.id));
+    for (const rule of extraRules) {
+        const ruleId = typeof rule?.id === 'string' ? rule.id.trim() : '';
+        if (ruleId && seenRuleIds.has(ruleId)) {
+            throw new Error(`POLICY_RULE_SELFTEST_FAILED: Duplicate policy rule id "${ruleId}" cannot override an existing floor rule.`);
+        }
+        if (ruleId) {
+            seenRuleIds.add(ruleId);
+        }
+    }
     const mergedRules = deepFreeze([
         ...HARDLINE_POLICY_RULES,
         ...extraRules.map((rule) => ({ ...rule, severity: 'FORBIDDEN' }))
@@ -1031,7 +1041,11 @@ function scoreToolBm25(index, queryTokens, maxResults) {
         }
     }
 
-    scored.sort((a, bItem) => (bItem.score !== a.score ? bItem.score - a.score : String(a.tool.name).localeCompare(String(bItem.tool.name))));
+    scored.sort((a, bItem) => (
+        bItem.score !== a.score
+            ? bItem.score - a.score
+            : String(a.tool?.name || a.tool?.function?.name || '').localeCompare(String(bItem.tool?.name || bItem.tool?.function?.name || ''))
+    ));
     return scored.slice(0, maxResults);
 }
 
@@ -1046,14 +1060,17 @@ function scoreToolBm25(index, queryTokens, maxResults) {
 function executeBridgeSearch(state, query, limit) {
     const boundedLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : state.defaultLimit;
     const rawQuery = String(query ?? '').trim();
-    const toMatchSummary = (tool, score) => ({
-        name: tool.name,
-        title: tool.title || tool.annotations?.title || tool.name,
-        component: tool.component || null,
-        description: tool.description || '',
-        score: Number(score.toFixed(4)),
-        pinned: state.pinnedSet.has(tool.name)
-    });
+    const toMatchSummary = (tool, score) => {
+        const toolName = tool?.name || tool?.function?.name || '';
+        return {
+            name: toolName,
+            title: tool?.title || tool?.annotations?.title || toolName,
+            component: tool?.component || null,
+            description: tool?.description || tool?.function?.description || '',
+            score: Number(score.toFixed(4)),
+            pinned: state.pinnedSet.has(toolName)
+        };
+    };
 
     if (rawQuery === '*') {
         const matches = state.toolList.slice(0, boundedLimit).map((tool) => toMatchSummary(tool, 1));
@@ -1093,17 +1110,18 @@ function executeBridgeDescribe(toolByName, toolName) {
             data: { toolName: key || null, error: 'TOOL_NOT_FOUND' }
         };
     }
+    const targetName = target?.name || target?.function?.name || '';
     return {
         ok: true,
         tool: 'tool_describe',
-        summary: `Retrieved schema for "${target.name}".`,
+        summary: `Retrieved schema for "${targetName}".`,
         data: {
-            name: target.name,
-            title: target.title || target.annotations?.title || target.name,
-            component: target.component || null,
-            description: target.description || '',
-            inputSchema: target.inputSchema || target.parameters || { type: 'object', properties: {} },
-            annotations: target.annotations || null,
+            name: targetName,
+            title: target?.title || target?.annotations?.title || targetName,
+            component: target?.component || null,
+            description: target?.description || target?.function?.description || '',
+            inputSchema: target?.inputSchema || target?.parameters || target?.function?.parameters || { type: 'object', properties: {} },
+            annotations: target?.annotations || null,
             schema: target
         }
     };

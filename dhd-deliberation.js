@@ -72,13 +72,17 @@ export function extractTrajectoryValue(candidates = []) {
 
     // 2. Extract common invariants across successful candidates
     if (successfulCandidates.length > 0) {
-        // Collect steps or tools used by all successful candidates
+        // Collect unique steps or tools used per successful candidate
         const successfulStepsMap = new Map();
         for (const sc of successfulCandidates) {
             const steps = Array.isArray(sc.steps) ? sc.steps : [];
+            const seenSteps = new Set();
             for (const s of steps) {
                 const name = s.name || s.tool || s.action || String(s);
-                successfulStepsMap.set(name, (successfulStepsMap.get(name) || 0) + 1);
+                if (!seenSteps.has(name)) {
+                    seenSteps.add(name);
+                    successfulStepsMap.set(name, (successfulStepsMap.get(name) || 0) + 1);
+                }
             }
         }
 

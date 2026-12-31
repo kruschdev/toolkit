@@ -19,16 +19,18 @@ import { chatJson } from './llm.js';
 export async function applySkillPatch(filePath, edits) {
     let content = await fs.readFile(filePath, 'utf8');
     
-    // Protect slow-update block
-    const slowUpdateRegex = /(<!--\s*SLOW_UPDATE_START\s*-->[\s\S]*?<!--\s*SLOW_UPDATE_END\s*-->)/;
-    const slowUpdateMatch = content.match(slowUpdateRegex);
-    const slowUpdatePlaceholder = "___SLOW_UPDATE_PROTECTED_BLOCK___";
-    let slowUpdateBlock = "";
-
-    if (slowUpdateMatch) {
-        slowUpdateBlock = slowUpdateMatch[1];
-        content = content.replace(slowUpdateBlock, slowUpdatePlaceholder);
+    // Protect all slow-update blocks with distinct collision-free placeholders
+    const slowUpdateRegex = /(<!--\s*SLOW_UPDATE_START\s*-->[\s\S]*?<!--\s*SLOW_UPDATE_END\s*-->)/g;
+    let placeholderPrefix = "___SLOW_UPDATE_PROTECTED_BLOCK_";
+    while (content.includes(placeholderPrefix)) {
+        placeholderPrefix += "X_";
     }
+    const protectedBlocks = [];
+    content = content.replace(slowUpdateRegex, (match) => {
+        const placeholder = `${placeholderPrefix}${protectedBlocks.length}___`;
+        protectedBlocks.push({ placeholder, block: match });
+        return placeholder;
+    });
 
     // Apply each edit operation sequentially with graceful error isolation
     let appliedCount = 0;
@@ -46,9 +48,9 @@ export async function applySkillPatch(filePath, edits) {
         throw lastErr;
     }
 
-    // Restore slow-update block
-    if (slowUpdateMatch) {
-        content = content.replace(slowUpdatePlaceholder, slowUpdateBlock);
+    // Restore all slow-update blocks using replacer callbacks to preserve literal $ sequences
+    for (const { placeholder, block } of protectedBlocks) {
+        content = content.replace(placeholder, () => block);
     }
 
     await fs.writeFile(filePath, content, 'utf8');
@@ -82,13 +84,13 @@ function executeEditOp(content, edit) {
         }
         case 'replace': {
             if (content.includes(target)) {
-                return content.replace(target, newContent);
+                return content.replace(target, () => newContent);
             }
             // Fallback to fuzzy regex match
             const escapedTarget = target.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             const targetRegex = new RegExp(escapedTarget.replace(/\s+/g, '\\s+'));
             if (!targetRegex.test(content)) throw new Error(`Target not found for replace: "${target}"`);
-            return content.replace(targetRegex, newContent);
+            return content.replace(targetRegex, () => newContent);
         }
         case 'delete': {
             if (content.includes(target)) {

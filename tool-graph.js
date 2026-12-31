@@ -1319,11 +1319,14 @@ export function createToolGraph(tools = [], options = {}) {
         const success = Boolean(params?.success);
         const { intentSignature } = maskTaskEntities(task);
 
-        let intentEdges = intentSolvedStore.get(intentSignature);
-        if (!intentEdges) {
-            intentEdges = new Map();
-            intentSolvedStore.set(intentSignature, intentEdges);
-        }
+        let intentEdges = intentSolvedStore.get(intentSignature) || null;
+        const ensureIntentEdges = () => {
+            if (!intentEdges) {
+                intentEdges = new Map();
+                intentSolvedStore.set(intentSignature, intentEdges);
+            }
+            return intentEdges;
+        };
 
         const updatedIntentWeights = Object.create(null);
         const updatedNextWeights = Object.create(null);
@@ -1333,9 +1336,13 @@ export function createToolGraph(tools = [], options = {}) {
             for (let idx = 0; idx < executedTools.length; idx++) {
                 const toolName = executedTools[idx];
                 const stepScale = idx === 0 ? 1.0 : 0.2;
-                const prev = intentEdges.get(toolName) || 0;
-                setBoundedEdgeWeight(intentEdges, toolName, prev + cfg.successBoost * stepScale);
-                updatedIntentWeights[toolName] = intentEdges.get(toolName) || 0;
+                const prev = intentEdges?.get(toolName) || 0;
+                const nextWeight = prev + cfg.successBoost * stepScale;
+                if (nextWeight > 0) {
+                    const edges = ensureIntentEdges();
+                    setBoundedEdgeWeight(edges, toolName, nextWeight);
+                    updatedIntentWeights[toolName] = edges.get(toolName) || 0;
+                }
             }
 
             for (let idx = 0; idx < executedTools.length - 1; idx++) {
@@ -1349,11 +1356,13 @@ export function createToolGraph(tools = [], options = {}) {
                 updatedNextWeights[`${fromTool}->${toTool}`] = nextMap.get(toTool) || 0;
             }
         } else {
-            for (const toolName of executedTools) {
-                if (intentEdges.has(toolName)) {
-                    const prev = intentEdges.get(toolName) || 0;
-                    setBoundedEdgeWeight(intentEdges, toolName, prev - cfg.failurePenalty);
-                    updatedIntentWeights[toolName] = intentEdges.get(toolName) || 0;
+            if (intentEdges) {
+                for (const toolName of executedTools) {
+                    if (intentEdges.has(toolName)) {
+                        const prev = intentEdges.get(toolName) || 0;
+                        setBoundedEdgeWeight(intentEdges, toolName, prev - cfg.failurePenalty);
+                        updatedIntentWeights[toolName] = intentEdges.get(toolName) || 0;
+                    }
                 }
             }
 
@@ -1402,15 +1411,19 @@ export function createToolGraph(tools = [], options = {}) {
                 const producers = graph.producersByType.get(matchedType) || [];
                 for (const prodName of producers) {
                     if (executedTools.includes(prodName)) continue;
-                    const prev = intentEdges.get(prodName) || 0;
-                    setBoundedEdgeWeight(intentEdges, prodName, prev + cfg.gapBoost);
-                    updatedIntentWeights[prodName] = intentEdges.get(prodName) || 0;
-                    gapProducersBoosted.push({ missingType: matchedType, producer: prodName, weight: intentEdges.get(prodName) || 0 });
+                    const prev = intentEdges?.get(prodName) || 0;
+                    const nextWeight = prev + cfg.gapBoost;
+                    if (nextWeight > 0) {
+                        const edges = ensureIntentEdges();
+                        setBoundedEdgeWeight(edges, prodName, nextWeight);
+                        updatedIntentWeights[prodName] = edges.get(prodName) || 0;
+                        gapProducersBoosted.push({ missingType: matchedType, producer: prodName, weight: edges.get(prodName) || 0 });
+                    }
                 }
             }
         }
 
-        if (intentEdges.size === 0) {
+        if (intentEdges && intentEdges.size === 0) {
             intentSolvedStore.delete(intentSignature);
         }
 

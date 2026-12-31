@@ -38,9 +38,9 @@ export class SparsePROptimizer {
    * @param {number} [options.residualWeight=0.85] - Weight factor for residual probe reconstruction
    */
   constructor(options = {}) {
-    this.targetSparsity = options.targetSparsity || 0.60;
+    this.targetSparsity = options.targetSparsity ?? 0.60;
     this.blockSize = options.blockSize || 16;
-    this.residualWeight = options.residualWeight || 0.85;
+    this.residualWeight = options.residualWeight ?? 0.85;
   }
 
   /**

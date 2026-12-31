@@ -9,12 +9,22 @@
 import { existsSync, readFileSync } from 'fs';
 import { SpatialKnowledgeGraph, SpatialNode, InfrastructureEdge } from './spatial-kg.js';
 
+function normalizePosition(pos, fallback = [0, 0, 0]) {
+  if (Array.isArray(pos)) {
+    return [pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0];
+  }
+  if (pos && typeof pos === 'object') {
+    return [pos.x ?? 0, pos.y ?? 0, pos.z ?? 0];
+  }
+  return fallback;
+}
+
 export class MatterportSweepStation {
   /**
    * @param {object} params
    * @param {string} params.sweepId - Unique sweep node ID (e.g. 'sweep_01_kitchen')
    * @param {string} params.label - Human label (e.g. 'Kitchen Island Station')
-   * @param {Array<number>} params.position - [x, y, z] metric 3D position
+   * @param {Array<number>|{ x: number, y: number, z: number }} params.position - [x, y, z] or { x, y, z } metric 3D position
    * @param {Array<number>} [params.rotation] - [yaw, pitch, roll] in degrees
    * @param {string} [params.panoramaUrl] - URL or path to 360 equirectangular image
    * @param {string} [params.room] - Room / Zone name
@@ -22,7 +32,7 @@ export class MatterportSweepStation {
   constructor({ sweepId, label, position, rotation = [0, 0, 0], panoramaUrl = null, room = 'general' }) {
     this.sweepId = sweepId;
     this.label = label || sweepId;
-    this.position = position; // [x, y, z]
+    this.position = normalizePosition(position); // [x, y, z]
     this.rotation = rotation;
     this.panoramaUrl = panoramaUrl;
     this.room = room;
@@ -64,7 +74,8 @@ export class MatterportImporter {
 
     const sweeps = raw.sweeps || raw.nodes || (Array.isArray(raw) ? raw : []);
     for (const [idx, s] of sweeps.entries()) {
-      const pos = s.position || s.pose?.translation || [s.x || 0, s.y || 0, s.z || 0];
+      const rawPos = s.position ?? s.pose?.translation ?? [s.x ?? 0, s.y ?? 0, s.z ?? 0];
+      const pos = normalizePosition(rawPos);
       const rot = s.rotation || s.pose?.rotation || [0, 0, 0];
       const sweepId = s.id || s.uuid || `sweep_${idx + 1}`;
       const label = s.label || s.name || `Station ${idx + 1} (${s.room || 'Interior'})`;
@@ -93,17 +104,14 @@ export class MatterportImporter {
     const sweeps = matterportMeta.sweepStations || [];
 
     for (const sweep of sweeps) {
+      const [x, y, z] = normalizePosition(sweep.position);
       // Add or update spatial station node
       graph.addNode(new SpatialNode({
         id: `station-${sweep.sweepId}`,
         name: sweep.label,
         type: 'zone',
         zone: sweep.room,
-        location: {
-          x: sweep.position[0],
-          y: sweep.position[1],
-          z: sweep.position[2]
-        },
+        location: { x, y, z },
         specs: {
           matterportSweepId: sweep.sweepId,
           panoramaUrl: sweep.panoramaUrl

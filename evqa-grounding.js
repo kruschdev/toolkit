@@ -135,9 +135,10 @@ export class EvidenceGroundingEngine {
    * Hydrate from JSON
    */
   static fromJSON(json) {
-    const engine = new EvidenceGroundingEngine(json.propertyId || 'demo-property');
-    if (Array.isArray(json.evidence)) {
-      for (const e of json.evidence) engine.indexEvidence(e);
+    const data = typeof json === 'string' ? JSON.parse(json) : (json || {});
+    const engine = new EvidenceGroundingEngine(data.propertyId || 'demo-property');
+    if (Array.isArray(data.evidence)) {
+      for (const e of data.evidence) engine.indexEvidence(e);
     }
     return engine;
   }

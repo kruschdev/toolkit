@@ -301,6 +301,9 @@ export function createSelfImprovementMemory(initialState = {}) {
             benchmark: raw.benchmark ? String(raw.benchmark).trim() : null,
             policyModel: raw.policyModel ? String(raw.policyModel).trim() : null,
             moduleName: raw.moduleName ? String(raw.moduleName).trim() : null,
+            ...(typeof raw.originAttemptId === 'string' && raw.originAttemptId.trim()
+                ? { originAttemptId: raw.originAttemptId.trim() }
+                : {}),
             timestamp: raw.timestamp ? String(raw.timestamp) : new Date().toISOString()
         };
     }
@@ -324,6 +327,23 @@ export function createSelfImprovementMemory(initialState = {}) {
                 }
                 target.opened_round = Math.min(target.opened_round, openedRound);
                 target.attempts.push(...incomingAttempts);
+                if (
+                    Number.isInteger(rawProblem.last_used_round) ||
+                    Number.isInteger(rawProblem.usage_count)
+                ) {
+                    const prevMeta = lessonUsage.get(target.id) || {
+                        lastUsedRound: target.opened_round,
+                        usageCount: 0
+                    };
+                    lessonUsage.set(target.id, {
+                        lastUsedRound: Number.isInteger(rawProblem.last_used_round)
+                            ? Math.max(prevMeta.lastUsedRound, rawProblem.last_used_round)
+                            : prevMeta.lastUsedRound,
+                        usageCount: Number.isInteger(rawProblem.usage_count) && rawProblem.usage_count >= 0
+                            ? prevMeta.usageCount + rawProblem.usage_count
+                            : prevMeta.usageCount
+                    });
+                }
             } else {
                 const id = rawProblem.id ? String(rawProblem.id).trim() : allocateProblemId();
                 const matchNum = /^P(\d+)$/i.exec(id);
@@ -465,7 +485,29 @@ export function createSelfImprovementMemory(initialState = {}) {
             const sourceEntry = problems[sourceIdx];
             const targetEntry = problems[targetIdx];
             targetEntry.opened_round = Math.min(targetEntry.opened_round, sourceEntry.opened_round);
-            targetEntry.attempts = [...targetEntry.attempts, ...sourceEntry.attempts].sort(
+            const targetByKey = new Map();
+            for (const existingAttempt of targetEntry.attempts) {
+                const key = `${existingAttempt.round}.${existingAttempt.sample}`;
+                if (!targetByKey.has(key)) targetByKey.set(key, []);
+                targetByKey.get(key).push(existingAttempt);
+            }
+            const mergedSourceAttempts = sourceEntry.attempts.map((srcAttempt) => {
+                const key = `${srcAttempt.round}.${srcAttempt.sample}`;
+                const colliding = targetByKey.get(key);
+                if (colliding && colliding.length > 0) {
+                    for (const tAttempt of colliding) {
+                        if (!tAttempt.originAttemptId) {
+                            tAttempt.originAttemptId = `${targetEntry.id}@R${tAttempt.round}.${tAttempt.sample}`;
+                        }
+                    }
+                    return {
+                        ...srcAttempt,
+                        originAttemptId: srcAttempt.originAttemptId || `${sourceEntry.id}@R${srcAttempt.round}.${srcAttempt.sample}`
+                    };
+                }
+                return srcAttempt;
+            });
+            targetEntry.attempts = [...targetEntry.attempts, ...mergedSourceAttempts].sort(
                 (a, b) => (a.round - b.round) || (a.sample - b.sample)
             );
 
@@ -513,15 +555,22 @@ export function createSelfImprovementMemory(initialState = {}) {
             if (!attemptId || typeof attemptId !== 'string') return null;
             const match = /^\s*([A-Za-z0-9_-]+)@R(-?\d+)\.(-?\d+)\s*$/i.exec(attemptId);
             if (!match) return null;
-            const resolvedPid = resolveProblemId(match[1]);
+            const rawPid = match[1];
+            const resolvedPid = resolveProblemId(rawPid);
             const round = Number(match[2]);
             const sample = Number(match[3]);
             const p = problems.find((item) => item.id === resolvedPid);
             if (!p) return null;
-            const found = p.attempts.find((a) => a.round === round && a.sample === sample);
+            const reqKey = `${rawPid}@R${round}.${sample}`.toLowerCase();
+            const byOrigin = p.attempts.find(
+                (a) => typeof a.originAttemptId === 'string' && a.originAttemptId.toLowerCase() === reqKey
+            );
+            const found = byOrigin
+                || p.attempts.find((a) => !a.originAttemptId && a.round === round && a.sample === sample)
+                || (resolvedPid === rawPid ? p.attempts.find((a) => a.round === round && a.sample === sample) : null);
             if (!found) return null;
             return {
-                attemptId: `${p.id}@R${found.round}.${found.sample}`,
+                attemptId: byOrigin ? byOrigin.originAttemptId : `${p.id}@R${found.round}.${found.sample}`,
                 problemId: p.id,
                 rootCause: p.name,
                 attempt: cloneJson(found)
@@ -540,7 +589,7 @@ export function createSelfImprovementMemory(initialState = {}) {
                 const usageCount = lessonUsage.get(p.id)?.usageCount || 0;
                 for (const a of p.attempts) {
                     rows.push({
-                        attemptId: `${p.id}@R${a.round}.${a.sample}`,
+                        attemptId: a.originAttemptId || `${p.id}@R${a.round}.${a.sample}`,
                         problemId: p.id,
                         rootCause: p.name,
                         round: a.round,
@@ -888,7 +937,19 @@ export function createSelfImprovementMemory(initialState = {}) {
                 next_id: nextId,
                 carried_from: carriedFrom ? cloneJson(carriedFrom) : null,
                 aliases: { ...aliases },
-                problems: cloneJson(problems)
+                problems: problems.map((p) => {
+                    const cloned = cloneJson(p);
+                    const meta = lessonUsage.get(p.id);
+                    if (meta) {
+                        if (Number.isInteger(meta.lastUsedRound)) {
+                            cloned.last_used_round = meta.lastUsedRound;
+                        }
+                        if (Number.isInteger(meta.usageCount) && meta.usageCount >= 0) {
+                            cloned.usage_count = meta.usageCount;
+                        }
+                    }
+                    return cloned;
+                })
             };
         }
     };
@@ -1391,7 +1452,13 @@ export function createRejectionLedger(options = {}) {
 
         const fingerprint = buildFingerprint(raw);
         const now = raw.timestamp ? String(raw.timestamp) : new Date().toISOString();
-        const round = Number.isInteger(raw.round) ? raw.round : 0;
+        const hasExplicitFirstRound = Number.isInteger(raw.firstRound);
+        const hasExplicitLastRound = Number.isInteger(raw.lastRound);
+        const round = Number.isInteger(raw.round)
+            ? raw.round
+            : (hasExplicitLastRound ? raw.lastRound : (hasExplicitFirstRound ? raw.firstRound : 0));
+        const firstRound = hasExplicitFirstRound ? raw.firstRound : round;
+        const lastRound = hasExplicitLastRound ? raw.lastRound : Math.max(firstRound, round);
         const scrubbedExcerpt = scrubTaskIdentifiers(String(raw.ruleExcerpt || raw.rationale || '').trim()).slice(0, 400);
         const hurtIds = uniqueStringList(raw.hurtIds || raw.gateResult?.hurtIds);
         const helpedIds = uniqueStringList(raw.helpedIds || raw.gateResult?.helpedIds);
@@ -1406,7 +1473,8 @@ export function createRejectionLedger(options = {}) {
         if (existingIdx !== -1) {
             const existing = entries.splice(existingIdx, 1)[0];
             existing.rejectCount += 1;
-            existing.lastRound = Math.max(existing.lastRound, round);
+            existing.firstRound = Math.min(existing.firstRound, firstRound);
+            existing.lastRound = Math.max(existing.lastRound, lastRound);
             existing.lastTimestamp = now;
             if (raw.reason || raw.gateResult?.reason) {
                 existing.reason = String(raw.reason || raw.gateResult?.reason);
@@ -1416,8 +1484,14 @@ export function createRejectionLedger(options = {}) {
             }
             if (meanGain !== null) existing.meanGain = meanGain;
             if (hurtPenalty !== null) existing.hurtPenalty = hurtPenalty;
-            if (hurtIds.length > 0) existing.hurtIds = hurtIds;
-            if (helpedIds.length > 0) existing.helpedIds = helpedIds;
+            if (hurtIds.length > 0) {
+                existing.hurtIds = hurtIds;
+                existing.hurtCount = hurtIds.length;
+            }
+            if (helpedIds.length > 0) {
+                existing.helpedIds = helpedIds;
+                existing.helpedCount = helpedIds.length;
+            }
             entries.push(existing);
             trimToWindow();
             return {
@@ -1444,8 +1518,8 @@ export function createRejectionLedger(options = {}) {
             helpedCount: helpedIds.length,
             hurtIds,
             helpedIds,
-            firstRound: round,
-            lastRound: round,
+            firstRound,
+            lastRound,
             rejectCount: Number.isInteger(raw.rejectCount) && raw.rejectCount >= 1 ? raw.rejectCount : 1,
             firstTimestamp: raw.firstTimestamp ? String(raw.firstTimestamp) : now,
             lastTimestamp: raw.lastTimestamp ? String(raw.lastTimestamp) : now
@@ -1619,16 +1693,48 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
                 str = str.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
             }
 
+            const maxBytes = Math.max(0, Number(spec.maxObservationBytes) || 0);
+            const strBuf = Buffer.from(str, 'utf8');
+            const sliceUtf8Head = (buf, budget) => {
+                if (budget <= 0) return '';
+                if (buf.length <= budget) return buf.toString('utf8');
+                let end = budget;
+                while (end > 0 && (buf[end] & 0xC0) === 0x80) end -= 1;
+                return buf.subarray(0, end).toString('utf8');
+            };
+            const sliceUtf8Tail = (buf, budget) => {
+                if (budget <= 0) return '';
+                if (buf.length <= budget) return buf.toString('utf8');
+                let start = buf.length - budget;
+                while (start < buf.length && (buf[start] & 0xC0) === 0x80) start += 1;
+                return buf.subarray(start).toString('utf8');
+            };
+
             let truncated = false;
-            if (Buffer.byteLength(str, 'utf8') > spec.maxObservationBytes) {
+            if (strBuf.length > maxBytes) {
                 truncated = true;
                 if (spec.truncateMiddle) {
-                    const half = Math.floor(spec.maxObservationBytes / 2) - 30;
-                    const head = str.slice(0, half);
-                    const tail = str.slice(-half);
-                    str = `${head}\n... [TRUNCATED ${originalBytes - spec.maxObservationBytes} BYTES BY MODULAR-RSI] ...\n${tail}`;
+                    const marker = `\n... [TRUNCATED ${originalBytes - maxBytes} BYTES BY MODULAR-RSI] ...\n`;
+                    const markerBytes = Buffer.byteLength(marker, 'utf8');
+                    const contentBudget = maxBytes - markerBytes;
+                    if (contentBudget <= 0) {
+                        str = sliceUtf8Head(Buffer.from(marker.trim(), 'utf8'), maxBytes);
+                    } else {
+                        const headBudget = Math.floor(contentBudget / 2);
+                        const tailBudget = contentBudget - headBudget;
+                        const head = sliceUtf8Head(strBuf, headBudget);
+                        const tail = sliceUtf8Tail(strBuf, tailBudget);
+                        str = `${head}${marker}${tail}`;
+                    }
                 } else {
-                    str = str.slice(0, spec.maxObservationBytes) + '\n... [TRUNCATED BY MODULAR-RSI]';
+                    const marker = '\n... [TRUNCATED BY MODULAR-RSI]';
+                    const markerBytes = Buffer.byteLength(marker, 'utf8');
+                    const contentBudget = maxBytes - markerBytes;
+                    if (contentBudget <= 0) {
+                        str = sliceUtf8Head(Buffer.from(marker.trim(), 'utf8'), maxBytes);
+                    } else {
+                        str = sliceUtf8Head(strBuf, contentBudget) + marker;
+                    }
                 }
             }
 
@@ -1661,7 +1767,7 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
             // Check for unknown parameters
             if (!spec.allowUnknownParams) {
                 for (const key of Object.keys(repairedArgs)) {
-                    if (!expectedParams[key]) {
+                    if (!Object.hasOwn(expectedParams, key)) {
                         delete repairedArgs[key];
                     }
                 }
@@ -1688,20 +1794,34 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
 
                 if (spec.enforceSchemaTypes) {
                     if (paramSchema.type === 'number' || paramSchema.type === 'integer') {
-                        if (typeof val === 'string' && !isNaN(Number(val))) {
-                            repairedArgs[paramName] = Number(val);
-                        } else if (typeof val !== 'number') {
+                        if (typeof val === 'string') {
+                            const trimmed = val.trim();
+                            const parsed = trimmed.length > 0 ? Number(trimmed) : NaN;
+                            if (!Number.isFinite(parsed) || (paramSchema.type === 'integer' && !Number.isInteger(parsed))) {
+                                errors.push(`Parameter "${paramName}" expected ${paramSchema.type}, got "${val}"`);
+                            } else {
+                                repairedArgs[paramName] = parsed;
+                            }
+                        } else if (
+                            typeof val !== 'number' ||
+                            !Number.isFinite(val) ||
+                            (paramSchema.type === 'integer' && !Number.isInteger(val))
+                        ) {
                             errors.push(`Parameter "${paramName}" expected type ${paramSchema.type}, got ${typeof val}`);
                         }
                     } else if (paramSchema.type === 'boolean') {
                         if (typeof val === 'string') {
-                            if (val.toLowerCase() === 'true') repairedArgs[paramName] = true;
-                            else if (val.toLowerCase() === 'false') repairedArgs[paramName] = false;
+                            const lower = val.trim().toLowerCase();
+                            if (lower === 'true') repairedArgs[paramName] = true;
+                            else if (lower === 'false') repairedArgs[paramName] = false;
+                            else errors.push(`Parameter "${paramName}" expected boolean, got "${val}"`);
                         } else if (typeof val !== 'boolean') {
                             errors.push(`Parameter "${paramName}" expected boolean, got ${typeof val}`);
                         }
                     } else if (paramSchema.type === 'array' && !Array.isArray(val)) {
                         errors.push(`Parameter "${paramName}" expected array, got ${typeof val}`);
+                    } else if (paramSchema.type === 'object' && (!val || typeof val !== 'object' || Array.isArray(val))) {
+                        errors.push(`Parameter "${paramName}" expected object, got ${Array.isArray(val) ? 'array' : (val === null ? 'null' : typeof val)}`);
                     }
                 }
             }
@@ -2098,14 +2218,16 @@ function sanitizeSpliceSeedMessages(messages) {
                 k -= 1;
             }
             const prev = k >= 0 ? cloned[k] : null;
-            const expectedIds =
+            const isPrevAssistantToolCall = Boolean(
                 prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls)
-                    ? prev.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean)
-                    : [];
+            );
+            const expectedIds = isPrevAssistantToolCall
+                ? prev.tool_calls.map((tc) => String(tc?.id || '')).filter(Boolean)
+                : [];
             const allMatched =
                 expectedIds.length > 0 && expectedIds.every((id) => respondedIds.has(id));
             if (!allMatched) {
-                cloned.splice(Math.max(0, k));
+                cloned.splice(isPrevAssistantToolCall ? Math.max(0, k) : Math.max(0, k + 1));
                 continue;
             }
         }

@@ -594,41 +594,70 @@ export function createVldScalingEngine(config = {}) {
                     ? options.signatureFn
                     : s => (typeof s === 'string' ? s : JSON.stringify(s));
 
-            // Group steps by passNumber so we can check fixed-point convergence at pass boundaries
-            const maxPass = compiled.layerStepMetadata.reduce((m, s) => Math.max(m, s.passNumber), 1);
+            const cloneCheckpointState = value => {
+                if (value === null || typeof value !== 'object') return value;
+                try {
+                    return structuredClone(value);
+                } catch {
+                    return JSON.parse(JSON.stringify(value));
+                }
+            };
 
-            for (let pass = 1; pass <= maxPass; pass++) {
-                const stepsInPass = compiled.layerStepMetadata.filter(s => s.passNumber === pass);
-                for (const stepMeta of stepsInPass) {
+            if (compiled.pattern === VLD_PATTERNS.SEQUENCE) {
+                // Execute SEQUENCE strictly in compiled adjacent-layer order: [L0, L0, ..., L1, L1, ...]
+                for (const stepMeta of compiled.layerStepMetadata) {
                     const fn = baseLayerFns[stepMeta.baseLayerIndex];
                     currentState = await fn(currentState, stepMeta);
                     stepsExecuted++;
                 }
 
-                const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, pass) : undefined;
+                const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, 1) : undefined;
                 const stateSignature = signatureFn(currentState);
-
                 passHistory.push({
-                    passNumber: pass,
-                    vldFactor: pass - 1,
+                    passNumber: 1,
+                    vldFactor: compiled.vldFactor,
                     effectiveDepth: stepsExecuted,
                     score,
                     stateSignature,
-                    stateSnapshot: currentState
+                    stateSnapshot: cloneCheckpointState(currentState)
                 });
+            } else {
+                // Group steps by passNumber so we can check fixed-point convergence at pass boundaries
+                const maxPass = compiled.layerStepMetadata.reduce((m, s) => Math.max(m, s.passNumber), 1);
 
-                if (passHistory.length >= 2) {
-                    const fp = detectVldFixedPoint(passHistory, {
-                        convergenceEpsilon,
-                        regressionTolerance: options.regressionTolerance
+                for (let pass = 1; pass <= maxPass; pass++) {
+                    const stepsInPass = compiled.layerStepMetadata.filter(s => s.passNumber === pass);
+                    for (const stepMeta of stepsInPass) {
+                        const fn = baseLayerFns[stepMeta.baseLayerIndex];
+                        currentState = await fn(currentState, stepMeta);
+                        stepsExecuted++;
+                    }
+
+                    const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, pass) : undefined;
+                    const stateSignature = signatureFn(currentState);
+
+                    passHistory.push({
+                        passNumber: pass,
+                        vldFactor: pass - 1,
+                        effectiveDepth: stepsExecuted,
+                        score,
+                        stateSignature,
+                        stateSnapshot: cloneCheckpointState(currentState)
                     });
-                    if (fp.shouldHalt && pass < maxPass) {
-                        haltedEarly = true;
-                        haltDiagnostics = fp;
-                        if (fp.optimalCheckpoint?.stateSnapshot !== undefined) {
-                            currentState = fp.optimalCheckpoint.stateSnapshot;
+
+                    if (passHistory.length >= 2) {
+                        const fp = detectVldFixedPoint(passHistory, {
+                            convergenceEpsilon,
+                            regressionTolerance: options.regressionTolerance
+                        });
+                        if (fp.shouldHalt && pass < maxPass) {
+                            haltedEarly = true;
+                            haltDiagnostics = fp;
+                            if (fp.optimalCheckpoint?.stateSnapshot !== undefined) {
+                                currentState = cloneCheckpointState(fp.optimalCheckpoint.stateSnapshot);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
