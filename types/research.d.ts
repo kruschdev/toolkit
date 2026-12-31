@@ -220,7 +220,7 @@ export declare function recordPageVideo(
     url: string,
     outputPath: string,
     options?: RecordPageVideoOptions
-): Promise<RecordPageVideoResult>;
+): Promise<RecordPageVideoDiscriminatedResult>;
 
 // ============================================================================
 // 3. calculator.js — Deterministic Trade & Margin Calculation Primitives

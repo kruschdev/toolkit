@@ -339,7 +339,18 @@ export function createSelfImprovementMemory(initialState = {}) {
                 const mergedIncoming = incomingAttempts.map((srcAttempt) => {
                     const key = `${srcAttempt.round}.${srcAttempt.sample}`;
                     const colliding = targetByKey.get(key);
-                    if (colliding && colliding.length > 0) {
+                    if (colliding && colliding.length === 1) {
+                        const tAttempt = colliding[0];
+                        const targetCoordId = `${target.id}@R${tAttempt.round}.${tAttempt.sample}`;
+                        if (!tAttempt.originAttemptId) {
+                            tAttempt.originAttemptId = targetCoordId;
+                        } else if (tAttempt.originAttemptId.toLowerCase() !== targetCoordId.toLowerCase()) {
+                            const prevAliases = Array.isArray(tAttempt.aliasAttemptIds) ? tAttempt.aliasAttemptIds : [];
+                            if (!prevAliases.some((id) => typeof id === 'string' && id.toLowerCase() === targetCoordId.toLowerCase())) {
+                                tAttempt.aliasAttemptIds = [...prevAliases, targetCoordId];
+                            }
+                        }
+                    } else if (colliding && colliding.length > 1) {
                         for (const tAttempt of colliding) {
                             if (!tAttempt.originAttemptId) {
                                 tAttempt.originAttemptId = `${target.id}@R${tAttempt.round}.${tAttempt.sample}`;
@@ -529,7 +540,18 @@ export function createSelfImprovementMemory(initialState = {}) {
             const mergedSourceAttempts = sourceEntry.attempts.map((srcAttempt) => {
                 const key = `${srcAttempt.round}.${srcAttempt.sample}`;
                 const colliding = targetByKey.get(key);
-                if (colliding && colliding.length > 0) {
+                if (colliding && colliding.length === 1) {
+                    const tAttempt = colliding[0];
+                    const targetCoordId = `${targetEntry.id}@R${tAttempt.round}.${tAttempt.sample}`;
+                    if (!tAttempt.originAttemptId) {
+                        tAttempt.originAttemptId = targetCoordId;
+                    } else if (tAttempt.originAttemptId.toLowerCase() !== targetCoordId.toLowerCase()) {
+                        const prevAliases = Array.isArray(tAttempt.aliasAttemptIds) ? tAttempt.aliasAttemptIds : [];
+                        if (!prevAliases.some((id) => typeof id === 'string' && id.toLowerCase() === targetCoordId.toLowerCase())) {
+                            tAttempt.aliasAttemptIds = [...prevAliases, targetCoordId];
+                        }
+                    }
+                } else if (colliding && colliding.length > 1) {
                     for (const tAttempt of colliding) {
                         if (!tAttempt.originAttemptId) {
                             tAttempt.originAttemptId = `${targetEntry.id}@R${tAttempt.round}.${tAttempt.sample}`;
@@ -2266,72 +2288,62 @@ export function createModularRsiHarness(initialSpecs = {}, options = {}) {
 function sanitizeSpliceSeedMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) return [];
     const cloned = cloneJson(messages).filter((m) => m && typeof m === 'object' && typeof m.role === 'string');
-    // Drop any trailing assistant message with unresponded or partially responded tool_calls,
-    // as well as orphan trailing tool messages without a matching preceding assistant tool_call.
-    while (cloned.length > 0) {
-        const tail = cloned[cloned.length - 1];
-        if (tail.role === 'assistant' && Array.isArray(tail.tool_calls) && tail.tool_calls.length > 0) {
-            cloned.pop();
-            continue;
-        }
-        if (tail.role === 'tool') {
-            let k = cloned.length - 1;
-            while (k >= 0 && cloned[k].role === 'tool') {
-                k -= 1;
+    // Validate assistant/tool exchanges across the entire retained history:
+    // drop invalid/duplicate/unresponded/incomplete tool_call exchanges and orphan tool messages.
+    const sanitized = [];
+    let i = 0;
+    while (i < cloned.length) {
+        const msg = cloned[i];
+        if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+            let j = i + 1;
+            while (j < cloned.length && cloned[j].role === 'tool') {
+                j += 1;
             }
-            const prev = k >= 0 ? cloned[k] : null;
-            const isPrevAssistantToolCall = Boolean(
-                prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls)
-            );
-            const toolMessages = cloned.slice(k + 1);
-            const expectedIds = isPrevAssistantToolCall
-                ? prev.tool_calls.map((tc) => (typeof tc?.id === 'string' ? tc.id.trim() : ''))
-                : [];
+            const toolMessages = cloned.slice(i + 1, j);
+            if (msg.tool_calls.length === 0) {
+                if (toolMessages.length === 0) {
+                    sanitized.push(msg);
+                }
+                i = j;
+                continue;
+            }
+            const expectedIds = msg.tool_calls.map((tc) => (typeof tc?.id === 'string' ? tc.id.trim() : ''));
             const expectedSet = new Set(expectedIds);
             const hasValidExpectedIds =
                 expectedIds.length > 0 &&
                 expectedIds.every(Boolean) &&
                 expectedSet.size === expectedIds.length;
-            const seenResponded = new Set();
-            let allMatched = hasValidExpectedIds;
-            if (allMatched) {
-                for (const tm of toolMessages) {
-                    const tid = typeof tm.tool_call_id === 'string' ? tm.tool_call_id.trim() : '';
-                    if (!tid || !expectedSet.has(tid) || seenResponded.has(tid)) {
-                        allMatched = false;
-                        break;
-                    }
-                    seenResponded.add(tid);
-                }
-                if (allMatched && seenResponded.size !== expectedSet.size) {
-                    allMatched = false;
-                }
-            }
-            if (!allMatched) {
-                if (hasValidExpectedIds && expectedSet.size > 0) {
-                    const matchedPrefix = [];
-                    const matchedIds = new Set();
-                    for (const tm of toolMessages) {
-                        const tid = typeof tm.tool_call_id === 'string' ? tm.tool_call_id.trim() : '';
-                        if (tid && expectedSet.has(tid) && !matchedIds.has(tid)) {
-                            matchedIds.add(tid);
-                            matchedPrefix.push(tm);
-                        } else {
-                            break;
-                        }
-                    }
-                    if (matchedIds.size === expectedSet.size) {
-                        cloned.splice(k + 1 + matchedPrefix.length);
-                        continue;
-                    }
-                }
-                cloned.splice(isPrevAssistantToolCall ? Math.max(0, k) : Math.max(0, k + 1));
+            if (!hasValidExpectedIds || toolMessages.length === 0) {
+                i = j;
                 continue;
             }
+            const matchedPrefix = [];
+            const matchedIds = new Set();
+            for (const tm of toolMessages) {
+                const tid = typeof tm.tool_call_id === 'string' ? tm.tool_call_id.trim() : '';
+                if (!tid || !expectedSet.has(tid) || matchedIds.has(tid)) {
+                    break;
+                }
+                matchedIds.add(tid);
+                matchedPrefix.push(tm);
+            }
+            if (matchedIds.size === expectedSet.size) {
+                sanitized.push(msg);
+                for (let p = 0; p < matchedPrefix.length; p += 1) {
+                    sanitized.push(matchedPrefix[p]);
+                }
+            }
+            i = j;
+            continue;
         }
-        break;
+        if (msg.role === 'tool') {
+            i += 1;
+            continue;
+        }
+        sanitized.push(msg);
+        i += 1;
     }
-    return cloned;
+    return sanitized;
 }
 
 /**

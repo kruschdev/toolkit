@@ -3689,6 +3689,7 @@ export function createGroundedHarnessLoop(options = {}) {
     const executedSignatures = new Set();
     const pendingCalls = new Map();
     const pendingExecutions = new Map();
+    const ambiguousCompletedBySig = new Map();
     const memoVersions = new Map();
     const observedFileDigests = new Map();
     let executionSeq = 0;
@@ -4305,11 +4306,53 @@ export function createGroundedHarnessLoop(options = {}) {
         } = {}
     ) {
         const sig = String(callSignature ?? '').trim();
+        const hasExplicitExecId = executionId !== undefined;
         const explicitExecId = typeof executionId === 'string' && executionId.trim() ? executionId.trim() : '';
+        if (hasExplicitExecId && !explicitExecId) {
+            const rejectReason = `Rejected outcome for "${sig}": executionId must be a non-empty string.`;
+            return okEnvelope(
+                'grounded.outcome',
+                rejectReason,
+                {
+                    callSignature: sig,
+                    executionId: typeof executionId === 'string' ? executionId : String(executionId),
+                    ok: false,
+                    rejected: true,
+                    reason: rejectReason,
+                    status: 'STALE_EXECUTION_IGNORED',
+                    unknownCommit: false,
+                    isMutating: Boolean(isMutating),
+                    timedOut: false,
+                    committedReads: stats.committedReads,
+                    committedMutations: stats.committedMutations,
+                    pendingDiffsCount,
+                    latestVerificationPassed,
+                    stalledStreak: mutationStallState.stalledStreak,
+                    bestPassedCases: mutationStallState.bestPassedCases
+                }
+            );
+        }
         const explicitOutcomeDigest = currentDigest ?? fileDigest ?? digest;
         const cleanExplicitOutcomeDigest = (typeof explicitOutcomeDigest === 'string' && explicitOutcomeDigest.trim())
             ? explicitOutcomeDigest.trim()
             : null;
+        const retireAmbiguousQueueIfExhausted = (queueKey, q) => {
+            if (!Array.isArray(q) || q.length === 0) {
+                pendingCalls.delete(queueKey);
+                ambiguousCompletedBySig.delete(queueKey);
+                return true;
+            }
+            const completed = ambiguousCompletedBySig.get(queueKey) || 0;
+            if (completed >= q.length) {
+                for (const entry of q) {
+                    if (entry?.executionId) pendingExecutions.delete(entry.executionId);
+                }
+                pendingCalls.delete(queueKey);
+                ambiguousCompletedBySig.delete(queueKey);
+                return true;
+            }
+            return false;
+        };
         let pendingMeta = null;
         let ambiguousConcurrent = false;
         let ambiguousQueueMutating = null;
@@ -4317,7 +4360,7 @@ export function createGroundedHarnessLoop(options = {}) {
         if (explicitExecId) {
             const candidateMeta = pendingExecutions.get(explicitExecId);
             const ownerMismatch = Boolean(
-                candidateMeta && sig && candidateMeta.callSignature && candidateMeta.callSignature !== sig
+                candidateMeta && (!sig || (candidateMeta.callSignature && candidateMeta.callSignature !== sig))
             );
             if (!candidateMeta || ownerMismatch) {
                 const rejectReason = ownerMismatch
@@ -4352,7 +4395,7 @@ export function createGroundedHarnessLoop(options = {}) {
             if (Array.isArray(q)) {
                 const pos = q.indexOf(pendingMeta);
                 if (pos !== -1) q.splice(pos, 1);
-                if (q.length === 0) pendingCalls.delete(queueKey);
+                retireAmbiguousQueueIfExhausted(queueKey, q);
             }
         } else if (sig && pendingCalls.has(sig)) {
             const q = pendingCalls.get(sig);
@@ -4360,6 +4403,7 @@ export function createGroundedHarnessLoop(options = {}) {
                 pendingMeta = q.shift();
                 if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
                 pendingCalls.delete(sig);
+                ambiguousCompletedBySig.delete(sig);
             } else if (Array.isArray(q) && q.length > 1) {
                 const matchingByDigest = cleanExplicitOutcomeDigest
                     ? q.filter((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest)
@@ -4369,11 +4413,13 @@ export function createGroundedHarnessLoop(options = {}) {
                     if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
                     const pos = q.indexOf(pendingMeta);
                     if (pos !== -1) q.splice(pos, 1);
-                    if (q.length === 0) pendingCalls.delete(sig);
+                    retireAmbiguousQueueIfExhausted(sig, q);
                 } else {
                     ambiguousConcurrent = true;
                     ambiguousQueueMutating = q.some((m) => m?.isMutating);
                     ambiguousQueueTargetPath = q[0]?.targetPath ?? '';
+                    ambiguousCompletedBySig.set(sig, (ambiguousCompletedBySig.get(sig) || 0) + 1);
+                    retireAmbiguousQueueIfExhausted(sig, q);
                 }
             }
         }
@@ -4405,13 +4451,29 @@ export function createGroundedHarnessLoop(options = {}) {
         );
         const staleVsNewerMemo = Boolean(
             existingVer && (
-                (pendingMeta?.seq !== undefined && existingVer.seq !== undefined && pendingMeta.seq < existingVer.seq) ||
-                (existingVer.digest && observedFileEntry?.digest && existingVer.digest === observedFileEntry.digest && memoDigest !== observedFileEntry.digest)
+                pendingMeta?.seq !== undefined && existingVer.seq !== undefined
+                    ? (
+                        pendingMeta.seq < existingVer.seq ||
+                        (pendingMeta.seq === existingVer.seq && existingVer.digest && memoDigest && existingVer.digest !== memoDigest)
+                    )
+                    : Boolean(
+                        existingVer.digest &&
+                        observedFileEntry?.digest &&
+                        existingVer.digest === observedFileEntry.digest &&
+                        memoDigest !== observedFileEntry.digest
+                    )
             )
         );
         const isStaleReadOutcome = !effectiveMutating && (startedBeforeMutation || staleVsObservedDigest || staleVsNewerMemo);
+        const shouldUpdateVerification =
+            typeof verificationPassed === 'boolean' &&
+            !ambiguousConcurrent &&
+            !isStaleReadOutcome &&
+            !startedBeforeMutation;
+        const hasEligibleVerificationPass = shouldUpdateVerification && verificationPassed === true;
+        const skipStaleReadSideEffects = !effectiveMutating && (isStaleReadOutcome || ambiguousConcurrent);
 
-        if (sig && !isUnknownCommit) {
+        if (sig && !isUnknownCommit && !skipStaleReadSideEffects) {
             executedSignatures.add(sig);
         } else if (sig && isUnknownCommit) {
             executedSignatures.delete(sig);
@@ -4435,7 +4497,7 @@ export function createGroundedHarnessLoop(options = {}) {
         }
 
         if (effectiveOk) {
-            if (sig) {
+            if (sig && !skipStaleReadSideEffects) {
                 failedCallPreviews.delete(sig);
                 unknownCommitWrites.delete(sig);
             }
@@ -4449,7 +4511,7 @@ export function createGroundedHarnessLoop(options = {}) {
                         failedCallPreviews.delete(failedKey);
                     }
                 }
-                if (verificationPassed !== true) {
+                if (!hasEligibleVerificationPass) {
                     latestVerificationPassed = false;
                     mutatedSinceVerification = true;
                 }
@@ -4482,12 +4544,19 @@ export function createGroundedHarnessLoop(options = {}) {
                 const isMetaRead = /^(tool_search|tool_describe|whoami|pwd|status|doctor)$/i.test(
                     String(pendingMeta?.toolName || '')
                 );
+                const canReconcileEntry = (ucEntry) => (
+                    !ambiguousConcurrent && (
+                        !ucEntry ||
+                        ucEntry.uncertaintySeq === undefined ||
+                        (pendingMeta?.seq !== undefined && pendingMeta.seq > ucEntry.uncertaintySeq)
+                    )
+                );
                 if (effectiveRecon === 'ALREADY_APPLIED') {
                     const promoteSig =
                         targetReconSig ||
                         (unknownCommitWrites.size === 1 ? Array.from(unknownCommitWrites.keys())[0] : '');
-                    if (promoteSig && unknownCommitWrites.has(promoteSig)) {
-                        const promotedEntry = unknownCommitWrites.get(promoteSig);
+                    const promotedEntry = promoteSig ? unknownCommitWrites.get(promoteSig) : undefined;
+                    if (promoteSig && promotedEntry && canReconcileEntry(promotedEntry)) {
                         unknownCommitWrites.delete(promoteSig);
                         stats.committedMutations += 1;
                         lastMutationSeq = ++executionSeq;
@@ -4507,17 +4576,12 @@ export function createGroundedHarnessLoop(options = {}) {
                             promoteSig,
                             (committedWriteCounts.get(promoteSig) || 0) + 1
                         );
-                        if (verificationPassed !== true) {
+                        if (!hasEligibleVerificationPass) {
                             latestVerificationPassed = false;
                             mutatedSinceVerification = true;
                         }
                     }
                 } else if (effectiveRecon === 'NOT_APPLIED' && !isMetaRead) {
-                    const canReconcileEntry = (ucEntry) => (
-                        !ucEntry ||
-                        ucEntry.uncertaintySeq === undefined ||
-                        (pendingMeta?.seq !== undefined && pendingMeta.seq > ucEntry.uncertaintySeq)
-                    );
                     if (targetReconSig) {
                         const ucEntry = unknownCommitWrites.get(targetReconSig);
                         if (ucEntry && canReconcileEntry(ucEntry)) {
@@ -4551,7 +4615,7 @@ export function createGroundedHarnessLoop(options = {}) {
             const deltaNum = Number(pendingDiffsDelta || 0);
             if (Number.isFinite(deltaNum) && deltaNum !== 0) {
                 pendingDiffsCount = Math.max(0, pendingDiffsCount + deltaNum);
-                if (deltaNum > 0 && verificationPassed !== true) {
+                if (deltaNum > 0 && !hasEligibleVerificationPass) {
                     latestVerificationPassed = false;
                     mutatedSinceVerification = true;
                 }
@@ -4577,7 +4641,7 @@ export function createGroundedHarnessLoop(options = {}) {
                 uncertaintySeq,
                 targetPath: resolvedTargetPath || null
             });
-        } else if (sig && !isStaleReadOutcome) {
+        } else if (sig && !isStaleReadOutcome && !ambiguousConcurrent) {
             const failPreview = String(preview || formattedTimeout?.formattedObservation || '');
             failedCallPreviews.set(sig, {
                 preview: failPreview,
@@ -4588,7 +4652,6 @@ export function createGroundedHarnessLoop(options = {}) {
             });
         }
 
-        const shouldUpdateVerification = typeof verificationPassed === 'boolean' && !isStaleReadOutcome && !startedBeforeMutation;
         if (shouldUpdateVerification) {
             latestVerificationPassed = verificationPassed;
             if (verificationPassed) {
@@ -4598,17 +4661,22 @@ export function createGroundedHarnessLoop(options = {}) {
         }
 
         const hasPassedCasesSignal = parseOptionalNonNegativeInt(passedCases) !== null;
+        const shouldUpdatePassedCases =
+            hasPassedCasesSignal &&
+            !ambiguousConcurrent &&
+            !isStaleReadOutcome &&
+            !startedBeforeMutation;
         if (
             (effectiveOk && effectiveMutating) ||
             shouldUpdateVerification ||
-            (hasPassedCasesSignal && !isStaleReadOutcome && !startedBeforeMutation)
+            shouldUpdatePassedCases
         ) {
             mutationStallState = evaluateMutationStallGuard({
                 priorState: mutationStallState,
                 isMutating: effectiveOk && effectiveMutating,
-                passedCases,
-                totalCases,
-                verificationPassed,
+                passedCases: shouldUpdatePassedCases ? passedCases : undefined,
+                totalCases: shouldUpdatePassedCases ? totalCases : undefined,
+                verificationPassed: shouldUpdateVerification ? verificationPassed : undefined,
                 maxStalledMutations: effectiveMaxStalledMutations
             }).nextState;
         }

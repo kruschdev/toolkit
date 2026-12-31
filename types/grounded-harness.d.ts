@@ -767,8 +767,11 @@ export interface RecordToolOutcomeOptions {
 
 export interface RecordToolOutcomeData {
     callSignature: string;
+    executionId?: string;
     ok: boolean;
-    status?: 'COMMITTED' | 'FAILED' | 'UNKNOWN_COMMIT';
+    rejected?: boolean;
+    reason?: string;
+    status?: 'COMMITTED' | 'FAILED' | 'UNKNOWN_COMMIT' | 'STALE_EXECUTION_IGNORED';
     unknownCommit?: boolean;
     isMutating: boolean;
     timedOut?: boolean;

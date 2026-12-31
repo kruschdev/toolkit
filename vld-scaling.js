@@ -594,7 +594,72 @@ export function createVldScalingEngine(config = {}) {
                     ? options.signatureFn
                     : s => (typeof s === 'string' ? s : JSON.stringify(s));
 
-            const cloneCheckpointState = (value, seen = new WeakMap()) => {
+            const preRegisterUrls = (node, seen, visited = new WeakSet()) => {
+                if (node === null || typeof node !== 'object') return;
+                if (visited.has(node)) return;
+                visited.add(node);
+                if (typeof URL !== 'undefined' && node instanceof URL) {
+                    if (!seen.has(node)) {
+                        const urlCopy = new URL(node.href);
+                        seen.set(node, urlCopy);
+                        seen.set(node.searchParams, urlCopy.searchParams);
+                    }
+                    return;
+                }
+                if (
+                    (typeof Buffer !== 'undefined' && Buffer.isBuffer(node)) ||
+                    node instanceof Date ||
+                    node instanceof RegExp ||
+                    node instanceof ArrayBuffer ||
+                    (typeof SharedArrayBuffer !== 'undefined' && node instanceof SharedArrayBuffer) ||
+                    ArrayBuffer.isView(node) ||
+                    (typeof URLSearchParams !== 'undefined' && node instanceof URLSearchParams) ||
+                    node instanceof String ||
+                    node instanceof Number ||
+                    node instanceof Boolean
+                ) {
+                    return;
+                }
+                const objTag = Object.prototype.toString.call(node);
+                if (objTag === '[object BigInt]' || objTag === '[object Symbol]') {
+                    return;
+                }
+                if (node instanceof Map) {
+                    for (const [k, v] of node.entries()) {
+                        preRegisterUrls(k, seen, visited);
+                        preRegisterUrls(v, seen, visited);
+                    }
+                    return;
+                }
+                if (node instanceof Set) {
+                    for (const v of node.values()) {
+                        preRegisterUrls(v, seen, visited);
+                    }
+                    return;
+                }
+                if (Array.isArray(node)) {
+                    for (let i = 0; i < node.length; i += 1) {
+                        if (Object.prototype.hasOwnProperty.call(node, i)) {
+                            preRegisterUrls(node[i], seen, visited);
+                        }
+                    }
+                    return;
+                }
+                for (const key of Reflect.ownKeys(node)) {
+                    const desc = Object.getOwnPropertyDescriptor(node, key);
+                    if (desc && 'value' in desc) {
+                        preRegisterUrls(desc.value, seen, visited);
+                    }
+                }
+            };
+
+            const cloneCheckpointState = (value, seen) => {
+                if (!seen) {
+                    seen = new WeakMap();
+                    if (typeof URL !== 'undefined') {
+                        preRegisterUrls(value, seen);
+                    }
+                }
                 if (value === null || typeof value !== 'object') return value;
                 if (seen.has(value)) return seen.get(value);
                 if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
@@ -635,6 +700,7 @@ export function createVldScalingEngine(config = {}) {
                 if (typeof URL !== 'undefined' && value instanceof URL) {
                     const urlCopy = new URL(value.href);
                     seen.set(value, urlCopy);
+                    seen.set(value.searchParams, urlCopy.searchParams);
                     return urlCopy;
                 }
                 if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) {

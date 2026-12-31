@@ -780,3 +780,42 @@ test('R03 second-thought P1 #17: preserves sticky RegExp flag so /ready/y reject
     assert.equal(hit.speculationHit, true);
     assert.equal(stickyRe.lastIndex, 0);
 });
+
+test('R04 P1-07 vld-scaling: preserves URL.searchParams binding and Map key identity in both traversal orders', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+
+    for (const reversed of [false, true]) {
+        const url = new URL('https://example.com/items?a=1');
+        const params = url.searchParams;
+        const paramMap = new Map([[params, 'linked-meta']]);
+        const initialState = reversed
+            ? { params, url, paramMap }
+            : { url, params, paramMap };
+
+        let passCount = 0;
+        const res = await engine.executeVldPipeline(
+            initialState,
+            [(s) => {
+                passCount += 1;
+                if (passCount === 2) {
+                    s.params.set('a', '2');
+                }
+                return s;
+            }],
+            {
+                pattern: VLD_PATTERNS.CYCLE,
+                vldFactor: 2,
+                scoreFn: (_s, pass) => (pass === 1 ? 1.0 : 0.1),
+                regressionTolerance: 0.05
+            }
+        );
+
+        const restored = res.finalState;
+        assert.equal(restored.params, restored.url.searchParams, `reversed=${reversed}`);
+        assert.equal(restored.paramMap.get(restored.url.searchParams), 'linked-meta', `reversed=${reversed}`);
+        assert.equal(restored.url.href, 'https://example.com/items?a=1', `reversed=${reversed}`);
+        restored.params.set('b', '3');
+        assert.equal(restored.url.href, 'https://example.com/items?a=1&b=3', `reversed=${reversed}`);
+        assert.equal(url.href, 'https://example.com/items?a=2', `reversed=${reversed}`);
+    }
+});
