@@ -92,21 +92,54 @@ export function envInt(envKey, fileValue, defaultValue) {
     return parseInt(val, 10);
 }
 
+function parseBoolValue(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') {
+        if (value === 1) return true;
+        if (value === 0) return false;
+        return undefined;
+    }
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === '') return undefined;
+        if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') {
+            return true;
+        }
+        if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+            return false;
+        }
+        return undefined;
+    }
+    return undefined;
+}
+
 /**
  * Get an environment variable as a boolean.
  *
  * @param {string} envKey - Environment variable name
- * @param {boolean} fileValue - Value from config.json
- * @param {boolean} defaultValue - Final fallback
+ * @param {boolean|string|number} fileValue - Value from config.json
+ * @param {boolean|string|number} defaultValue - Final fallback
  * @returns {boolean} Resolved boolean value
  */
 export function envBool(envKey, fileValue, defaultValue) {
     const envVal = process.env[envKey];
-    if (envVal !== undefined) {
-        return envVal === 'true' || envVal === '1';
+    if (envVal !== undefined && envVal.trim() !== '') {
+        const parsed = parseBoolValue(envVal);
+        return parsed !== undefined ? parsed : false;
     }
-    if (fileValue !== undefined && fileValue !== null) return Boolean(fileValue);
-    return defaultValue;
+    if (fileValue !== undefined && fileValue !== null) {
+        const parsed = parseBoolValue(fileValue);
+        if (parsed !== undefined) return parsed;
+        if (!(typeof fileValue === 'string' && fileValue.trim() === '')) {
+            return Boolean(fileValue);
+        }
+    }
+    if (defaultValue !== undefined && defaultValue !== null) {
+        const parsed = parseBoolValue(defaultValue);
+        if (parsed !== undefined) return parsed;
+        return Boolean(defaultValue);
+    }
+    return false;
 }
 
 /**
@@ -123,7 +156,7 @@ export function validateRequired(config, requiredKeys, options = {}) {
     const missing = [];
     for (const key of requiredKeys) {
         const val = key.split('.').reduce((obj, k) => obj?.[k], config);
-        if (!val) missing.push(key);
+        if (val === undefined || val === null || val === '') missing.push(key);
     }
     if (missing.length > 0) {
         const msg = `Missing required config: ${missing.join(', ')}`;

@@ -106,7 +106,7 @@ function rollbackTransaction(db, depth, primaryErr) {
  *   dbPath: string,
  *   isOpen: () => boolean,
  *   exec: (sql: string) => void,
- *   run: (sql: string, params?: unknown) => { changes: number, lastInsertRowid: number },
+ *   run: (sql: string, params?: unknown) => { changes: number, lastInsertRowid: number, lastInsertRowidBigInt: bigint },
  *   query: (sql: string, params?: unknown) => Array<Record<string, unknown>>,
  *   queryOne: (sql: string, params?: unknown) => Record<string, unknown> | null,
  *   transaction: <T>(fn: () => T) => T,
@@ -167,10 +167,16 @@ export function openSqliteDb(dbPath = ':memory:', options = {}) {
     function run(sql, params = []) {
         assertOpen();
         const stmt = db.prepare(sql);
+        if (typeof stmt.setReadBigInts === 'function') {
+            stmt.setReadBigInts(true);
+        }
         const res = stmt.run(...normalizeParams(params));
+        const rawRowid = res?.lastInsertRowid ?? 0;
+        const lastInsertRowidBigInt = typeof rawRowid === 'bigint' ? rawRowid : BigInt(rawRowid);
         return {
             changes: Number(res?.changes ?? 0),
-            lastInsertRowid: Number(res?.lastInsertRowid ?? 0),
+            lastInsertRowid: Number(rawRowid),
+            lastInsertRowidBigInt,
         };
     }
 

@@ -626,18 +626,32 @@ export function createApiServer({
             if (
                 result !== undefined &&
                 result !== null &&
-                typeof result === 'object' &&
                 !res.writableEnded &&
                 !res.headersSent &&
                 !res.destroyed
             ) {
-                const envelope = typeof result.ok === 'boolean'
-                    ? result
-                    : okEnvelope(serviceName, 'OK', result);
-                sendJsonResponse(res, 200, envelope);
+                if (typeof result === 'object') {
+                    const envelope = typeof result.ok === 'boolean'
+                        ? result
+                        : okEnvelope(serviceName, 'OK', result);
+                    sendJsonResponse(res, 200, envelope);
+                } else if (
+                    typeof result === 'string' ||
+                    typeof result === 'number' ||
+                    typeof result === 'boolean'
+                ) {
+                    sendJsonResponse(res, 200, okEnvelope(serviceName, 'OK', result));
+                }
             }
         } catch (err) {
-            if (req.aborted || res.destroyed || err?.code === 'ECONNRESET') {
+            const clientDisconnected = Boolean(
+                req.aborted ||
+                (req.destroyed && !req.complete) ||
+                req.socket?.destroyed ||
+                res.writableEnded ||
+                res.destroyed
+            );
+            if (clientDisconnected) {
                 if (!res.writableEnded && !res.destroyed) res.end?.();
                 return;
             }

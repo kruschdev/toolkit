@@ -48,19 +48,25 @@ export function createAuth(config) {
         );
     }
 
+    function getCookieOptions() {
+        const isProd = secureCookie ?? process.env.NODE_ENV === 'production';
+        return {
+            httpOnly: true,
+            secure: isProd,
+            sameSite: isProd ? 'none' : 'lax',
+            path: '/',
+        };
+    }
+
     /**
      * Set the JWT as an httpOnly cookie on the response.
      * @param {object} res - Express response
      * @param {string} token - JWT to set
      */
     function setTokenCookie(res, token) {
-        const isProd = secureCookie ?? process.env.NODE_ENV === 'production';
         res.cookie(cookieName, token, {
-            httpOnly: true,
-            secure: isProd,
-            sameSite: isProd ? 'none' : 'lax',
+            ...getCookieOptions(),
             maxAge: parseDuration(expiresIn),
-            path: '/',
         });
     }
 
@@ -69,7 +75,7 @@ export function createAuth(config) {
      * @param {object} res - Express response
      */
     function clearTokenCookie(res) {
-        res.clearCookie(cookieName, { path: '/' });
+        res.clearCookie(cookieName, getCookieOptions());
     }
 
     /**
@@ -84,6 +90,9 @@ export function createAuth(config) {
 
         try {
             const decoded = jwt.verify(token, secret);
+            if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded) || decoded.id === undefined) {
+                return res.status(401).json({ error: 'Invalid or expired token' });
+            }
             req.user = { id: decoded.id, email: decoded.email };
             next();
         } catch {
@@ -100,7 +109,9 @@ export function createAuth(config) {
         if (token) {
             try {
                 const decoded = jwt.verify(token, secret);
-                req.user = { id: decoded.id, email: decoded.email };
+                if (decoded && typeof decoded === 'object' && !Array.isArray(decoded) && decoded.id !== undefined) {
+                    req.user = { id: decoded.id, email: decoded.email };
+                }
             } catch {
                 // Invalid token — continue without user
             }

@@ -146,23 +146,36 @@ export class DbosClient {
         let failedCount = 0;
 
         for (const row of selectRes.rows) {
-            const startedAt = parseInt(row.started_at_ms || "0");
+            if (row.started_at_ms == null || (typeof row.started_at_ms === 'string' && row.started_at_ms.trim() === '')) {
+                continue;
+            }
+            const startedAt = Number(row.started_at_ms);
+            if (!Number.isFinite(startedAt)) {
+                continue;
+            }
             const ageMs = now - startedAt;
 
             if (ageMs > appTimeoutMs) {
-                await this.pool.query(
+                const updateRes = await this.pool.query(
                     `UPDATE agent_execution_queue 
                      SET status = 'failed', 
                          result = $2 
-                     WHERE job_id = $1`,
+                     WHERE job_id = $1
+                       AND status = $3
+                       AND status IN ('running', 'processing_heavy_inference')
+                       AND started_at_ms = $4`,
                     [
                         row.job_id,
                         JSON.stringify({ 
                             error: `System Timeout: Execution hung for ${Math.round(ageMs / 1000)}s and was auto-recovered by SRE sweep.` 
-                        })
+                        }),
+                        row.status,
+                        row.started_at_ms
                     ]
                 );
-                failedCount++;
+                if ((updateRes?.rowCount ?? 0) > 0) {
+                    failedCount++;
+                }
             }
         }
 
@@ -170,31 +183,54 @@ export class DbosClient {
     }
 
     /**
-     * SRE DBOS Core Sweep: Forces hung DBOS workflows from PENDING -> SUCCESS.
+     * SRE DBOS Core Sweep: Forces stale hung DBOS workflows from PENDING -> SUCCESS.
      * Prevents recovery execution loops.
      * 
      * @param {string} sysConnectionString System database URI (e.g. postgres://postgres:postgres@localhost:5432/dbos_sys)
+     * @param {Object} [options]
+     * @param {number} [options.staleAfterMs=300000] Minimum age in ms before a PENDING workflow is considered stale.
      * @returns {Promise<number>} Number of system workflows successfully recovered.
      */
-    async healSystemWorkflows(sysConnectionString) {
+    async healSystemWorkflows(sysConnectionString, { staleAfterMs = 300000 } = {}) {
         const sysPool = new pg.Pool({ connectionString: sysConnectionString });
         try {
+            const safeStaleAfterMs = Number.isFinite(Number(staleAfterMs)) && Number(staleAfterMs) >= 0
+                ? Number(staleAfterMs)
+                : 300000;
+            const cutoffMs = Date.now() - safeStaleAfterMs;
             const res = await sysPool.query(
-                `SELECT workflow_uuid, status 
+                `SELECT workflow_uuid, status, created_at, updated_at
                  FROM dbos.workflow_status 
-                 WHERE status = 'PENDING'`
+                 WHERE status = 'PENDING'
+                   AND COALESCE(updated_at, created_at) <= $1`,
+                [cutoffMs]
             );
 
+            let healedCount = 0;
             for (const row of res.rows) {
-                await sysPool.query(
+                if (row.status && row.status !== 'PENDING') {
+                    continue;
+                }
+                const tsRaw = row.updated_at ?? row.created_at;
+                if (tsRaw != null) {
+                    if (typeof tsRaw === 'string' && tsRaw.trim() === '') continue;
+                    const ts = Number(tsRaw);
+                    if (!Number.isFinite(ts) || ts > cutoffMs) continue;
+                }
+                const updateRes = await sysPool.query(
                     `UPDATE dbos.workflow_status 
                      SET status = 'SUCCESS' 
-                     WHERE workflow_uuid = $1`,
-                    [row.workflow_uuid]
+                     WHERE workflow_uuid = $1
+                       AND status = 'PENDING'
+                       AND COALESCE(updated_at, created_at) <= $2`,
+                    [row.workflow_uuid, cutoffMs]
                 );
+                if ((updateRes?.rowCount ?? 0) > 0) {
+                    healedCount++;
+                }
             }
 
-            return res.rows.length;
+            return healedCount;
         } finally {
             await sysPool.end();
         }

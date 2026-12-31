@@ -1,0 +1,679 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import jwt from 'jsonwebtoken';
+import pg from 'pg';
+import cron from 'node-cron';
+
+import { PolygresClient } from './polygres.js';
+import { EvidenceGroundingEngine } from './evqa-grounding.js';
+import { DbosClient } from './dbos.js';
+import { initDb, exec as dbExec, run as dbRun, closeDb } from './db.js';
+import { openSqliteDb } from './sqlite.js';
+import { createApiServer } from './http.js';
+import {
+    edgeJsonResponse,
+    edgeSseResponse,
+    createEdgeKvJsonStore,
+    createEdgeRouter,
+} from './edge.js';
+import {
+    createIdempotencyStore,
+    createIdempotencyMiddleware,
+} from './idempotency.js';
+import { createAuth } from './auth.js';
+import { defineCli } from './cli.js';
+import { createScheduler } from './scheduler.js';
+import { envBool, validateRequired } from './config.js';
+
+test('polygres.js: hostname matching, strict default TLS, POLYGRES_URL precedence, and options.ssl override', async () => {
+    const origPg = pg.Pool;
+    const capturedConfigs = [];
+    pg.Pool = class FakePool {
+        constructor(cfg) {
+            capturedConfigs.push(cfg);
+        }
+        async end() {}
+    };
+
+    const prevPolygres = process.env.POLYGRES_URL;
+    const prevPolygress = process.env.POLYGRESS_URL;
+    const prevDbUrl = process.env.DATABASE_URL;
+    try {
+        // Spoofed hostname containing polygres.com in query or subdomain prefix must NOT match
+        new PolygresClient({ connectionString: 'postgresql://user:pass@evil.example/db?ref=polygres.com' });
+        assert.equal(capturedConfigs.at(-1).ssl, false);
+
+        new PolygresClient({ connectionString: 'postgresql://user:pass@polygres.com.evil.example/db' });
+        assert.equal(capturedConfigs.at(-1).ssl, false);
+
+        // Real polygres.com and *.polygres.com default to rejectUnauthorized: true
+        new PolygresClient({ connectionString: 'postgresql://user:pass@polygres.com/db' });
+        assert.deepEqual(capturedConfigs.at(-1).ssl, { rejectUnauthorized: true });
+
+        new PolygresClient({ connectionString: 'postgresql://user:pass@proj.db.polygres.com/db' });
+        assert.deepEqual(capturedConfigs.at(-1).ssl, { rejectUnauthorized: true });
+
+        // Caller explicit options.ssl overrides default
+        new PolygresClient({
+            connectionString: 'postgresql://user:pass@proj.db.polygres.com/db',
+            ssl: { rejectUnauthorized: false },
+        });
+        assert.deepEqual(capturedConfigs.at(-1).ssl, { rejectUnauthorized: false });
+
+        // POLYGRES_URL takes precedence over legacy POLYGRESS_URL and DATABASE_URL
+        process.env.POLYGRES_URL = 'postgresql://u:p@primary.db.polygres.com/db1';
+        process.env.POLYGRESS_URL = 'postgresql://u:p@legacy.db.polygres.com/db2';
+        process.env.DATABASE_URL = 'postgresql://u:p@fallback.example/db3';
+        const fromEnv = new PolygresClient();
+        assert.equal(fromEnv.connectionString, 'postgresql://u:p@primary.db.polygres.com/db1');
+        assert.deepEqual(capturedConfigs.at(-1).ssl, { rejectUnauthorized: true });
+    } finally {
+        pg.Pool = origPg;
+        if (prevPolygres === undefined) delete process.env.POLYGRES_URL;
+        else process.env.POLYGRES_URL = prevPolygres;
+        if (prevPolygress === undefined) delete process.env.POLYGRESS_URL;
+        else process.env.POLYGRESS_URL = prevPolygress;
+        if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = prevDbUrl;
+    }
+});
+
+test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and sync/load preserve subsecond IDs, confidence=0, bbox, and safe rollback', async () => {
+    const client = new PolygresClient({ connectionString: 'postgresql://u:p@localhost:5432/db' });
+    const queries = [];
+    const releasedWith = [];
+    let rollbackFails = false;
+    let commitFails = false;
+
+    const fakePgClient = {
+        async query(sql, params) {
+            queries.push({ sql, params });
+            if (sql.includes('CREATE EXTENSION IF NOT EXISTS vector')) {
+                throw new Error('extension "vector" is not available');
+            }
+            if (commitFails && sql === 'COMMIT') {
+                throw new Error('primary commit failure');
+            }
+            if (rollbackFails && sql === 'ROLLBACK') {
+                throw new Error('secondary rollback failure');
+            }
+            return { rows: [], rowCount: 1 };
+        },
+        release(err) {
+            releasedWith.push(err);
+        },
+    };
+
+    client.pool = {
+        async connect() {
+            return fakePgClient;
+        },
+        async query(sql, params) {
+            queries.push({ sql, params });
+            if (sql.startsWith('SELECT * FROM roughin_video_evidence')) {
+                return {
+                    rows: [
+                        {
+                            id: 'evidence-clip.mp4-1.1-2.1',
+                            source_clip: 'clip.mp4',
+                            start_sec: '1.10',
+                            end_sec: '2.10',
+                            description: 'pipe joint A',
+                            keyframe_path: '/kf/a.jpg',
+                            entities: ['pex'],
+                            bbox: [10, 20, 30, 40],
+                            confidence: '0.000',
+                        },
+                        {
+                            id: 'evidence-clip.mp4-1.3-2.3',
+                            source_clip: 'clip.mp4',
+                            start_sec: '1.30',
+                            end_sec: '2.30',
+                            description: 'pipe joint B',
+                            keyframe_path: '/kf/b.jpg',
+                            entities: ['copper'],
+                            bbox: [50, 60, 70, 80],
+                            confidence: '0.750',
+                        },
+                    ],
+                };
+            }
+            return { rows: [] };
+        },
+        async end() {},
+    };
+
+    // 1. SAVEPOINT isolates pgvector failure
+    await client.initializeSchema();
+    const sqls = queries.map((q) => q.sql);
+    assert.ok(sqls.includes('SAVEPOINT sp_pgvector'));
+    assert.ok(sqls.includes('ROLLBACK TO SAVEPOINT sp_pgvector'));
+    assert.ok(sqls.includes('RELEASE SAVEPOINT sp_pgvector'));
+    assert.ok(sqls.includes('COMMIT'));
+    assert.ok(sqls.some((s) => s.includes('bbox JSONB')));
+    assert.equal(releasedWith[0], undefined);
+
+    // 2. syncEvidenceIndex preserves subsecond IDs, confidence=0, bbox, and updates timestamps
+    queries.length = 0;
+    const evqa = new EvidenceGroundingEngine('proj-1');
+    evqa.indexEvidence({
+        sourceClip: 'clip.mp4',
+        startSec: 1.1,
+        endSec: 2.1,
+        description: 'pipe joint A',
+        bbox: [10, 20, 30, 40],
+        confidence: 0,
+    });
+    evqa.indexEvidence({
+        sourceClip: 'clip.mp4',
+        startSec: 1.3,
+        endSec: 2.3,
+        description: 'pipe joint B',
+        bbox: [50, 60, 70, 80],
+        confidence: 0.75,
+    });
+    await client.syncEvidenceIndex(evqa);
+    const inserts = queries.filter((q) => q.sql.includes('INSERT INTO roughin_video_evidence'));
+    assert.equal(inserts.length, 2);
+    assert.notEqual(inserts[0].params[0], inserts[1].params[0]);
+    assert.match(inserts[0].params[0], /1\.1.*2\.1/);
+    assert.match(inserts[1].params[0], /1\.3.*2\.3/);
+    assert.equal(inserts[0].params[8], JSON.stringify([10, 20, 30, 40]));
+    assert.equal(inserts[0].params[9], 0);
+    assert.match(inserts[0].sql, /updated_at = NOW\(\)/);
+
+    // 3. loadEvidenceEngine restores bbox and confidence=0
+    const loaded = await client.loadEvidenceEngine('proj-1');
+    assert.equal(loaded.evidenceIndex.length, 2);
+    assert.deepEqual(loaded.evidenceIndex[0].bbox, [10, 20, 30, 40]);
+    assert.equal(loaded.evidenceIndex[0].confidence, 0);
+    assert.deepEqual(loaded.evidenceIndex[1].bbox, [50, 60, 70, 80]);
+    assert.equal(loaded.evidenceIndex[1].confidence, 0.75);
+
+    // 4. Failing ROLLBACK does not mask primary error and passes rollback error to release()
+    releasedWith.length = 0;
+    commitFails = true;
+    rollbackFails = true;
+    await assert.rejects(() => client.syncEvidenceIndex(evqa), /primary commit failure/);
+    assert.ok(releasedWith[0] instanceof Error);
+    assert.match(releasedWith[0].message, /secondary rollback failure/);
+});
+
+test('dbos.js: healQueue skips missing/non-finite timestamps, predicates updates, and counts only rowCount > 0', async () => {
+    const now = Date.now();
+    const updates = [];
+    const fakePool = {
+        async query(sql, params) {
+            if (sql.startsWith('SELECT job_id')) {
+                return {
+                    rows: [
+                        { job_id: 'null-ts', status: 'running', started_at_ms: null },
+                        { job_id: 'undef-ts', status: 'running', started_at_ms: undefined },
+                        { job_id: 'nan-ts', status: 'running', started_at_ms: 'not-a-number' },
+                        { job_id: 'blank-ts', status: 'running', started_at_ms: '   ' },
+                        { job_id: 'stale-won-race', status: 'running', started_at_ms: now - 600_000 },
+                        { job_id: 'stale-lost-race', status: 'processing_heavy_inference', started_at_ms: now - 600_000 },
+                    ],
+                };
+            }
+            updates.push({ sql, params });
+            return { rowCount: params[0] === 'stale-won-race' ? 1 : 0 };
+        },
+        async end() {},
+    };
+
+    const client = new DbosClient(fakePool);
+    const result = await client.healQueue({ appTimeoutMs: 300_000 });
+    assert.equal(result.triaged, 6);
+    assert.equal(result.failed, 1);
+    assert.equal(updates.length, 2);
+    assert.match(updates[0].sql, /status IN \('running', 'processing_heavy_inference'\)/);
+    assert.match(updates[0].sql, /status = \$3/);
+    assert.match(updates[0].sql, /started_at_ms = \$4/);
+    assert.equal(updates[0].params[2], 'running');
+});
+
+test('dbos.js: healSystemWorkflows enforces PENDING and staleness predicate with 1-arg and 2-arg calls', async () => {
+    const origPool = pg.Pool;
+    const queries = [];
+    const now = Date.now();
+    pg.Pool = class FakeSysPool {
+        async query(sql, params) {
+            queries.push({ sql, params });
+            if (sql.startsWith('SELECT workflow_uuid')) {
+                return {
+                    rows: [
+                        { workflow_uuid: 'wf-stale', status: 'PENDING', created_at: now - 600_000, updated_at: now - 600_000 },
+                        { workflow_uuid: 'wf-fresh', status: 'PENDING', created_at: now - 10_000, updated_at: now - 10_000 },
+                    ],
+                };
+            }
+            return { rowCount: 1 };
+        }
+        async end() {}
+    };
+
+    try {
+        const client = new DbosClient({ async query() {}, async end() {} });
+        const healedDefault = await client.healSystemWorkflows('postgres://localhost/dbos_sys');
+        assert.equal(healedDefault, 1);
+        assert.match(queries[0].sql, /status = 'PENDING'/);
+        assert.match(queries[0].sql, /COALESCE\(updated_at, created_at\) <= \$1/);
+        assert.match(queries[1].sql, /status = 'PENDING'/);
+        assert.match(queries[1].sql, /COALESCE\(updated_at, created_at\) <= \$2/);
+        assert.equal(queries[1].params[0], 'wf-stale');
+
+        queries.length = 0;
+        const healedCustom = await client.healSystemWorkflows('postgres://localhost/dbos_sys', { staleAfterMs: 5_000 });
+        assert.equal(healedCustom, 2);
+    } finally {
+        pg.Pool = origPool;
+    }
+});
+
+test('db.js & sqlite.js: preserve numeric lastInsertRowid and expose lossless lastInsertRowidBigInt', () => {
+    const bigId = 9007199254740993n; // > Number.MAX_SAFE_INTEGER
+
+    closeDb();
+    try {
+        initDb(':memory:', { wal: false });
+        dbExec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)');
+        const res1 = dbRun('INSERT INTO items (id, label) VALUES (?, ?)', [1, 'small']);
+        assert.equal(res1.lastInsertRowid, 1);
+        assert.equal(res1.lastInsertRowidBigInt, 1n);
+        assert.equal(res1.changes, 1);
+
+        const res2 = dbRun('INSERT INTO items (id, label) VALUES (?, ?)', [bigId, 'big']);
+        assert.equal(typeof res2.lastInsertRowid, 'number');
+        assert.equal(res2.lastInsertRowidBigInt, bigId);
+        assert.equal(res2.changes, 1);
+    } finally {
+        closeDb();
+    }
+
+    const store = openSqliteDb(':memory:', { wal: false });
+    try {
+        store.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)');
+        const r1 = store.run('INSERT INTO items (id, label) VALUES (?, ?)', [1, 'small']);
+        assert.equal(r1.lastInsertRowid, 1);
+        assert.equal(r1.lastInsertRowidBigInt, 1n);
+        assert.equal(r1.changes, 1);
+
+        const r2 = store.run('INSERT INTO items (id, label) VALUES (?, ?)', [bigId, 'big']);
+        assert.equal(typeof r2.lastInsertRowid, 'number');
+        assert.equal(r2.lastInsertRowidBigInt, bigId);
+        assert.equal(r2.changes, 1);
+    } finally {
+        store.close();
+    }
+});
+
+test('http.js: upstream ECONNRESET routes to error handler and primitive return values serialize', async () => {
+    const server = createApiServer({
+        serviceName: 'lens1-http',
+        routes: {
+            'GET /upstream-reset': () => {
+                const err = new Error('upstream connection reset');
+                err.code = 'ECONNRESET';
+                throw err;
+            },
+            'POST /upstream-reset-post': () => {
+                const err = new Error('upstream post reset');
+                err.code = 'ECONNRESET';
+                throw err;
+            },
+            'GET /prim-str': () => 'hello',
+            'GET /prim-num': () => 0,
+            'GET /prim-bool': () => false,
+            'GET /manual': ({ res }) => {
+                res.statusCode = 201;
+                res.end('manual');
+                return 'ignored-after-end';
+            },
+        },
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    try {
+        const getReset = await fetch(`http://127.0.0.1:${port}/upstream-reset`);
+        assert.equal(getReset.status, 500);
+        const getResetBody = await getReset.json();
+        assert.equal(getResetBody.ok, false);
+
+        const postReset = await fetch(`http://127.0.0.1:${port}/upstream-reset-post`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hello: 'world' }),
+        });
+        assert.equal(postReset.status, 500);
+        const postResetBody = await postReset.json();
+        assert.equal(postResetBody.ok, false);
+
+        const sResp = await fetch(`http://127.0.0.1:${port}/prim-str`);
+        assert.equal(sResp.status, 200);
+        assert.equal((await sResp.json()).data, 'hello');
+
+        const nResp = await fetch(`http://127.0.0.1:${port}/prim-num`);
+        assert.equal(nResp.status, 200);
+        assert.equal((await nResp.json()).data, 0);
+
+        const bResp = await fetch(`http://127.0.0.1:${port}/prim-bool`);
+        assert.equal(bResp.status, 200);
+        assert.equal((await bResp.json()).data, false);
+
+        const mResp = await fetch(`http://127.0.0.1:${port}/manual`);
+        assert.equal(mResp.status, 201);
+        assert.equal(await mResp.text(), 'manual');
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+test('edge.js: exact HEAD beats GET fallback, null-body statuses, health parity, SSE abort, and external KV list()', async () => {
+    // 1. exact HEAD beats GET fallback declared earlier
+    const router = createEdgeRouter({
+        serviceName: 'edge-lens1',
+        routes: {
+            'GET /resource': () => new Response('from-get', { status: 200, headers: { 'X-Handler': 'GET' } }),
+            'HEAD /resource': () => new Response(null, { status: 200, headers: { 'X-Handler': 'HEAD' } }),
+        },
+    });
+    const headRes = await router.fetch(new Request('https://edge.local/resource', { method: 'HEAD' }));
+    assert.equal(headRes.headers.get('X-Handler'), 'HEAD');
+    const getRes = await router.fetch(new Request('https://edge.local/resource', { method: 'GET' }));
+    assert.equal(getRes.headers.get('X-Handler'), 'GET');
+
+    // 2. edgeJsonResponse uses null body for 204, 205, 304
+    for (const status of [204, 205, 304]) {
+        const res = edgeJsonResponse({ ignored: true }, { status });
+        assert.equal(res.status, status);
+        assert.equal(res.body, null);
+    }
+
+    // 3. evaluateEdgeHealth mirrors http.js
+    const unauthRouter = createEdgeRouter({
+        serviceName: 'edge-h',
+        healthCheck: async () => ({ status: 401, code: 'UNAUTHORIZED', message: 'Bad key' }),
+    });
+    const r401 = await unauthRouter.fetch(new Request('https://edge.local/health'));
+    assert.equal(r401.status, 401);
+    assert.equal((await r401.json()).error.code, 'UNAUTHORIZED');
+
+    const unreadyRouter = createEdgeRouter({
+        serviceName: 'edge-h',
+        healthCheck: async () => ({ ok: true, data: { ready: false, db: 'down' } }),
+    });
+    const r503 = await unreadyRouter.fetch(new Request('https://edge.local/health'));
+    assert.equal(r503.status, 503);
+    assert.equal((await r503.json()).error.code, 'UNHEALTHY');
+
+    const okRouter = createEdgeRouter({
+        serviceName: 'edge-h',
+        healthCheck: async () => ({ ok: true, tool: 'probe', summary: 'good', data: { db: 'up' } }),
+    });
+    const r200 = await okRouter.fetch(new Request('https://edge.local/health'));
+    assert.equal(r200.status, 200);
+    const body200 = await r200.json();
+    assert.equal(body200.data.db, 'up');
+    assert.equal(body200.data.ok, undefined);
+
+    // 4. SSE closes stream on request abort and rejects subsequent writes
+    const ac = new AbortController();
+    let writeAfterAbort = null;
+    let sendAfterAbort = null;
+    const req = new Request('https://edge.local/stream', { signal: ac.signal });
+    const sseResp = edgeSseResponse(
+        async (sse) => {
+            assert.equal(sse.sendToken('before'), true);
+            ac.abort(new Error('client gone'));
+            writeAfterAbort = sse.sendToken('after');
+            sendAfterAbort = sse.send('note', { msg: 'after' });
+        },
+        { request: req }
+    );
+    const reader = sseResp.body.getReader();
+    while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+    }
+    assert.equal(writeAfterAbort, false);
+    assert.equal(sendAfterAbort, false);
+
+    // 5. External KV namespace lacking list() returns explicit unsupported-operation error envelope
+    const extKv = createEdgeKvJsonStore({
+        async get() { return null; },
+        async put() {},
+    });
+    const listRes = await extKv.list();
+    assert.equal(listRes.ok, false);
+    assert.equal(listRes.error.code, 'KV_LIST_UNSUPPORTED');
+});
+
+test('idempotency.js: unambiguous compositeScopedKey prevents colon collisions and preserves full SHA-256 hex length', () => {
+    const store = createIdempotencyStore({ maxKeyLength: 255 });
+    const mw = createIdempotencyMiddleware(store, { requireHeader: true });
+
+    const makeReq = (path, key, body = { item: 1 }) => ({
+        method: 'POST',
+        originalUrl: path,
+        headers: { 'idempotency-key': key },
+        body,
+    });
+    const makeRes = () => ({
+        statusCode: 200,
+        headers: {},
+        body: null,
+        setHeader(k, v) { this.headers[k] = v; },
+        end(chunk) { this.body = chunk ? JSON.parse(chunk) : null; },
+    });
+
+    // Collision pair: POST /orders + a:1  vs  POST /orders:a + 1
+    let hit1 = 0;
+    let hit2 = 0;
+    const res1 = makeRes();
+    mw(makeReq('/orders', 'a:1'), res1, () => { hit1 += 1; res1.end(JSON.stringify({ ok: true, id: 1 })); });
+    const res2 = makeRes();
+    mw(makeReq('/orders:a', '1'), res2, () => { hit2 += 1; res2.end(JSON.stringify({ ok: true, id: 2 })); });
+    assert.equal(hit1, 1);
+    assert.equal(hit2, 1);
+    assert.equal(res2.statusCode, 200);
+
+    // Long key triggers SHA-256 hashing without truncation below 64 hex chars
+    const longKey = 'k'.repeat(240);
+    const seenKeys = [];
+    const realStore = createIdempotencyStore({ maxKeyLength: 255 });
+    const spyingStore = {
+        ...realStore,
+        begin(k, fp, opts) {
+            seenKeys.push(k);
+            return realStore.begin(k, fp, opts);
+        },
+        commit: (...args) => realStore.commit(...args),
+        release: (...args) => realStore.release(...args),
+    };
+    const spyMw = createIdempotencyMiddleware(spyingStore, { requireHeader: true });
+    const resLong = makeRes();
+    spyMw(makeReq('/very-long-endpoint-path', longKey), resLong, () => {
+        resLong.end(JSON.stringify({ ok: true }));
+    });
+    assert.equal(seenKeys.length, 1);
+    assert.match(seenKeys[0], /^sha256:[0-9a-f]{64}$/);
+
+    // Tiny maxKeyLength (<64) must NOT silently truncate the SHA-256 digest
+    const smallStore = createIdempotencyStore({ maxKeyLength: 32 });
+    const smallMw = createIdempotencyMiddleware(smallStore, { requireHeader: true });
+    const resSmall = makeRes();
+    smallMw(makeReq('/very-long-endpoint-path-that-exceeds-32', 'abcdefgh'), resSmall, () => {
+        resSmall.end(JSON.stringify({ ok: true }));
+    });
+    assert.equal(resSmall.statusCode, 400);
+    assert.equal(resSmall.body.ok, false);
+    assert.equal(resSmall.body.error.code, 'IDEMPOTENCY_KEY_TOO_LONG');
+});
+
+test('auth.js: clearTokenCookie matches setTokenCookie attributes and requireAuth/optionalAuth validate decoded payload', () => {
+    const auth = createAuth({ secret: 'lens1-test-secret', cookieName: 'sid', secureCookie: true });
+    let setOpts = null;
+    let clearOpts = null;
+    const mockRes = {
+        cookie(_name, _val, opts) { setOpts = opts; },
+        clearCookie(_name, opts) { clearOpts = opts; },
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.payload = payload; return this; },
+    };
+
+    auth.setTokenCookie(mockRes, 'tok');
+    auth.clearTokenCookie(mockRes);
+    assert.equal(clearOpts.httpOnly, setOpts.httpOnly);
+    assert.equal(clearOpts.secure, setOpts.secure);
+    assert.equal(clearOpts.sameSite, setOpts.sameSite);
+    assert.equal(clearOpts.path, setOpts.path);
+
+    // String JWT payload and object payload missing id must be rejected
+    const stringToken = jwt.sign('plain-string', 'lens1-test-secret');
+    const missingIdToken = jwt.sign({ email: 'a@b.com' }, 'lens1-test-secret');
+    const validZeroIdToken = jwt.sign({ id: 0, email: 'zero@b.com' }, 'lens1-test-secret');
+
+    for (const badToken of [stringToken, missingIdToken]) {
+        let nextCalled = false;
+        const req = { cookies: { sid: badToken } };
+        const res = {
+            status(c) { this.statusCode = c; return this; },
+            json(p) { this.payload = p; return this; },
+        };
+        auth.requireAuth(req, res, () => { nextCalled = true; });
+        assert.equal(nextCalled, false);
+        assert.equal(res.statusCode, 401);
+
+        let optNext = false;
+        const optReq = { cookies: { sid: badToken } };
+        auth.optionalAuth(optReq, res, () => { optNext = true; });
+        assert.equal(optNext, true);
+        assert.equal(optReq.user, undefined);
+    }
+
+    let okNext = false;
+    const okReq = { cookies: { sid: validZeroIdToken } };
+    auth.requireAuth(okReq, mockRes, () => { okNext = true; });
+    assert.equal(okNext, true);
+    assert.deepEqual(okReq.user, { id: 0, email: 'zero@b.com' });
+});
+
+test('cli.js: resolves conflicting option types across subcommands', async () => {
+    const cli = defineCli({
+        name: 'conflict-cli',
+        commands: {
+            alpha: {
+                options: { target: { type: 'boolean' } },
+                run: ({ values }) => ({ cmd: 'alpha', target: values.target }),
+            },
+            beta: {
+                options: { target: { type: 'string' } },
+                run: ({ values }) => ({ cmd: 'beta', target: values.target }),
+            },
+        },
+    });
+
+    const out = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => out.push(l) };
+
+    const rBeta = await cli.run(['--target', 'prod', 'beta'], io);
+    assert.equal(rBeta.exitCode, 0);
+    assert.deepEqual(rBeta.result, { cmd: 'beta', target: 'prod' });
+
+    const rBetaEq = await cli.run(['--target=staging', 'beta'], io);
+    assert.equal(rBetaEq.exitCode, 0);
+    assert.deepEqual(rBetaEq.result, { cmd: 'beta', target: 'staging' });
+
+    const rAlpha = await cli.run(['--target', 'alpha'], io);
+    assert.equal(rAlpha.exitCode, 0);
+    assert.deepEqual(rAlpha.result, { cmd: 'alpha', target: true });
+});
+
+test('scheduler.js: start() is idempotent without orphaned jobs and sync throw in runImmediately does not abort start()', async () => {
+    const origSchedule = cron.schedule;
+    let stopCalls = 0;
+    const tasks = [];
+    cron.schedule = (_expr, _fn) => {
+        const task = { stopped: false, stop() { this.stopped = true; stopCalls += 1; } };
+        tasks.push(task);
+        return task;
+    };
+
+    try {
+        const ran = [];
+        const scheduler = createScheduler();
+        scheduler.add('sync-throw', '* * * * *', () => {
+            ran.push('sync-throw');
+            throw new Error('sync boom');
+        }, { runImmediately: true });
+        scheduler.add('after-throw', '* * * * *', async () => {
+            ran.push('after-throw');
+        }, { runImmediately: true });
+
+        scheduler.start();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(ran, ['sync-throw', 'after-throw']);
+        assert.equal(tasks.length, 2);
+        assert.equal(stopCalls, 0);
+
+        // Second start() must stop previous handles before replacing
+        scheduler.start();
+        assert.equal(tasks[0].stopped, true);
+        assert.equal(tasks[1].stopped, true);
+        assert.equal(stopCalls, 2);
+        assert.equal(tasks.length, 4);
+
+        scheduler.stop();
+        assert.equal(stopCalls, 4);
+    } finally {
+        cron.schedule = origSchedule;
+    }
+});
+
+test('config.js: validateRequired accepts false/0 and envBool normalizes string representations across all layers', () => {
+    assert.equal(
+        validateRequired({ flag: false, count: 0, name: 'ok' }, ['flag', 'count', 'name']),
+        true
+    );
+    assert.throws(
+        () => validateRequired({ a: '', b: null, c: undefined }, ['a', 'b', 'c']),
+        /Missing required config: a, b, c/
+    );
+
+    const key = '__LENS1_BOOL_TEST__';
+    const prev = process.env[key];
+    try {
+        for (const t of ['true', 'TRUE', '1', 'yes', 'Yes', 'on', 'ON', ' true ']) {
+            process.env[key] = t;
+            assert.equal(envBool(key, false, false), true, `env=${t}`);
+        }
+        for (const f of ['false', 'FALSE', '0', 'no', 'No', 'off', 'OFF', ' false ']) {
+            process.env[key] = f;
+            assert.equal(envBool(key, true, true), false, `env=${f}`);
+        }
+
+        // Blank env falls through to normalized fileValue
+        process.env[key] = '   ';
+        assert.equal(envBool(key, 'false', true), false);
+        assert.equal(envBool(key, 'no', true), false);
+        assert.equal(envBool(key, 'off', true), false);
+        assert.equal(envBool(key, '0', true), false);
+        assert.equal(envBool(key, 'yes', false), true);
+        assert.equal(envBool(key, 'on', false), true);
+
+        // Unset env and fileValue fall through to normalized defaultValue
+        delete process.env[key];
+        assert.equal(envBool(key, undefined, 'false'), false);
+        assert.equal(envBool(key, null, 'off'), false);
+        assert.equal(envBool(key, undefined, 'yes'), true);
+        assert.equal(envBool(key, undefined, '1'), true);
+        assert.equal(envBool(key, undefined, undefined), false);
+    } finally {
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+    }
+});

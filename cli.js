@@ -539,6 +539,53 @@ function renderCliHelp({ cliName, cliVersion, cliDescription, commandRegistry, b
  * @param {Record<string, object>} commandRegistry - Normalized command map
  * @returns {Record<string, object>}
  */
+function findConflictingOptionKeys(baseOptions, commandRegistry) {
+    const seenTypes = new Map();
+    const conflicts = new Set();
+
+    for (const cmdName of Object.keys(commandRegistry)) {
+        const cmdOpts = commandRegistry[cmdName].options;
+        if (!cmdOpts || typeof cmdOpts !== 'object') continue;
+        for (const optKey of Object.keys(cmdOpts)) {
+            if (optKey === '__proto__' || Object.hasOwn(baseOptions, optKey)) continue;
+            const spec = cmdOpts[optKey];
+            if (!spec || typeof spec !== 'object') continue;
+            const optType = spec.type;
+            if (seenTypes.has(optKey) && seenTypes.get(optKey) !== optType) {
+                conflicts.add(optKey);
+            } else {
+                seenTypes.set(optKey, optType);
+            }
+        }
+    }
+
+    return conflicts;
+}
+
+function resolveConflictingCommand(safeArgv, commandRegistry, globalOptions) {
+    for (const cmdName of Object.keys(commandRegistry)) {
+        if (cmdName === 'default') continue;
+        const candidateOptions = buildMergedOptions(globalOptions, commandRegistry[cmdName].options);
+        try {
+            const parsed = parseArgs({
+                args: safeArgv,
+                options: candidateOptions,
+                strict: false,
+                allowPositionals: true,
+            });
+            if (parsed.positionals[0] === cmdName) {
+                return {
+                    positionals: parsed.positionals,
+                    values: parsed.values,
+                };
+            }
+        } catch {
+            // Candidate option types do not match argv
+        }
+    }
+    return null;
+}
+
 function buildDiscoveryOptions(baseOptions, commandRegistry) {
     const discovery = Object.create(null);
     const usedShorts = new Set();
@@ -596,6 +643,7 @@ export function defineCli({
     const commandRegistry = normalizeCommandsMap(commands);
     const baseOptions = buildMergedOptions(globalOptions);
     const discoveryOptions = buildDiscoveryOptions(baseOptions, commandRegistry);
+    const conflictingOptionKeys = findConflictingOptionKeys(baseOptions, commandRegistry);
 
     const formatHelp = () =>
         renderCliHelp({
@@ -635,6 +683,7 @@ export function defineCli({
 
         let prelimPositionals = [];
         let prelimValues = Object.create(null);
+        let prelimError = null;
         try {
             const prelim = parseArgs({
                 args: safeArgv,
@@ -648,13 +697,34 @@ export function defineCli({
                 jsonMode = prelimValues.json || jsonMode;
             }
         } catch (err) {
+            prelimError = err;
+        }
+
+        if (
+            conflictingOptionKeys.size > 0 &&
+            (prelimError ||
+                prelimPositionals[0] === undefined ||
+                !Object.hasOwn(commandRegistry, prelimPositionals[0]))
+        ) {
+            const resolved = resolveConflictingCommand(safeArgv, commandRegistry, globalOptions);
+            if (resolved) {
+                prelimPositionals = resolved.positionals;
+                prelimValues = resolved.values;
+                prelimError = null;
+                if (typeof prelimValues.json === 'boolean') {
+                    jsonMode = prelimValues.json || jsonMode;
+                }
+            }
+        }
+
+        if (prelimError) {
             return emitError(
                 resolvedIo,
                 jsonMode,
                 'INVALID_ARGS',
-                err?.message || String(err),
+                prelimError?.message || String(prelimError),
                 null,
-                err
+                prelimError
             );
         }
 

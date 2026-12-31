@@ -67,4 +67,5 @@ export function endSpan(span, attributes = {}, error = null) {
     };
 
     fs.appendFileSync(traceFile, JSON.stringify(otlpLine) + '\n');
+    return otlpLine;
 }

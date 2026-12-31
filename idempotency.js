@@ -1721,14 +1721,22 @@ export function createIdempotencyMiddleware(store = createIdempotencyStore(), op
             const qIdx = cleanFullUrl.indexOf('?');
             const pathname = (qIdx >= 0 ? cleanFullUrl.slice(0, qIdx) : cleanFullUrl) || '/';
 
-            const compositeScopedKey = `${scope}:${method}:${pathname}:${normalizedKey}`;
-            const effectiveStoreKey =
-                compositeScopedKey.length <= storeMaxKeyLength
-                    ? compositeScopedKey
-                    : `sha256:${createHash('sha256').update(compositeScopedKey, 'utf8').digest('hex')}`.slice(
-                          0,
-                          storeMaxKeyLength
-                      );
+            const compositeScopedKey = JSON.stringify([scope, method, pathname, normalizedKey]);
+            let effectiveStoreKey;
+            if (compositeScopedKey.length <= storeMaxKeyLength) {
+                effectiveStoreKey = compositeScopedKey;
+            } else {
+                const digestHex = createHash('sha256')
+                    .update(compositeScopedKey, 'utf8')
+                    .digest('hex');
+                const prefixed = `sha256:${digestHex}`;
+                effectiveStoreKey =
+                    prefixed.length <= storeMaxKeyLength
+                        ? prefixed
+                        : digestHex.length <= storeMaxKeyLength
+                          ? digestHex
+                          : prefixed;
+            }
 
             const fpRes = computePayloadFingerprint(req?.body !== undefined ? req.body : null, {
                 method,

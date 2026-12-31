@@ -5,6 +5,63 @@
  */
 
 /**
+ * Extract the first balanced JSON object or array from mixed text,
+ * respecting string quotes and backslash escapes.
+ *
+ * @param {string} source - Text to scan
+ * @returns {object|array|undefined} First valid parsed JSON object/array, or undefined if none found
+ */
+function extractFirstBalancedJson(source) {
+    for (let start = 0; start < source.length; start++) {
+        const opener = source[start];
+        if (opener !== '{' && opener !== '[') {
+            continue;
+        }
+
+        const stack = [opener === '{' ? '}' : ']'];
+        let inString = false;
+        let escaped = false;
+
+        for (let i = start + 1; i < source.length; i++) {
+            const ch = source[i];
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === '\\') {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch === '"') {
+                inString = true;
+            } else if (ch === '{') {
+                stack.push('}');
+            } else if (ch === '[') {
+                stack.push(']');
+            } else if (ch === '}' || ch === ']') {
+                if (stack[stack.length - 1] !== ch) {
+                    break;
+                }
+                stack.pop();
+                if (stack.length === 0) {
+                    const candidate = source.slice(start, i + 1);
+                    try {
+                        return JSON.parse(candidate);
+                    } catch {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    return undefined;
+}
+
+/**
  * Parse JSON from an AI response string.
  * Strips markdown code fences, finds JSON objects/arrays, and parses them.
  *
@@ -17,6 +74,14 @@
 export function parseAIJson(text, options = {}) {
     if (!text || typeof text !== 'string') {
         throw new Error('parseAIJson: input must be a non-empty string');
+    }
+
+    // Strategy 0: Direct parse before stripping so valid JSON containing <think> or code fences is preserved verbatim
+    const trimmed = text.trim();
+    try {
+        return JSON.parse(trimmed);
+    } catch {
+        // Continue to next strategy
     }
 
     // Strategy 1: Strip <think> blocks, markdown code fences, and try direct parse
@@ -32,7 +97,14 @@ export function parseAIJson(text, options = {}) {
         // Continue to next strategy
     }
 
-    // Strategy 2: Find the first { ... } or [ ... ] block
+    // Strategy 2: Find the first balanced or matching { ... } or [ ... ] block
+    if (options.allowPartial) {
+        const balanced = extractFirstBalancedJson(stripped);
+        if (balanced !== undefined) {
+            return balanced;
+        }
+    }
+
     const jsonMatch = stripped.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
     if (jsonMatch) {
         try {
@@ -43,6 +115,13 @@ export function parseAIJson(text, options = {}) {
     }
 
     // Strategy 3: Try to find JSON in the original text (before stripping)
+    if (options.allowPartial) {
+        const rawBalanced = extractFirstBalancedJson(text);
+        if (rawBalanced !== undefined) {
+            return rawBalanced;
+        }
+    }
+
     const rawMatch = text.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
     if (rawMatch) {
         try {

@@ -150,14 +150,20 @@ export function getDb() {
  *
  * @param {string} sql - SQL statement
  * @param {Array} [params=[]] - Bound parameters
- * @returns {{ lastInsertRowid: number, changes: number }}
+ * @returns {{ lastInsertRowid: number, lastInsertRowidBigInt: bigint, changes: number }}
  */
 export function run(sql, params = []) {
     const stmt = getDb().prepare(sql);
+    if (typeof stmt.safeIntegers === 'function') {
+        stmt.safeIntegers(true);
+    }
     const result = stmt.run(...params);
+    const rawRowid = result.lastInsertRowid ?? 0;
+    const lastInsertRowidBigInt = typeof rawRowid === 'bigint' ? rawRowid : BigInt(rawRowid);
     return {
-        lastInsertRowid: Number(result.lastInsertRowid),
-        changes: result.changes,
+        lastInsertRowid: Number(rawRowid),
+        lastInsertRowidBigInt,
+        changes: Number(result.changes ?? 0),
     };
 }
 

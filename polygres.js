@@ -13,6 +13,53 @@ import pg from 'pg';
 import { SpatialKnowledgeGraph, SpatialNode, InfrastructureEdge } from './spatial-kg.js';
 import { EvidenceGroundingEngine, VideoEvidenceSegment } from './evqa-grounding.js';
 
+function isPolygresCloudHost(connectionString) {
+  try {
+    const parsed = new URL(connectionString);
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    return hostname === 'polygres.com' || hostname.endsWith('.polygres.com');
+  } catch {
+    return false;
+  }
+}
+
+function formatEvidenceSeconds(sec) {
+  const num = Number(sec);
+  if (!Number.isFinite(num)) return String(sec);
+  return String(Number(num.toFixed(3)));
+}
+
+function resolveEvidenceId(ev) {
+  const legacyId = `evidence-${ev.sourceClip}-${Math.round(ev.startSec)}-${Math.round(ev.endSec)}`;
+  if (!ev.id || ev.id === legacyId) {
+    return `evidence-${ev.sourceClip}-${formatEvidenceSeconds(ev.startSec)}-${formatEvidenceSeconds(ev.endSec)}`;
+  }
+  return ev.id;
+}
+
+function parseEvidenceBbox(rawBbox) {
+  if (rawBbox === null || rawBbox === undefined) return null;
+  if (typeof rawBbox === 'string') {
+    try {
+      return JSON.parse(rawBbox);
+    } catch {
+      return null;
+    }
+  }
+  return rawBbox;
+}
+
+async function safeRollbackAndRelease(client, logPrefix) {
+  let rollbackErr = null;
+  try {
+    await client.query('ROLLBACK');
+  } catch (rbErr) {
+    rollbackErr = rbErr;
+    console.error(`⚠️  Polygres: ${logPrefix} rollback failed:`, rbErr.message);
+  }
+  return rollbackErr;
+}
+
 export class PolygresClient {
   /**
    * @param {object} options
@@ -21,16 +68,22 @@ export class PolygresClient {
    * @param {string} [options.runtimeUrl] - Optional Polygres Cloud Runtime API URL (e.g. https://<project>.api.db.polygres.com/v1)
    * @param {string} [options.projectId] - Optional Polygres project ID
    * @param {number} [options.maxConnections=10] - Pool size
+   * @param {boolean|object} [options.ssl] - Explicit pg SSL configuration override
    */
   constructor(options = {}) {
-    this.connectionString = options.connectionString || process.env.POLYGRESS_URL || process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/appdb';
+    this.connectionString = options.connectionString || process.env.POLYGRES_URL || process.env.POLYGRESS_URL || process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/appdb';
     this.apiKey = options.apiKey || process.env.POLYGRESS_API_KEY || process.env.POLYGRES_API_KEY || null;
     this.runtimeUrl = options.runtimeUrl || process.env.POLYGRES_RUNTIME_URL || null;
     this.projectId = options.projectId || process.env.POLYGRES_PROJECT_ID || null;
+    const ssl = options.ssl !== undefined
+      ? options.ssl
+      : isPolygresCloudHost(this.connectionString)
+        ? { rejectUnauthorized: true }
+        : false;
     this.pool = new pg.Pool({
       connectionString: this.connectionString,
       max: options.maxConnections || 10,
-      ssl: this.connectionString.includes('polygres.com') ? { rejectUnauthorized: false } : false
+      ssl
     });
   }
 
@@ -49,13 +102,18 @@ export class PolygresClient {
    */
   async initializeSchema() {
     const client = await this.pool.connect();
+    let rollbackErr = null;
     try {
       await client.query('BEGIN');
 
-      // Enable pgvector if available
+      // Enable pgvector if available without aborting the surrounding transaction
+      await client.query('SAVEPOINT sp_pgvector');
       try {
         await client.query('CREATE EXTENSION IF NOT EXISTS vector;');
+        await client.query('RELEASE SAVEPOINT sp_pgvector');
       } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_pgvector');
+        await client.query('RELEASE SAVEPOINT sp_pgvector');
         console.warn('⚠️  pgvector extension not installed or allowed; falling back to JSON embeddings.');
       }
 
@@ -120,9 +178,13 @@ export class PolygresClient {
           description TEXT NOT NULL,
           keyframe_path VARCHAR(512),
           entities TEXT[] DEFAULT '{}',
+          bbox JSONB DEFAULT NULL,
           confidence NUMERIC(4,3) DEFAULT 1.0,
-          created_at TIMESTAMPTZ DEFAULT NOW()
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
         );
+        ALTER TABLE roughin_video_evidence ADD COLUMN IF NOT EXISTS bbox JSONB DEFAULT NULL;
+        ALTER TABLE roughin_video_evidence ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
         CREATE INDEX IF NOT EXISTS idx_video_evidence_project ON roughin_video_evidence(project_id);
         CREATE INDEX IF NOT EXISTS idx_video_evidence_clip ON roughin_video_evidence(source_clip);
       `);
@@ -147,11 +209,12 @@ export class PolygresClient {
       await client.query('COMMIT');
       console.log('✅ Polygres: Initialized Relational, Graph & Vector Schemas successfully.');
     } catch (err) {
-      await client.query('ROLLBACK');
+      rollbackErr = await safeRollbackAndRelease(client, 'Schema initialization');
       console.error('❌ Polygres: Schema initialization failed:', err.message);
       throw err;
     } finally {
-      client.release();
+      if (rollbackErr) client.release(rollbackErr);
+      else client.release();
     }
   }
 
@@ -162,6 +225,7 @@ export class PolygresClient {
    */
   async syncSpatialGraph(graph, projectMetadata = {}) {
     const client = await this.pool.connect();
+    let rollbackErr = null;
     try {
       await client.query('BEGIN');
 
@@ -234,11 +298,12 @@ export class PolygresClient {
       await client.query('COMMIT');
       console.log(`✅ Polygres: Synced ${graph.nodes.size} nodes and ${graph.edges.size} edges for project ${projectId}.`);
     } catch (err) {
-      await client.query('ROLLBACK');
+      rollbackErr = await safeRollbackAndRelease(client, 'Spatial graph sync');
       console.error(`❌ Polygres: Failed to sync spatial graph:`, err.message);
       throw err;
     } finally {
-      client.release();
+      if (rollbackErr) client.release(rollbackErr);
+      else client.release();
     }
   }
 
@@ -248,21 +313,28 @@ export class PolygresClient {
    */
   async syncEvidenceIndex(evqa) {
     const client = await this.pool.connect();
+    let rollbackErr = null;
     try {
       await client.query('BEGIN');
       const projectId = evqa.propertyId;
 
       for (const ev of evqa.evidenceIndex) {
+        const evidenceId = resolveEvidenceId(ev);
         await client.query(`
-          INSERT INTO roughin_video_evidence (id, project_id, source_clip, start_sec, end_sec, description, keyframe_path, entities, confidence)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          INSERT INTO roughin_video_evidence (id, project_id, source_clip, start_sec, end_sec, description, keyframe_path, entities, bbox, confidence, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
           ON CONFLICT (id) DO UPDATE SET
+            source_clip = EXCLUDED.source_clip,
+            start_sec = EXCLUDED.start_sec,
+            end_sec = EXCLUDED.end_sec,
             description = EXCLUDED.description,
             keyframe_path = EXCLUDED.keyframe_path,
             entities = EXCLUDED.entities,
-            confidence = EXCLUDED.confidence;
+            bbox = EXCLUDED.bbox,
+            confidence = EXCLUDED.confidence,
+            updated_at = NOW();
         `, [
-          ev.id,
+          evidenceId,
           projectId,
           ev.sourceClip,
           ev.startSec,
@@ -270,18 +342,20 @@ export class PolygresClient {
           ev.description,
           ev.keyframePath,
           ev.entities || [],
-          ev.confidence || 1.0
+          ev.bbox == null ? null : JSON.stringify(ev.bbox),
+          ev.confidence ?? 1.0
         ]);
       }
 
       await client.query('COMMIT');
       console.log(`✅ Polygres: Synced ${evqa.evidenceIndex.length} video evidence records for project ${projectId}.`);
     } catch (err) {
-      await client.query('ROLLBACK');
+      rollbackErr = await safeRollbackAndRelease(client, 'Video evidence sync');
       console.error('❌ Polygres: Failed to sync video evidence:', err.message);
       throw err;
     } finally {
-      client.release();
+      if (rollbackErr) client.release(rollbackErr);
+      else client.release();
     }
   }
 
@@ -346,7 +420,8 @@ export class PolygresClient {
         description: row.description,
         keyframePath: row.keyframe_path,
         entities: row.entities,
-        confidence: parseFloat(row.confidence)
+        bbox: parseEvidenceBbox(row.bbox),
+        confidence: row.confidence == null ? 1.0 : parseFloat(row.confidence)
       });
     }
 

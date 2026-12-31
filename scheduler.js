@@ -19,6 +19,15 @@ import cron from 'node-cron';
 export function createScheduler() {
     const jobs = new Map();
 
+    function stopJobs() {
+        for (const [, entry] of jobs) {
+            if (entry.job) {
+                entry.job.stop();
+                entry.job = null;
+            }
+        }
+    }
+
     /**
      * Register a scheduled job.
      *
@@ -32,6 +41,10 @@ export function createScheduler() {
         if (!cron.validate(schedule)) {
             throw new Error(`Invalid cron expression for "${name}": ${schedule}`);
         }
+        const existing = jobs.get(name);
+        if (existing?.job) {
+            existing.job.stop();
+        }
         jobs.set(name, { name, schedule, handler, options, job: null });
     }
 
@@ -39,6 +52,7 @@ export function createScheduler() {
      * Start all registered jobs.
      */
     function start() {
+        stopJobs();
         console.log(`⏰ Starting scheduler with ${jobs.size} jobs...`);
 
         for (const [name, entry] of jobs) {
@@ -54,9 +68,11 @@ export function createScheduler() {
                 }
             });
 
-            if (entry.options.runImmediately) {
+            if (entry.options?.runImmediately) {
                 console.log(`   ▶️  Running ${name} immediately...`);
-                entry.handler().catch(err => console.error(`❌ ${name} immediate run failed: ${err.message}`));
+                Promise.resolve()
+                    .then(() => entry.handler())
+                    .catch(err => console.error(`❌ ${name} immediate run failed: ${err?.message ?? err}`));
             }
         }
 
@@ -67,12 +83,7 @@ export function createScheduler() {
      * Stop all scheduled jobs.
      */
     function stop() {
-        for (const [name, entry] of jobs) {
-            if (entry.job) {
-                entry.job.stop();
-                entry.job = null;
-            }
-        }
+        stopJobs();
         console.log('⏹️  Scheduler stopped.');
     }
 

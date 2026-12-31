@@ -414,7 +414,7 @@ export async function fetchApiJson(
     }
 
     let requestBody = init.body;
-    if (isPlainObject(requestBody)) {
+    if (isPlainObject(requestBody) || Array.isArray(requestBody)) {
         if (!hasHeaderCaseInsensitive(requestHeaders, 'Content-Type')) {
             requestHeaders['Content-Type'] = 'application/json';
         }
@@ -503,7 +503,33 @@ export function useApiQuery(
             return undefined;
         }
 
-        const controller = new AbortController();
+        const lifecycleController = new AbortController();
+        const requestController = new AbortController();
+        const callerSignal = optionsRef.current?.signal;
+
+        const onLifecycleAbort = () => {
+            requestController.abort(toAbortRejection(lifecycleController.signal.reason));
+        };
+        const onCallerAbort = () => {
+            requestController.abort(toAbortRejection(callerSignal?.reason));
+        };
+
+        lifecycleController.signal.addEventListener('abort', onLifecycleAbort, { once: true });
+        if (callerSignal) {
+            if (callerSignal.aborted) {
+                onCallerAbort();
+            } else {
+                callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+            }
+        }
+
+        const cleanupListeners = () => {
+            lifecycleController.signal.removeEventListener('abort', onLifecycleAbort);
+            if (callerSignal && typeof callerSignal.removeEventListener === 'function') {
+                callerSignal.removeEventListener('abort', onCallerAbort);
+            }
+        };
+
         setLoading(true);
         setError(null);
 
@@ -512,32 +538,39 @@ export function useApiQuery(
                 const result = await fetchApiJson(url, {
                     ...optionsRef.current,
                     fetchImpl,
-                    signal: controller.signal
+                    signal: requestController.signal
                 });
-                if (!controller.signal.aborted) {
+                if (!lifecycleController.signal.aborted) {
                     setData(result);
                     setLoading(false);
                 }
             } catch (err) {
-                if (controller.signal.aborted || err?.name === 'AbortError') {
+                if (lifecycleController.signal.aborted) {
+                    return;
+                }
+                if (err?.name === 'AbortError' || requestController.signal.aborted) {
+                    setLoading(false);
                     return;
                 }
                 setError(err);
                 setLoading(false);
+            } finally {
+                cleanupListeners();
             }
         };
 
         runQuery();
 
         return () => {
-            controller.abort();
+            lifecycleController.abort();
+            cleanupListeners();
         };
     }, [url, enabled, fetchImpl, reloadCount, ...deps]);
 
     return { data, loading, error, reload };
 }
 
-function parseSseFrameBlock(rawBlock) {
+function parseSseFrameBlockWithRaw(rawBlock) {
     const lines = rawBlock.split(/\r?\n/);
     let eventName = 'message';
     let hasEventHeader = false;
@@ -562,7 +595,7 @@ function parseSseFrameBlock(rawBlock) {
 
     const rawData = dataLines.join('\n');
     if (rawData === '[DONE]') {
-        return { event: 'done', data: { done: true } };
+        return { frame: { event: 'done', data: { done: true } }, rawData };
     }
 
     let parsedData = rawData;
@@ -574,15 +607,23 @@ function parseSseFrameBlock(rawBlock) {
         }
     }
 
-    return { event: eventName, data: parsedData };
+    return { frame: { event: eventName, data: parsedData }, rawData };
 }
 
-function extractTokenDelta(event, data) {
+function parseSseFrameBlock(rawBlock) {
+    const parsed = parseSseFrameBlockWithRaw(rawBlock);
+    return parsed ? parsed.frame : null;
+}
+
+function extractTokenDelta(event, data, rawData) {
     if (event === 'done' || event === 'error') {
         return '';
     }
     if (event === 'token') {
         if (typeof data === 'string') return data;
+        if (typeof data === 'number' || typeof data === 'boolean' || data === null) {
+            return typeof rawData === 'string' ? rawData : String(data);
+        }
         if (data && typeof data === 'object') {
             if (typeof data.delta === 'string') return data.delta;
             if (typeof data.token === 'string') return data.token;
@@ -671,11 +712,11 @@ export function useSSEStream(url, { fetchImpl = globalThis.fetch, method = 'POST
             let reader = null;
             let terminalHandled = false;
 
-            const handleParsedFrame = (frame) => {
+            const handleParsedFrame = (frame, rawData) => {
                 if (!frame) return;
                 setEvents((prev) => [...prev, frame]);
 
-                const delta = extractTokenDelta(frame.event, frame.data);
+                const delta = extractTokenDelta(frame.event, frame.data, rawData);
                 if (delta) {
                     setText((prev) => prev + delta);
                 }
@@ -720,7 +761,7 @@ export function useSSEStream(url, { fetchImpl = globalThis.fetch, method = 'POST
                 const decoder = new TextDecoder();
                 let buffer = '';
 
-                while (!controller.signal.aborted) {
+                while (!controller.signal.aborted && !terminalHandled) {
                     const { value, done } = await raceWithSignal(reader.read(), controller.signal);
                     if (done) {
                         streamCompleted = true;
@@ -731,14 +772,29 @@ export function useSSEStream(url, { fetchImpl = globalThis.fetch, method = 'POST
                     const blocks = buffer.split(/\r?\n\r?\n/);
                     buffer = blocks.pop() ?? '';
                     for (const block of blocks) {
-                        if (block.trim()) {
-                            handleParsedFrame(parseSseFrameBlock(block));
+                        if (controller.signal.aborted || terminalHandled) {
+                            break;
                         }
+                        if (block.trim()) {
+                            const parsed = parseSseFrameBlockWithRaw(block);
+                            if (parsed) {
+                                handleParsedFrame(parsed.frame, parsed.rawData);
+                            }
+                            if (terminalHandled) {
+                                break;
+                            }
+                        }
+                    }
+                    if (terminalHandled) {
+                        break;
                     }
                 }
 
-                if (streamCompleted && !controller.signal.aborted && buffer.trim()) {
-                    handleParsedFrame(parseSseFrameBlock(buffer));
+                if (streamCompleted && !controller.signal.aborted && !terminalHandled && buffer.trim()) {
+                    const parsed = parseSseFrameBlockWithRaw(buffer);
+                    if (parsed) {
+                        handleParsedFrame(parsed.frame, parsed.rawData);
+                    }
                 }
 
                 if (!controller.signal.aborted && !terminalHandled) {

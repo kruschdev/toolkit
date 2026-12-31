@@ -181,15 +181,25 @@ export function edgeCorsHeaders(requestOrOrigin, allowedOrigins = ['*']) {
  * @param {Headers|Record<string, string>} [options.corsHeaders={}] - Computed CORS headers
  * @returns {Response}
  */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 export function edgeJsonResponse(payload, { status = 200, headers = {}, corsHeaders = {} } = {}) {
-    return new Response(JSON.stringify(payload ?? null), {
+    const isNullBody = NULL_BODY_STATUSES.has(status);
+    const responseHeaders = isNullBody
+        ? {
+              'X-Content-Type-Options': 'nosniff',
+              ...normalizeHeadersRecord(corsHeaders),
+              ...normalizeHeadersRecord(headers),
+          }
+        : {
+              'Content-Type': 'application/json; charset=utf-8',
+              'X-Content-Type-Options': 'nosniff',
+              ...normalizeHeadersRecord(corsHeaders),
+              ...normalizeHeadersRecord(headers),
+          };
+    return new Response(isNullBody ? null : JSON.stringify(payload ?? null), {
         status,
-        headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'X-Content-Type-Options': 'nosniff',
-            ...normalizeHeadersRecord(corsHeaders),
-            ...normalizeHeadersRecord(headers),
-        },
+        headers: responseHeaders,
     });
 }
 
@@ -424,37 +434,9 @@ export function edgeSseResponse(
     let streamClosed = false;
     let terminalSent = false;
 
-    const onRequestAbort = () => {
-        if (!controller.signal.aborted) {
-            controller.abort(request?.signal?.reason);
-        }
-    };
-
-    if (request?.signal) {
-        if (request.signal.aborted) {
-            controller.abort(request.signal.reason);
-        } else {
-            request.signal.addEventListener('abort', onRequestAbort, { once: true });
-        }
-    }
-
     const cleanupSignalListener = () => {
         if (request?.signal) {
             request.signal.removeEventListener('abort', onRequestAbort);
-        }
-    };
-
-    const enqueueRaw = (frameText) => {
-        if (streamClosed || !streamController) return false;
-        try {
-            streamController.enqueue(encoder.encode(frameText));
-            return true;
-        } catch {
-            streamClosed = true;
-            if (!controller.signal.aborted) {
-                controller.abort();
-            }
-            return false;
         }
     };
 
@@ -466,6 +448,35 @@ export function edgeSseResponse(
             streamController?.close();
         } catch {
             // Stream controller already closed
+        }
+    };
+
+    const onRequestAbort = () => {
+        if (!controller.signal.aborted) {
+            controller.abort(request?.signal?.reason);
+        }
+        closeStream();
+    };
+
+    if (request?.signal) {
+        if (request.signal.aborted) {
+            controller.abort(request.signal.reason);
+        } else {
+            request.signal.addEventListener('abort', onRequestAbort, { once: true });
+        }
+    }
+
+    const enqueueRaw = (frameText) => {
+        if (streamClosed || controller.signal.aborted || !streamController) return false;
+        try {
+            streamController.enqueue(encoder.encode(frameText));
+            return true;
+        } catch {
+            streamClosed = true;
+            if (!controller.signal.aborted) {
+                controller.abort();
+            }
+            return false;
         }
     };
 
@@ -675,7 +686,15 @@ export function createEdgeKvJsonStore(kvNamespace = null, { prefix = '', default
 
         async list({ limit = 100, cursor = undefined } = {}) {
             const pageLimit = Math.max(1, Math.floor(Number(limit) || 100));
-            if (hasExternalKv && typeof kvNamespace.list === 'function') {
+            if (hasExternalKv) {
+                if (typeof kvNamespace.list !== 'function') {
+                    return edgeErrorEnvelope(
+                        'KV_LIST_UNSUPPORTED',
+                        'External KV namespace does not support list()',
+                        { hasExternalKv: true },
+                        'edge.kv'
+                    );
+                }
                 const rawList = await kvNamespace.list({
                     ...(keyPrefix ? { prefix: keyPrefix } : {}),
                     limit: pageLimit,
@@ -794,12 +813,12 @@ function compileEdgeRoutes(routes) {
  * @returns {{ route: object, params: Record<string, string> } | null}
  */
 function matchCompiledRoute(compiledRoutes, method, decodedSegments) {
+    let fallbackMatch = null;
     for (const route of compiledRoutes) {
-        const methodMatches =
-            route.method === 'ALL' ||
-            route.method === method ||
-            (method === 'HEAD' && route.method === 'GET');
-        if (!methodMatches) continue;
+        const isExactMethod = route.method === method;
+        const isFallbackMethod =
+            route.method === 'ALL' || (method === 'HEAD' && route.method === 'GET');
+        if (!isExactMethod && !isFallbackMethod) continue;
 
         const pat = route.patternSegments;
         const params = {};
@@ -831,10 +850,12 @@ function matchCompiledRoute(compiledRoutes, method, decodedSegments) {
         }
 
         if (matched && (hasWildcard || pat.length === decodedSegments.length)) {
-            return { route, params };
+            const hit = { route, params };
+            if (isExactMethod) return hit;
+            if (!fallbackMatch) fallbackMatch = hit;
         }
     }
-    return null;
+    return fallbackMatch;
 }
 
 /**
@@ -884,24 +905,76 @@ async function evaluateEdgeHealth({ serviceName, version, healthCheck, request, 
     if (typeof healthCheck === 'function') {
         try {
             const result = await healthCheck({ request, env, ctx });
-            if (result === false || (result && typeof result === 'object' && result.ok === false)) {
-                const msg =
-                    result?.message ||
-                    result?.summary ||
-                    result?.error?.message ||
-                    'Service unhealthy';
-                const details = result?.details ?? result?.error?.details ?? null;
-                return edgeErrorResponse('UNHEALTHY', msg, {
+            if (result && typeof result === 'object') {
+                const isUnauthorized =
+                    result.error?.code === 'UNAUTHORIZED' ||
+                    result.code === 'UNAUTHORIZED' ||
+                    result.status === 401;
+                if (isUnauthorized) {
+                    const msg =
+                        result.error?.message ||
+                        result.message ||
+                        result.summary ||
+                        'Unauthorized health check';
+                    const details = result.error?.details ?? result.details ?? { status: 401 };
+                    return edgeErrorResponse('UNAUTHORIZED', msg, {
+                        status: 401,
+                        details,
+                        tool: serviceName,
+                        corsHeaders,
+                    });
+                }
+
+                const isUnready =
+                    result.ok === false ||
+                    result.ready === false ||
+                    result.data?.ready === false;
+                if (isUnready) {
+                    const msg =
+                        result.error?.message ||
+                        result.message ||
+                        result.summary ||
+                        'Service unhealthy';
+                    const details =
+                        result.error?.details ??
+                        (result.data && typeof result.data === 'object' ? result.data : null) ??
+                        result.details ??
+                        null;
+                    return edgeErrorResponse('UNHEALTHY', msg, {
+                        status: 503,
+                        details,
+                        tool: serviceName,
+                        corsHeaders,
+                    });
+                }
+
+                if (!Array.isArray(result)) {
+                    extra =
+                        result.ok === true &&
+                        result.data &&
+                        typeof result.data === 'object' &&
+                        !Array.isArray(result.data)
+                            ? result.data
+                            : result;
+                }
+            } else if (result === false) {
+                return edgeErrorResponse('UNHEALTHY', 'Service unhealthy', {
                     status: 503,
-                    details,
                     tool: serviceName,
                     corsHeaders,
                 });
             }
-            if (result && typeof result === 'object' && !Array.isArray(result)) {
-                extra = result;
-            }
         } catch (err) {
+            const rawStatus = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+            const code = String(err?.code || '').toUpperCase();
+            if (rawStatus === 401 || code === 'UNAUTHORIZED') {
+                return edgeErrorResponse('UNAUTHORIZED', err?.message || 'Unauthorized health check', {
+                    status: 401,
+                    details: { status: 401 },
+                    tool: serviceName,
+                    corsHeaders,
+                });
+            }
             return edgeErrorResponse('UNHEALTHY', err?.message || 'Health check failed', {
                 status: 503,
                 tool: serviceName,
