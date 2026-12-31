@@ -12,6 +12,7 @@
  */
 
 import fs from 'node:fs';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanDirectoryImportGraph, evaluateImportRatchet } from '../ast.js';
@@ -28,7 +29,7 @@ export const DEFAULT_TOOLKIT_LAYER_RULES = Object.freeze([
         from: ['edge.js', /^edge\//],
         to: [
             /^node:/,
-            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)(\/|$)/,
+            (target, isRelative) => !isRelative && isBuiltin(target),
             'pg.js',
             'sqlite.js',
             'http.js',
@@ -42,7 +43,7 @@ export const DEFAULT_TOOLKIT_LAYER_RULES = Object.freeze([
         from: ['react.js', /^react\//],
         to: [
             /^node:/,
-            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)(\/|$)/,
+            (target, isRelative) => !isRelative && isBuiltin(target),
             'pg.js',
             'sqlite.js',
             'http.js',
@@ -91,6 +92,7 @@ export function verifyToolkitImportRatchet({
     const report = evaluateImportRatchet({
         graph: scanned.graph,
         relativeEdges: scanned.relativeEdges,
+        externalEdges: scanned.externalEdges,
         rules,
         baseline,
         strictStale

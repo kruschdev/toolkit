@@ -1423,7 +1423,7 @@ export function extractRuntimeImports(source, options = {}) {
     // Bounded ESM import/export clauses (no cross-statement ASI capture, no O(K^2) ReDoS;
     // supports punctuation-delimited compact forms like `import{x}from "./x.js"` and `export*from "./x.js"`)
     const clausePattern =
-        '(?:type\\s+)?(?:\\*(?:\\s+as\\s+[A-Za-z_$][\\w$]*)?|[A-Za-z_$][\\w$]*(?:\\s*,\\s*(?:\\{[^};]{0,4000}\\}|\\*\\s+as\\s+[A-Za-z_$][\\w$]*))?|\\{[^};]{0,4000}\\})';
+        '(?:type\\s+)?(?:\\*(?:\\s*as\\s+[A-Za-z_$][\\w$]*)?|[A-Za-z_$][\\w$]*(?:\\s*,\\s*(?:\\{[^};]{0,4000}\\}|\\*\\s*as\\s+[A-Za-z_$][\\w$]*))?|\\{[^};]{0,4000}\\})';
     const importExportRe = new RegExp(
         `(?:^|[;\\n}])\\s*(import|export)(?:\\s+|\\s*(?=\\{|\\*))(${clausePattern})\\s*from\\s*(["'][^"'\\n]*["'])`,
         'g'
@@ -1467,6 +1467,8 @@ export function extractRuntimeImports(source, options = {}) {
     return out.sort((a, b) => a.line - b.line || (a.specifier < b.specifier ? -1 : a.specifier > b.specifier ? 1 : 0));
 }
 
+const EXTERNAL_EDGES_SYMBOL = Symbol('krusch.ast.externalEdges');
+
 function normalizeGraphMap(graph) {
     const map = new Map();
     if (!graph) return map;
@@ -1495,11 +1497,20 @@ function normalizeGraphMap(graph) {
  * using iterative Tarjan's algorithm (safe for graphs of arbitrary depth).
  *
  * @param {Map<string, Iterable<string>> | Record<string, string[]>} graph
- * @param {{ includeSelfLoops?: boolean }} [options={}]
+ * @param {{ includeSelfLoops?: boolean, externalEdges?: ReadonlySet<string> | string[] }} [options={}]
  * @returns {string[][]} Sorted list of sorted cycle groups
  */
 export function findRuntimeCycleGroups(graph, options = {}) {
     const includeSelfLoops = options?.includeSelfLoops !== false;
+    const rawExternal =
+        options?.externalEdges ??
+        (graph && typeof graph === 'object' ? graph[EXTERNAL_EDGES_SYMBOL] : null);
+    const externalSet =
+        rawExternal instanceof Set
+            ? rawExternal
+            : Array.isArray(rawExternal)
+              ? new Set(rawExternal)
+              : null;
     const adj = normalizeGraphMap(graph);
     const nodes = [...adj.keys()].sort();
 
@@ -1526,6 +1537,7 @@ export function findRuntimeCycleGroups(graph, options = {}) {
                 const next = frame.neighbors[frame.edgeIdx];
                 frame.edgeIdx += 1;
                 if (!adj.has(next)) continue;
+                if (externalSet && externalSet.has(`${frame.node} -> ${next}`)) continue;
 
                 if (!indexMap.has(next)) {
                     indexMap.set(next, nextIndex);
@@ -1555,7 +1567,11 @@ export function findRuntimeCycleGroups(graph, options = {}) {
                     component.sort();
                     if (component.length > 1) {
                         groups.push(component);
-                    } else if (includeSelfLoops && (adj.get(frame.node) || []).includes(frame.node)) {
+                    } else if (
+                        includeSelfLoops &&
+                        (adj.get(frame.node) || []).includes(frame.node) &&
+                        !(externalSet && externalSet.has(`${frame.node} -> ${frame.node}`))
+                    ) {
                         groups.push(component);
                     }
                 }
@@ -1639,12 +1655,19 @@ export function evaluateLayerRules(graph, rules = [], options = {}) {
 export function evaluateImportRatchet({
     graph,
     relativeEdges = new Set(),
+    externalEdges = undefined,
     rules = [],
     baseline = { runtimeCycleGroups: [], layerViolations: {} },
     includeSelfLoops = true,
     strictStale = false,
 } = {}) {
-    const cycleGroups = findRuntimeCycleGroups(graph, { includeSelfLoops });
+    const effectiveExternal =
+        externalEdges ??
+        (graph && typeof graph === 'object' ? graph[EXTERNAL_EDGES_SYMBOL] : undefined);
+    const cycleGroups = findRuntimeCycleGroups(graph, {
+        includeSelfLoops,
+        externalEdges: effectiveExternal,
+    });
     const layerViolations = evaluateLayerRules(graph, rules, { relativeEdges });
 
     const baselineCycles = Array.isArray(baseline?.runtimeCycleGroups)
@@ -1848,6 +1871,7 @@ export function scanDirectoryImportGraph({
     const toRel = (absPath) => path.relative(realRoot, absPath).split(path.sep).join('/');
     const graph = new Map();
     const relativeEdges = new Set();
+    const externalEdges = new Set();
 
     for (const file of files) {
         const fromRel = toRel(file);
@@ -1855,6 +1879,8 @@ export function scanDirectoryImportGraph({
         const source = fs.readFileSync(file, 'utf8');
         const imports = extractRuntimeImports(source, { language: lang });
         const targets = new Set();
+        const resolvedTargets = new Set();
+        const externalTargets = new Set();
 
         for (const imp of imports) {
             let resolved = null;
@@ -1879,23 +1905,41 @@ export function scanDirectoryImportGraph({
             }
             if (resolved) {
                 const toRelPath = toRel(resolved);
+                resolvedTargets.add(toRelPath);
                 targets.add(toRelPath);
                 if (imp.isRelative) {
                     relativeEdges.add(`${fromRel} -> ${toRelPath}`);
                 }
             } else if (!imp.isRelative && imp.specifier) {
                 // Preserve external/bare specifiers (e.g. `node:fs`) for layer rule evaluation;
-                // cycle detection ignores targets that are not graph vertex keys.
+                // track external-only edges separately so cycle detection never confuses
+                // a bare package (e.g. `'decimal.js'`) with a local file (`decimal.js`).
+                externalTargets.add(imp.specifier);
                 targets.add(imp.specifier);
+            }
+        }
+
+        for (const extSpec of externalTargets) {
+            if (!resolvedTargets.has(extSpec)) {
+                externalEdges.add(`${fromRel} -> ${extSpec}`);
             }
         }
 
         graph.set(fromRel, [...targets].sort());
     }
 
+    if (externalEdges.size > 0) {
+        Object.defineProperty(graph, EXTERNAL_EDGES_SYMBOL, {
+            value: externalEdges,
+            enumerable: false,
+            configurable: true,
+        });
+    }
+
     return {
         graph,
         relativeEdges,
+        externalEdges,
         files: files.map(toRel),
     };
 }

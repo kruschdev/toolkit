@@ -2620,10 +2620,15 @@ export async function executeInBrickSandbox({
                 runnerOut.error &&
                 typeof runnerOut.error === 'object'
             ) {
+                const rawDetails = runnerOut.error.details;
+                const details =
+                    rawDetails && typeof rawDetails === 'object'
+                        ? { durationMs, isolationMode: 'custom-runner', ...rawDetails }
+                        : { durationMs, isolationMode: 'custom-runner', failureKind: 'runner' };
                 return errorEnvelope(
                     runnerOut.error.code || 'SANDBOX_EXECUTION_ERROR',
                     runnerOut.error.message || runnerOut.summary || 'Custom sandbox runner failed',
-                    runnerOut.error.details ?? { durationMs, isolationMode: 'custom-runner' },
+                    details,
                     tool
                 );
             }
@@ -2636,10 +2641,11 @@ export async function executeInBrickSandbox({
         } catch (err) {
             const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
             const code = err?.code === 'SANDBOX_TIMEOUT' ? 'SANDBOX_TIMEOUT' : 'SANDBOX_EXECUTION_ERROR';
+            const failureKind = code === 'SANDBOX_TIMEOUT' ? 'timeout' : 'runner';
             return errorEnvelope(
                 code,
                 err instanceof Error ? err.message : String(err),
-                { durationMs, isolationMode: 'custom-runner' },
+                { durationMs, isolationMode: 'custom-runner', failureKind },
                 tool
             );
         } finally {
@@ -3200,9 +3206,7 @@ export async function runBrickVerificationGates({
                 execRes.error.code === 'SANDBOX_SERIALIZATION_ERROR' ||
                 execRes.error.code === 'SANDBOX_TRANSPORT_ERROR' ||
                 execRes.error.code === 'SANDBOX_RUNNER_ERROR' ||
-                failureKind === 'runner' ||
-                failureKind === 'serialization' ||
-                failureKind === 'transport' ||
+                failureKind !== 'brick_throw' ||
                 execRes.error?.details?.phase === 'transpile';
             if (isInfraOrRunnerError) {
                 const detail = `Fault challenge triggered ${execRes.error.code}${failureKind ? ` (${failureKind})` : ''} instead of cleanly rejecting corrupted input: ${execRes.error.message}`;

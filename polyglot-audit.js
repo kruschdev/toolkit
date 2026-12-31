@@ -102,16 +102,43 @@ const RESERVED_GITHUB_ROOTS = new Set([
  * Strip `//`, `#`, and `/* ... * /` comments while preserving line numbers.
  *
  * @param {string} source
+ * @param {string} [ext='']
  * @returns {string}
  */
-function stripCommentsPreservingLines(source = '') {
+function stripCommentsPreservingLines(source = '', ext = '') {
     const text = String(source || '');
+    const isRust = String(ext || '').toLowerCase() === '.rs';
     const len = text.length;
     let out = '';
     let i = 0;
     while (i < len) {
         const ch = text[i];
         const next = text[i + 1];
+        // In Rust, single quotes introduce lifetimes (`&'static str`, `'a`) as well as char literals (`'a'`, `'\n'`).
+        // Only consume as a quoted literal when it matches a valid char literal so lifetimes never hide subsequent code.
+        if (ch === "'" && isRust) {
+            if (next === '\\') {
+                const escMatch = /^'\\(?:[\\'"nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})'/.exec(
+                    text.slice(i, i + 16)
+                );
+                if (escMatch) {
+                    out += escMatch[0];
+                    i += escMatch[0].length;
+                    continue;
+                }
+            } else if (i + 1 < len) {
+                const cp = text.codePointAt(i + 1);
+                const step = cp > 0xffff ? 2 : 1;
+                if (text[i + 1 + step] === "'") {
+                    out += text.slice(i, i + 2 + step);
+                    i += 2 + step;
+                    continue;
+                }
+            }
+            out += ch;
+            i += 1;
+            continue;
+        }
         // Preserve string literal contents (single, double, backtick) so URLs like "https://..." never erase the line
         if (ch === '"' || ch === "'" || ch === '`') {
             const quote = ch;
@@ -355,7 +382,7 @@ export function normalizeGitHubRepoInput(rawInput) {
  */
 export function auditPolyglotSource(source = '', filePath = '') {
     const ext = path.extname(String(filePath || '')).toLowerCase();
-    const cleaned = stripCommentsPreservingLines(source);
+    const cleaned = stripCommentsPreservingLines(source, ext);
     const findings = [];
 
     const pushFinding = (ruleId, brickId, importPath, message) => {

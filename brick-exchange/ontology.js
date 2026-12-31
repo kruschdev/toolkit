@@ -877,6 +877,7 @@ export function compileBrickOntologyGraph(options = {}) {
 
     // Resolve `:SUPERSEDES` lineage across brick versions (strict same-org & cycle-free, `SEC-08`)
     const supersedesOutMap = new Map();
+    const supersededByMeta = new Map();
     const createsSupersedesCycle = (fromId, toId) => {
         if (fromId === toId) return true;
         const visited = new Set([toId]);
@@ -922,25 +923,40 @@ export function compileBrickOntologyGraph(options = {}) {
             const candidateRetiredAt = newerBrick.validFrom || newerBrick.createdDate || null;
             const candidateMs = candidateRetiredAt ? Date.parse(candidateRetiredAt) : Number.NaN;
             const existingMs = targetBrick.retiredAt ? Date.parse(targetBrick.retiredAt) : Number.NaN;
-            const isEarlier =
+            const isEarlierRetirement =
                 candidateRetiredAt &&
                 (!targetBrick.retiredAt ||
                     (Number.isFinite(candidateMs) && Number.isFinite(existingMs)
                         ? candidateMs < existingMs
                         : candidateRetiredAt < targetBrick.retiredAt));
-            if (isEarlier) {
+            if (isEarlierRetirement) {
                 targetBrick.retiredAt = candidateRetiredAt;
-                targetBrick.supersededBy = newerBrick.id;
-            } else if (!targetBrick.supersededBy) {
-                targetBrick.supersededBy = newerBrick.id;
-            } else if (
-                candidateRetiredAt &&
-                targetBrick.retiredAt &&
-                (Number.isFinite(candidateMs) && Number.isFinite(existingMs)
-                    ? candidateMs === existingMs
-                    : candidateRetiredAt === targetBrick.retiredAt) &&
-                newerBrick.id < targetBrick.supersededBy
-            ) {
+            }
+            const prevSuperseded = supersededByMeta.get(targetBrick.id);
+            const isBetterSuccessor = (() => {
+                if (!prevSuperseded) return true;
+                const hasCand = Boolean(candidateRetiredAt);
+                const hasPrev = Boolean(prevSuperseded.effectiveAt);
+                if (hasCand !== hasPrev) return hasCand;
+                if (hasCand && hasPrev) {
+                    const cmp =
+                        Number.isFinite(candidateMs) && Number.isFinite(prevSuperseded.effectiveMs)
+                            ? candidateMs - prevSuperseded.effectiveMs
+                            : candidateRetiredAt < prevSuperseded.effectiveAt
+                              ? -1
+                              : candidateRetiredAt > prevSuperseded.effectiveAt
+                                ? 1
+                                : 0;
+                    if (cmp !== 0) return cmp < 0;
+                }
+                return newerBrick.id < prevSuperseded.id;
+            })();
+            if (isBetterSuccessor) {
+                supersededByMeta.set(targetBrick.id, {
+                    id: newerBrick.id,
+                    effectiveAt: candidateRetiredAt,
+                    effectiveMs: candidateMs,
+                });
                 targetBrick.supersededBy = newerBrick.id;
             }
             addEdge(newerBrick.id, targetBrick.id, 'SUPERSEDES');
@@ -1335,12 +1351,14 @@ export function traverseBrickOntology(graphInput, options = {}) {
         const vFrom = rawValidFrom ? rawValidFrom.slice(0, 10) : null;
         const rAt = typeof b.retiredAt === 'string' && b.retiredAt ? b.retiredAt.slice(0, 10) : null;
 
-        let active;
-        if (normalizedAsOf !== null) {
-            active = (!vFrom || vFrom <= normalizedAsOf) && (!rAt || rAt > normalizedAsOf);
-        } else {
-            active = b.isCurrent !== false;
+        const isFutureEffective = Boolean(
+            normalizedAsOf !== null && vFrom && vFrom > normalizedAsOf
+        );
+        if (isFutureEffective) {
+            continue;
         }
+        const active =
+            normalizedAsOf !== null ? !rAt || rAt > normalizedAsOf : b.isCurrent !== false;
 
         if (active) {
             activeBricks.push(b);

@@ -655,8 +655,8 @@ describe('Lens 2 Batch 2C Regressions', () => {
 
         it('preserves missing/null/0 timestamps on constructor-loaded legacy records so dated records win entity dedup', () => {
             const engine = new MemoryInvalidationEngine([
-                { id: 'legacy_undated', entity: 'host_ip', content: '10.0.0.1' },
-                { id: 'dated_newer', entity: 'host_ip', timestamp: '2026-06-01T00:00:00Z', content: '10.0.0.2' },
+                { id: 'legacy_undated', entity: 'host_ip', content: '192.0.2.1' },
+                { id: 'dated_newer', entity: 'host_ip', timestamp: '2026-06-01T00:00:00Z', content: '192.0.2.2' },
                 { id: 'legacy_zero', entity: 'port', timestamp: 0, content: '8080' },
                 { id: 'dated_port', entity: 'port', timestamp: '2025-01-01T00:00:00Z', content: '9090' }
             ]);

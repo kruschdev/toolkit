@@ -695,6 +695,11 @@ const DFA_KEYWORDS = [
     'requests', // 70 (ext bit 10)
     'urlopen', // 71 (ext bit 11)
     'aiohttp', // 72 (ext bit 12)
+    'limit', // 73 (ext bit 13)
+    'page', // 74 (ext bit 14)
+    'take', // 75 (ext bit 15)
+    'pagesize', // 76 (ext bit 16)
+    'per_page', // 77 (ext bit 17)
 ];
 
 const {
@@ -828,6 +833,8 @@ const JS_EXT_EXTRA_RULES_MASK =
     (1 << 8) | // jwt
     (1 << 9); // session
 const PY_EXT_SSRF_MASK = (1 << 10) | (1 << 11) | (1 << 12);
+const JS_EXT_LIMIT_MASK = (1 << 13) | (1 << 15) | (1 << 16) | (1 << 17); // limit, take, pagesize, per_page
+const JS_EXT_PAGE_MASK = 1 << 14; // page
 
 function mayMatchBoilerplateBits(lo, hi, ext, isPython) {
     if (isPython) {
@@ -842,6 +849,7 @@ function mayMatchBoilerplateBits(lo, hi, ext, isPython) {
         (lo & (JS_DIRECT_BOILERPLATE_MASK | (1 << 8))) !== 0 ||
         (hi & (JS_HI_MULTER_MASK | JS_HI_JS_YAML_MASK | JS_HI_EXTRA_RULES_MASK)) !== 0 ||
         (ext & JS_EXT_EXTRA_RULES_MASK) !== 0 ||
+        ((ext & JS_EXT_LIMIT_MASK) !== 0 && (ext & JS_EXT_PAGE_MASK) !== 0) ||
         ((lo & (1 << 6)) !== 0 && (lo & JS_POOL_OR_DB_MASK) !== 0) ||
         (lo & JS_EFFECT_FETCH_MASK) === JS_EFFECT_FETCH_MASK
     );
@@ -917,7 +925,9 @@ function mayTriggerCatalogBoilerplate(cleanedCode, isPython) {
             !/@krusch\/toolkit\/audit-log\b/.test(cleanedCode)) ||
         (/\b(?:tenantId|tenant_id|permissions)\b/.test(cleanedCode) &&
             !/@krusch\/toolkit\/rbac\b/.test(cleanedCode)) ||
-        (/\b(?:cursor|nextCursor|next_cursor|offset|skip)\b/i.test(cleanedCode) &&
+        ((/\b(?:cursor|nextCursor|next_cursor|offset|skip)\b/i.test(cleanedCode) ||
+            (/\b(?:limit|take|pageSize|per_page)\b/i.test(cleanedCode) &&
+                /\bpage\b/i.test(cleanedCode))) &&
             !/@krusch\/toolkit\/pagination\b/.test(cleanedCode)) ||
         (/\b(?:fetch|axios|needle|got|https?)\b/.test(cleanedCode) &&
             /(?:req|request)\??\.\s*(?:query|body|params)\b|\bc\.req\.query\s*\(/.test(cleanedCode) &&

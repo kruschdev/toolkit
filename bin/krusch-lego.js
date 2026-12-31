@@ -794,15 +794,48 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             const outDir = path.resolve(flags.out);
             const privPath = path.join(outDir, 'brick-signing.key.pem');
             const pubPath = path.join(outDir, 'brick-signing.pub.pem');
-            const pathExists = (p) => {
+            const inspectDest = (p) => {
                 try {
-                    fs.lstatSync(p);
-                    return true;
+                    const st = fs.lstatSync(p);
+                    return { exists: true, isSymlink: st.isSymbolicLink(), isFile: st.isFile(), error: null };
                 } catch (err) {
-                    return err?.code !== 'ENOENT';
+                    if (err?.code === 'ENOENT') {
+                        return { exists: false, isSymlink: false, isFile: false, error: null };
+                    }
+                    return { exists: true, isSymlink: false, isFile: false, error: err };
                 }
             };
-            if (!flags.force && (pathExists(privPath) || pathExists(pubPath))) {
+            const privStat = inspectDest(privPath);
+            const pubStat = inspectDest(pubPath);
+            if (privStat.error || pubStat.error) {
+                const firstErr = privStat.error || pubStat.error;
+                const payload = errOut(
+                    'IO_ERROR',
+                    `Failed to inspect signing key destination(s) in ${outDir}: ${firstErr.message}`,
+                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            if (privStat.isSymlink || pubStat.isSymlink) {
+                const payload = errOut(
+                    'SYMLINK_REFUSED',
+                    `Refusing to write signing key file(s) to symbolic link destination in ${outDir}`,
+                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            if ((privStat.exists && !privStat.isFile) || (pubStat.exists && !pubStat.isFile)) {
+                const payload = errOut(
+                    'IO_ERROR',
+                    `Refusing to overwrite non-regular signing key destination in ${outDir}`,
+                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            if (!flags.force && (privStat.exists || pubStat.exists)) {
                 const payload = errOut(
                     'KEY_FILE_EXISTS',
                     `Refusing to overwrite existing signing key file(s) in ${outDir} (pass --force to overwrite)`,
@@ -812,20 +845,56 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
                 return { exitCode: 1, payload };
             }
             let wrotePriv = false;
+            const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+            const privTmp = `${privPath}.${nonce}.tmp`;
+            const pubTmp = `${pubPath}.${nonce}.tmp`;
+            let wrotePrivTmp = false;
+            let wrotePubTmp = false;
             try {
                 fs.mkdirSync(outDir, { recursive: true });
-                const writeFlag = flags.force ? 'w' : 'wx';
-                fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600, flag: writeFlag });
-                wrotePriv = true;
-                fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: writeFlag });
+                if (flags.force) {
+                    fs.writeFileSync(privTmp, keyRes.data.privateKeyPem, { mode: 0o600, flag: 'wx' });
+                    wrotePrivTmp = true;
+                    fs.writeFileSync(pubTmp, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: 'wx' });
+                    wrotePubTmp = true;
+                    const recheckPriv = inspectDest(privPath);
+                    const recheckPub = inspectDest(pubPath);
+                    if (recheckPriv.isSymlink || recheckPub.isSymlink) {
+                        const symErr = new Error('Destination became a symbolic link during key generation');
+                        symErr.code = 'SYMLINK_REFUSED';
+                        throw symErr;
+                    }
+                    fs.renameSync(privTmp, privPath);
+                    wrotePrivTmp = false;
+                    fs.renameSync(pubTmp, pubPath);
+                    wrotePubTmp = false;
+                } else {
+                    fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600, flag: 'wx' });
+                    wrotePriv = true;
+                    fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: 'wx' });
+                }
             } catch (err) {
+                if (wrotePrivTmp) {
+                    try {
+                        fs.unlinkSync(privTmp);
+                    } catch {}
+                }
+                if (wrotePubTmp) {
+                    try {
+                        fs.unlinkSync(pubTmp);
+                    } catch {}
+                }
                 if (wrotePriv && !flags.force) {
                     try {
                         fs.unlinkSync(privPath);
                     } catch {}
                 }
                 const payload = errOut(
-                    err?.code === 'EEXIST' ? 'KEY_FILE_EXISTS' : 'IO_ERROR',
+                    err?.code === 'EEXIST'
+                        ? 'KEY_FILE_EXISTS'
+                        : err?.code === 'SYMLINK_REFUSED'
+                          ? 'SYMLINK_REFUSED'
+                          : 'IO_ERROR',
                     `Failed to write signing key files: ${err.message}`,
                     { privateKeyPath: privPath, publicKeyPath: pubPath }
                 );
@@ -1652,6 +1721,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             report = evaluateImportRatchet({
                 graph: scanned.graph,
                 relativeEdges: scanned.relativeEdges,
+                externalEdges: scanned.externalEdges,
                 rules: DEFAULT_TOOLKIT_LAYER_RULES,
                 baseline,
                 strictStale: flags.strictStale

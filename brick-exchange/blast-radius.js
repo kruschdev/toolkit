@@ -246,7 +246,7 @@ function parseFileSymbolsAndImports(source, relPath) {
     // ESM static imports: bounded to their own statement so side-effect `import './boot.js';`
     // never bleeds into the following `import { x } from './util.js';`.
     for (const m of cleaned.matchAll(
-        /(?:^|[;\n}])\s*import(?:\s+(?!type\b)|\s*(?=\{|\*))((?:\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)(?:\s*,\s*(?:\{[^};]*\}|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*))?|\{[^};]*\})\s*from\s*['"]([^'"]+)['"]/g
+        /(?:^|[;\n}])\s*import(?:\s+(?!type\b)|\s*(?=\{|\*))((?:\*\s*as\s+[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)(?:\s*,\s*(?:\{[^};]*\}|\*\s*as\s+[A-Za-z_$][A-Za-z0-9_$]*))?|\{[^};]*\})\s*from\s*['"]([^'"]+)['"]/g
     )) {
         const clause = m[1].trim();
         const specifier = m[2].trim();
@@ -254,9 +254,9 @@ function parseFileSymbolsAndImports(source, relPath) {
         const braceMatch = /\{([^}]+)\}/.exec(clause);
         if (braceMatch) {
             for (const item of braceMatch[1].split(',')) {
-                const token = item.trim();
-                if (!token || /^type\s+(?!as\b)/.test(token)) continue;
-                const origName = token.split(/\s+as\s+/)[0].trim();
+                const token = item.replace(/\s+/g, ' ').trim();
+                if (!token || /^type (?!as\b)/.test(token)) continue;
+                const origName = token.split(' as ')[0].trim();
                 if (origName) names.push(origName);
             }
         }
@@ -460,24 +460,63 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
     }
 
-    // Resolve transitive `export * from` symbol sets (cycle-guarded; `default` excluded per ESM spec)
-    const resolveTransitiveExports = (filePath, visited = new Set()) => {
-        if (visited.has(filePath)) return new Set();
-        visited.add(filePath);
+    // Resolve transitive `export * from` symbol bindings (cycle-guarded; `default` excluded per ESM spec;
+    // conflicting bindings from multiple star-exported origins become ambiguous unless disambiguated directly).
+    const resolveTransitiveExportBindings = (filePath, visiting = new Set()) => {
+        if (visiting.has(filePath)) {
+            return { bindings: new Map(), ambiguous: new Set() };
+        }
+        const nextVisiting = new Set(visiting);
+        nextVisiting.add(filePath);
+
         const direct = symbolsByFile[filePath]?.exports || [];
-        const merged = new Set(direct);
+        const directSet = new Set(direct);
+        /** @type {Map<string, Set<string>>} */
+        const bindings = new Map();
+        /** @type {Set<string>} */
+        const ambiguous = new Set();
+
+        for (const sym of direct) {
+            bindings.set(sym, new Set([`${filePath}::${sym}`]));
+        }
+
         for (const starTarget of starReExportsByFile.get(filePath) || []) {
-            for (const sym of resolveTransitiveExports(starTarget, visited)) {
-                if (sym !== 'default') merged.add(sym);
+            const sub = resolveTransitiveExportBindings(starTarget, nextVisiting);
+            for (const ambSym of sub.ambiguous) {
+                if (ambSym === 'default' || directSet.has(ambSym)) continue;
+                ambiguous.add(ambSym);
+                bindings.delete(ambSym);
+            }
+            for (const [sym, origins] of sub.bindings.entries()) {
+                if (sym === 'default' || directSet.has(sym) || ambiguous.has(sym)) continue;
+                let existing = bindings.get(sym);
+                if (!existing) {
+                    existing = new Set();
+                    bindings.set(sym, existing);
+                }
+                for (const origin of origins) {
+                    existing.add(origin);
+                }
+                if (existing.size > 1) {
+                    ambiguous.add(sym);
+                    bindings.delete(sym);
+                }
             }
         }
-        return merged;
+
+        return { bindings, ambiguous };
     };
 
+    const resolvedStarExports = new Map();
     for (const relPath of repoFileSet) {
         if (starReExportsByFile.has(relPath)) {
-            const resolved = [...resolveTransitiveExports(relPath)].sort();
-            symbolsByFile[relPath].exports = resolved;
+            resolvedStarExports.set(relPath, resolveTransitiveExportBindings(relPath));
+        }
+    }
+    for (const [relPath, { bindings, ambiguous }] of resolvedStarExports.entries()) {
+        symbolsByFile[relPath].exports = [...bindings.keys()].sort();
+        if (ambiguous.size > 0) {
+            symbolsByFile[relPath].ambiguousExports = [...ambiguous].sort();
         }
     }
 

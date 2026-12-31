@@ -33,10 +33,10 @@ import {
 import { scaffoldProject } from './scaffold.js';
 import { verifyToolkitImportRatchet } from './scripts/verify-import-ratchet.js';
 import { scanTextForLeaks } from './scripts/verify-zero-leaks.js';
-import { extractRuntimeImports, scanDirectoryImportGraph } from './ast.js';
+import { extractRuntimeImports, findRuntimeCycleGroups, scanDirectoryImportGraph } from './ast.js';
 import { runCli } from './bin/krusch-lego.js';
 import { extractDiffTouchedFiles, parseDiffOldHunks, evaluateCoChangeRules } from './git-alignment.js';
-import { scoreLegoBrickCoverage } from './catalog.js';
+import { getArchetype, getLegoBrick, scoreLegoBrickCoverage } from './catalog.js';
 import { scoutHomelabLegoCandidates } from './lego-scout.js';
 import { auditPolyglotSource } from './polyglot-audit.js';
 
@@ -556,5 +556,409 @@ test('polyglot-audit: preserves line content after URL string containing //', ()
     assert.ok(
         findings.some((f) => f.ruleId === 'polyglot-unbounded-select-all'),
         'should scan code after https:// URL on same line'
+    );
+});
+
+// ============================================================================
+// R02 Lens 4 Regression Tests
+// ============================================================================
+
+test('R02 #1 sandbox: expectThrow requires affirmative failureKind === brick_throw', async () => {
+    const bp = {
+        id: 'neg-check',
+        name: 'Neg Check',
+        exportName: 'double',
+        inputSchema: { type: 'object', properties: { value: { type: 'number' } }, required: ['value'] },
+        outputSchema: { type: 'object', properties: { doubled: { type: 'number' } }, required: ['doubled'] }
+    };
+    const src = `export function double(input) { if (input.value < 0) throw new Error('negative'); return { doubled: input.value * 2 }; }\n`;
+    const pos = [{ name: 'basic', input: { value: 3 }, expectedOutput: { doubled: 6 } }];
+    const fault = [{ name: 'neg-throw', input: { value: -1 }, expectThrow: true }];
+
+    const unavailableRes = await runBrickVerificationGates({
+        blueprint: bp,
+        source: src,
+        positiveChecks: pos,
+        faultChecks: fault,
+        customRunner: async () => ({
+            ok: false,
+            error: { code: 'WORKER_UNAVAILABLE', message: 'worker pool offline' }
+        })
+    });
+    assert.equal(unavailableRes.ok, false);
+    assert.ok(
+        unavailableRes.error?.details?.checks?.some((c) => c.name === 'neg-throw' && c.passed === false),
+        'WORKER_UNAVAILABLE must fail expectThrow qualification'
+    );
+
+    const disconnectedRes = await runBrickVerificationGates({
+        blueprint: bp,
+        source: src,
+        positiveChecks: pos,
+        faultChecks: fault,
+        customRunner: async () => {
+            throw new Error('Runner disconnected');
+        }
+    });
+    assert.equal(disconnectedRes.ok, false);
+    assert.ok(
+        disconnectedRes.error?.details?.checks?.some((c) => c.name === 'neg-throw' && c.passed === false),
+        'thrown customRunner error must fail expectThrow qualification'
+    );
+
+    const brickThrowRes = await runBrickVerificationGates({
+        blueprint: bp,
+        source: src,
+        positiveChecks: pos,
+        faultChecks: fault,
+        customRunner: async ({ input }) => {
+            if (input.value < 0) {
+                return {
+                    ok: false,
+                    error: {
+                        code: 'SANDBOX_EXECUTION_ERROR',
+                        message: 'negative',
+                        details: { failureKind: 'brick_throw' }
+                    }
+                };
+            }
+            return { doubled: input.value * 2 };
+        }
+    });
+    assert.equal(brickThrowRes.ok, true, brickThrowRes.error?.message || 'brick_throw should pass expectThrow');
+});
+
+test('R02 #2 krusch-lego keygen: --force rejects symlink destinations and safely replaces regular files', async () => {
+    await withTempDirAsync(async (dir) => {
+        const outsideTarget = path.join(dir, 'outside-secret.txt');
+        fs.writeFileSync(outsideTarget, 'KEEP_ME');
+        const outDir = path.join(dir, 'keys');
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.symlinkSync(outsideTarget, path.join(outDir, 'brick-signing.key.pem'));
+
+        const symRes = await runCli(['keygen', '--out', outDir, '--force', '--json'], {
+            stdout: () => {},
+            stderr: () => {}
+        });
+        assert.equal(symRes.exitCode, 1);
+        assert.equal(symRes.payload.error.code, 'SYMLINK_REFUSED');
+        assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'KEEP_ME');
+
+        // Public key symlink is also refused
+        const outDir2 = path.join(dir, 'keys2');
+        fs.mkdirSync(outDir2, { recursive: true });
+        fs.symlinkSync(outsideTarget, path.join(outDir2, 'brick-signing.pub.pem'));
+        const symPubRes = await runCli(['keygen', '--out', outDir2, '--force', '--json'], {
+            stdout: () => {},
+            stderr: () => {}
+        });
+        assert.equal(symPubRes.exitCode, 1);
+        assert.equal(symPubRes.payload.error.code, 'SYMLINK_REFUSED');
+        assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'KEEP_ME');
+
+        // Regular files are safely replaced when --force is passed
+        const outDir3 = path.join(dir, 'keys3');
+        fs.mkdirSync(outDir3, { recursive: true });
+        fs.writeFileSync(path.join(outDir3, 'brick-signing.key.pem'), 'OLD_PRIV');
+        fs.writeFileSync(path.join(outDir3, 'brick-signing.pub.pem'), 'OLD_PUB');
+        const forceRes = await runCli(['keygen', '--out', outDir3, '--force', '--json'], {
+            stdout: () => {},
+            stderr: () => {}
+        });
+        assert.equal(forceRes.exitCode, 0);
+        assert.ok(fs.readFileSync(path.join(outDir3, 'brick-signing.key.pem'), 'utf8').includes('PRIVATE KEY'));
+        assert.ok(fs.readFileSync(path.join(outDir3, 'brick-signing.pub.pem'), 'utf8').includes('PUBLIC KEY'));
+    });
+});
+
+test('R02 #3 ast & blast-radius: extract compact ESM namespace imports/re-exports', () => {
+    const compactSrc = [
+        'import*as fs from"node:fs";',
+        'export*as pathMod from"node:path";',
+        'import d,*as utilMod from"./util.js";'
+    ].join('\n');
+    const astImports = extractRuntimeImports(compactSrc);
+    assert.deepEqual(
+        astImports.map((i) => i.specifier),
+        ['node:fs', 'node:path', './util.js']
+    );
+
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'a.js'), 'export const x = 1;\n');
+        fs.writeFileSync(path.join(dir, 'b.js'), 'export default 2;\nexport const y = 3;\n');
+        fs.writeFileSync(path.join(dir, 'c.js'), 'export const z = 4;\n');
+        fs.writeFileSync(
+            path.join(dir, 'entry.js'),
+            'import*as a from"./a.js";\nimport d,*as b from"./b.js";\nexport*as c from"./c.js";\nconsole.log(a, d, b);\n'
+        );
+        const graph = extractRepoAstGraph(dir);
+        const targets = graph.edges.filter((e) => e.from === 'entry.js').map((e) => e.to).sort();
+        assert.deepEqual(targets, ['a.js', 'b.js', 'c.js']);
+        const bEdge = graph.edges.find((e) => e.from === 'entry.js' && e.to === 'b.js');
+        assert.deepEqual(bEdge?.importedNames, ['default']);
+        assert.ok(graph.symbolsByFile['entry.js'].exports.includes('c'));
+    });
+});
+
+test('R02 #4 blast-radius: conflicting export * from marks symbol ambiguous and triggers Gate C BROKEN_AST_EXPORT', async () => {
+    await withTempDirAsync(async (dir) => {
+        fs.writeFileSync(path.join(dir, 'shared.js'), 'export const s = 1;\n');
+        fs.writeFileSync(path.join(dir, 'a.js'), 'export const x = 1;\nexport * from "./shared.js";\n');
+        fs.writeFileSync(path.join(dir, 'b.js'), 'export const y = 2;\nexport * from "./shared.js";\n');
+        fs.writeFileSync(path.join(dir, 'barrel.js'), 'export * from "./a.js";\nexport * from "./b.js";\n');
+        fs.writeFileSync(path.join(dir, 'caller.js'), 'import { x, s } from "./barrel.js";\nexport const out = x + s;\n');
+
+        // Diamond re-export of same origin (`shared.js::s`) is NOT ambiguous
+        const beforeGraph = extractRepoAstGraph(dir);
+        assert.ok(beforeGraph.symbolsByFile['barrel.js'].exports.includes('x'));
+        assert.ok(beforeGraph.symbolsByFile['barrel.js'].exports.includes('s'));
+        assert.equal(beforeGraph.symbolsByFile['barrel.js'].ambiguousExports, undefined);
+
+        // Adding conflicting `export const x = 99` in b.js makes `x` ambiguous on barrel.js
+        const conflictCheck = await verifyTwoHopBlastRadius({
+            repoDir: dir,
+            candidateEdits: { 'b.js': 'export const y = 2;\nexport const x = 99;\nexport * from "./shared.js";\n' }
+        });
+        assert.equal(conflictCheck.ok, false);
+        assert.equal(conflictCheck.error.code, 'BROKEN_AST_EXPORT');
+        assert.ok(
+            conflictCheck.error.details.brokenExports.some(
+                (b) => b.changedFile === 'barrel.js' && b.callerFile === 'caller.js' && b.missingSymbol === 'x'
+            )
+        );
+
+        // Explicit disambiguation in barrel resolves ambiguity
+        const disambigCheck = await verifyTwoHopBlastRadius({
+            repoDir: dir,
+            candidateEdits: {
+                'b.js': 'export const y = 2;\nexport const x = 99;\nexport * from "./shared.js";\n',
+                'barrel.js': 'export * from "./a.js";\nexport * from "./b.js";\nexport { x } from "./a.js";\n'
+            }
+        });
+        assert.equal(disambigCheck.ok, true, disambigCheck.error?.message || 'disambiguated barrel should pass');
+    });
+});
+
+test('R02 #5 blast-radius: multi-space and newline `type as kind` remain runtime value imports', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'base.js'), 'export const type = "a";\nexport const kind = "b";\n');
+        fs.writeFileSync(
+            path.join(dir, 'c1.js'),
+            "import { type  as kind } from './base.js';\nconsole.log(kind);\n"
+        );
+        fs.writeFileSync(
+            path.join(dir, 'c2.js'),
+            "import { type\nas kind } from './base.js';\nconsole.log(kind);\n"
+        );
+        const graph = extractRepoAstGraph(dir);
+        const e1 = graph.edges.find((e) => e.from === 'c1.js' && e.to === 'base.js');
+        const e2 = graph.edges.find((e) => e.from === 'c2.js' && e.to === 'base.js');
+        assert.deepEqual(e1?.importedNames, ['type']);
+        assert.deepEqual(e2?.importedNames, ['type']);
+    });
+});
+
+test('R02 #6 & #7 ontology: future bricks excluded from retiredSupersededBricks and supersededBy is order-independent', () => {
+    const baseHash = 'a'.repeat(64);
+    const succEarlyHash = 'b'.repeat(64);
+    const succLateHash = 'c'.repeat(64);
+    const futureHash = 'd'.repeat(64);
+    const mkEntry = (brickId, sourceHash, extra = {}) => ({
+        brickId,
+        sourceHash,
+        orgId: 'org-a',
+        source: `export const id = '${sourceHash.slice(0, 6)}';\n`,
+        lineage: { sourceHash },
+        createdAt: extra.createdAt || '2025-01-01T00:00:00Z',
+        ontology: {
+            stacks: ['node-esm'],
+            ...(extra.ontology || {})
+        }
+    });
+
+    const base = mkEntry('base-brick', baseHash, {
+        createdAt: '2025-01-01T00:00:00Z',
+        ontology: { validFrom: '2025-01-01', retiredAt: '2025-02-01' }
+    });
+    const succEarly = mkEntry('succ-z-early', succEarlyHash, {
+        createdAt: '2025-03-01T00:00:00Z',
+        ontology: { validFrom: '2025-03-01', supersedes: [baseHash] }
+    });
+    const succLate = mkEntry('succ-a-late', succLateHash, {
+        createdAt: '2025-06-01T00:00:00Z',
+        ontology: { validFrom: '2025-06-01', supersedes: [baseHash] }
+    });
+    const futureBrick = mkEntry('future-brick', futureHash, {
+        createdAt: '2027-01-01T00:00:00Z',
+        ontology: { validFrom: '2027-01-01' }
+    });
+
+    // Order A: later successor before earlier successor
+    const graphA = compileBrickOntologyGraph({
+        bricks: [base, succLate, succEarly, futureBrick]
+    });
+    assert.equal(graphA.ok, true);
+    const baseNodeA = graphA.data.nodes.find((n) => n.kind === 'brick' && n.brickId === 'base-brick');
+
+    // Order B: earlier successor before later successor
+    const graphB = compileBrickOntologyGraph({
+        bricks: [base, succEarly, succLate, futureBrick]
+    });
+    assert.equal(graphB.ok, true);
+    const baseNodeB = graphB.data.nodes.find((n) => n.kind === 'brick' && n.brickId === 'base-brick');
+
+    // Both orders pick the earliest successor (`succ-z-early`, validFrom 2025-03-01) despite earlier explicit retiredAt (2025-02-01)
+    assert.equal(baseNodeA.supersededBy, baseNodeB.supersededBy);
+    assert.ok(baseNodeA.supersededBy.includes('succ-z-early'));
+    assert.equal(baseNodeA.retiredAt, '2025-02-01');
+
+    // Future brick (`2027-01-01`) must NOT appear in retiredSupersededBricks or retiredBrickCount as of `2025-04-01`
+    const trav = traverseBrickOntology(graphA, { asOf: '2025-04-01' });
+    assert.equal(trav.ok, true);
+    const retiredIds = trav.data.retiredSupersededBricks.map((b) => b.brickId);
+    assert.ok(retiredIds.includes('base-brick'));
+    assert.ok(!retiredIds.includes('future-brick'));
+    assert.equal(trav.data.retiredBrickCount, trav.data.retiredSupersededBricks.length);
+});
+
+test('R02 #8 verify-import-ratchet: catches bare stream and zlib builtins via node:module isBuiltin', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'edge.js'), "import { Readable } from 'stream';\nexport const r = Readable;\n");
+        fs.writeFileSync(path.join(dir, 'react.js'), "import { gzipSync } from 'zlib';\nexport const g = gzipSync;\n");
+        const res = verifyToolkitImportRatchet({ rootDir: dir });
+        assert.equal(res.ok, false);
+        assert.equal(res.error.code, 'IMPORT_RATCHET_FAILED');
+        assert.ok(res.error.details.failures.some((f) => f.includes('edge-zero-node') && f.includes('edge.js -> stream')));
+        assert.ok(res.error.details.failures.some((f) => f.includes('react-zero-node') && f.includes('react.js -> zlib')));
+    });
+});
+
+test('R02 #9 ast: local decimal.js importing bare package decimal.js creates no false cycle', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(
+            path.join(dir, 'decimal.js'),
+            "import Decimal from 'decimal.js';\nexport const D = Decimal;\n"
+        );
+        const scanned = scanDirectoryImportGraph({ rootDir: dir });
+        assert.ok(scanned.graph.get('decimal.js').includes('decimal.js'));
+        assert.ok(scanned.externalEdges.has('decimal.js -> decimal.js'));
+        assert.deepEqual(findRuntimeCycleGroups(scanned.graph), []);
+        const ratchetRes = verifyToolkitImportRatchet({ rootDir: dir });
+        assert.equal(ratchetRes.ok, true, ratchetRes.error?.message || 'bare package name matching filename must not cycle');
+    });
+});
+
+test('R02 #10 & #11 types: brick-exchange expiresAt inputs accept string|number and git-alignment accepts options', () => {
+    withTempDir((dir) => {
+        const probe = path.join(dir, 'types-check.ts');
+        fs.writeFileSync(
+            probe,
+            [
+                `import { createBrickExchangeStore, canReceiveBrick, type BrickGrant } from '${path.resolve('types/brick-exchange.d.ts').replace(/\.d\.ts$/, '')}';`,
+                `import { normalizeDiffRelativePath } from '${path.resolve('types/git-alignment.d.ts').replace(/\.d\.ts$/, '')}';`,
+                `const store = createBrickExchangeStore();`,
+                `const issued = store.issueGrant({ issuerId: 'a', brickId: 'b', recipients: ['c'], expiresAt: Date.now() + 60000 });`,
+                `const expStr: string = issued.ok ? issued.data.grant.expiresAt : '';`,
+                `void expStr;`,
+                `const norm: string | null = normalizeDiffRelativePath('a/foo.js', { stripDiffPrefix: false });`,
+                `void norm;`,
+                `type CheckGrantInput = Parameters<typeof canReceiveBrick>[0]['grant'];`,
+                `const gNum: CheckGrantInput = { id: 'g', brickId: 'b', sourceHash: 'h', issuerId: 'a', scope: 'federated', recipients: ['c'], expiresAt: Date.now() + 60000, revoked: false, reshare: false };`,
+                `const _persisted: BrickGrant['expiresAt'] = '' as string;`,
+                `void [gNum, _persisted];`
+            ].join('\n')
+        );
+        const tscBin = path.resolve('node_modules/.bin/tsc');
+        execFileSync(
+            tscBin,
+            ['--noEmit', '--strict', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', '--target', 'ES2022', '--skipLibCheck', probe],
+            { stdio: 'pipe' }
+        );
+    });
+});
+
+test('R02 #12 catalog: edge snippet and worker template guard listed.ok === false before iterating keys', () => {
+    const edgeBrick = getLegoBrick('edge');
+    assert.ok(edgeBrick);
+    assert.ok(edgeBrick.snippet.includes('listed?.ok === false'));
+    assert.ok(edgeBrick.snippet.includes('fail('));
+
+    const workerBp = getArchetype('cloudflare-worker');
+    assert.ok(workerBp, 'cloudflare-worker archetype should exist');
+    const rendered = workerBp.renderFiles({ projectName: 'kv-guard-demo', port: 8787 });
+    const workerSource = Array.isArray(rendered)
+        ? rendered.find((f) => f.path.endsWith('src/worker.js'))?.content
+        : rendered['src/worker.js'];
+    assert.ok(typeof workerSource === 'string' && workerSource.length > 0, 'cloudflare-worker blueprint should emit src/worker.js');
+    assert.ok(workerSource.includes('listed?.ok === false'));
+    assert.ok(workerSource.includes('KV_LIST_UNSUPPORTED'));
+});
+
+test('R02 #13 catalog: ignores require/import inside string literals when counting sealed bricks', () => {
+    const fakeOnly = scoreLegoBrickCoverage([
+        {
+            filePath: 'src/doc.js',
+            code: [
+                'const example = "require(\'@krusch/toolkit/pg\')";',
+                'const example2 = `import { x } from "@krusch/toolkit/http"`;',
+                'console.log(example, example2);'
+            ].join('\n')
+        }
+    ]);
+    assert.equal(fakeOnly.data.sealedTouchpoints, 0);
+    assert.deepEqual(fakeOnly.data.sealedBrickIds, []);
+
+    const realImport = scoreLegoBrickCoverage([
+        {
+            filePath: 'src/real.js',
+            code: "import { createPgPool } from '@krusch/toolkit/pg';\nexport const pool = createPgPool();\n"
+        }
+    ]);
+    assert.ok(realImport.data.sealedBrickIds.includes('pg'));
+});
+
+test('R02 #14 lego-scout: paired limit/page query triggers unsafe-pagination-cursor', () => {
+    withTempDir((dir) => {
+        const projDir = path.join(dir, 'page-proj');
+        fs.mkdirSync(projDir, { recursive: true });
+        fs.writeFileSync(
+            path.join(projDir, 'api.js'),
+            'export function list(req) {\n  const limit = Number(req.query.limit);\n  const page = req.query.page;\n  return { limit, page };\n}\n'
+        );
+        const scoutRes = scoutHomelabLegoCandidates(dir, { minProjects: 1 });
+        assert.equal(scoutRes.ok, true);
+        const proj = scoutRes.data.adoptionFindings?.find((p) => p.project === 'page-proj');
+        assert.ok(proj, 'page-proj should appear in adoptionFindings');
+        assert.ok(proj.rulesTriggered.includes('unsafe-pagination-cursor'));
+    });
+});
+
+test('R02 #15 polyglot-audit: Rust lifetime annotations do not swallow subsequent code or comments', () => {
+    const rustCode = [
+        "fn greet(name: &'static str) -> &'static str {",
+        '    let q = "SELECT * FROM users";',
+        "    let c = '\\''; // SELECT * FROM hidden_in_comment",
+        '    let _ = (q, c);',
+        '    name',
+        '}'
+    ].join('\n');
+    const findings = auditPolyglotSource(rustCode, 'lib.rs');
+    assert.ok(Array.isArray(findings));
+    assert.ok(
+        findings.some((f) => f.ruleId === 'polyglot-unbounded-select-all'),
+        'should detect SELECT * after Rust &\'static str lifetime'
+    );
+
+    const rustCommentOnly = [
+        "fn greet(name: &'static str) -> &'static str {",
+        "    let c = '\\''; // SELECT * FROM hidden_in_comment",
+        '    let _ = c;',
+        '    name',
+        '}'
+    ].join('\n');
+    const commentFindings = auditPolyglotSource(rustCommentOnly, 'lib.rs');
+    assert.ok(
+        !commentFindings.some((f) => f.ruleId === 'polyglot-unbounded-select-all'),
+        'should strip comment after Rust lifetime and escaped char literal'
     );
 });

@@ -232,7 +232,7 @@ export interface BrickExchangeStore {
         sourceHash?: string | null;
         scope?: BrickGrantScope;
         recipients: string[];
-        expiresAt: string;
+        expiresAt: string | number;
     }) => LegoEnvelope<{ grant: BrickGrant }>;
     revokeGrant: (options: { actorId: string; grantId: string }) => LegoEnvelope<{ grant: BrickGrant }>;
     listGrants: (options?: { brickId?: string | null; recipientId?: string | null }) => BrickGrant[];
@@ -375,7 +375,7 @@ export declare function canReceiveBrick(options: {
     preference?: { mode?: BrickReceiveMode; mutedSenders?: string[] } | null;
     issuer?: BrickMember | null;
     bundle: SealedBrickBundle;
-    grant?: BrickGrant | null;
+    grant?: (Omit<BrickGrant, 'expiresAt'> & { expiresAt: string | number }) | null;
     nowMs?: number;
 }): LegoEnvelope<{ allowed: true; mode: 'team-commons' | 'scoped-grant'; reason: string; grantId?: string }>;
 export declare function createBrickExchangeStore(options?: {

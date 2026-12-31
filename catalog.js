@@ -403,9 +403,13 @@ async def ping():
 export default createEdgeRouter({
   serviceName: 'edge-api',
   routes: {
-    'GET /api/items': async ({ env, ok }) => {
+    'GET /api/items': async ({ env, ok, fail }) => {
       const kv = createEdgeKvJsonStore(env?.STATE_KV);
-      return ok('Ready', { keys: (await kv.list()).keys });
+      const listed = await kv.list();
+      if (listed?.ok === false) {
+        return fail(listed.error?.code || 'KV_LIST_UNSUPPORTED', listed.error?.message || 'KV list failed', { status: 501 });
+      }
+      return ok('Ready', { keys: listed.keys });
     }
   }
 });`,
@@ -2585,9 +2589,16 @@ export function buildWorker({ serviceName = '${slug}' } = {}) {
         serviceName,
         version: '0.1.0',
         routes: {
-            'GET /api/items': async ({ env, ok }) => {
+            'GET /api/items': async ({ env, ok, fail }) => {
                 const store = resolveStore(env);
                 const listed = await store.list({ limit: 50 });
+                if (listed?.ok === false) {
+                    return fail(
+                        listed.error?.code || 'KV_LIST_UNSUPPORTED',
+                        listed.error?.message || 'KV namespace does not support list()',
+                        { status: 501 }
+                    );
+                }
                 const items = [];
                 for (const key of listed.keys) {
                     const item = await store.get(key);
@@ -3864,7 +3875,7 @@ function hasHardcodedAuthSecretFallback(cleaned, isPython) {
     return false;
 }
 
-function stripStringBodiesForYamlAudit(cleaned, isPython) {
+function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = null) {
     let out = '';
     const len = cleaned.length;
     let i = 0;
@@ -3962,8 +3973,12 @@ function stripStringBodiesForYamlAudit(cleaned, isPython) {
             const hasClosing = j < len && cleaned[j] === q;
             const keepSpecifier =
                 !isPython &&
-                inner === 'js-yaml' &&
-                /(?:\bfrom\s*|\brequire\s*\(\s*)$/.test(out);
+                ((inner === 'js-yaml' && /(?:\bfrom\s*|\brequire\s*\(\s*)$/.test(out)) ||
+                    (preserveModuleSpec !== null &&
+                        inner === preserveModuleSpec &&
+                        /(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|(?:^|[;\n}])\s*import\s*)$/.test(
+                            out
+                        )));
             out += q + (keepSpecifier ? inner : ' '.repeat(inner.length)) + (hasClosing ? q : '');
             i = hasClosing ? j + 1 : j;
             continue;
@@ -4071,11 +4086,14 @@ function hasUnsafeYamlLoad(cleaned, isPython) {
 }
 
 function hasModuleImportSpecifier(cleaned, moduleSpec) {
+    if (!cleaned.includes(moduleSpec)) return false;
+    const codeOnly = stripStringBodiesForYamlAudit(cleaned, false, moduleSpec);
+    if (!codeOnly.includes(moduleSpec)) return false;
     const esc = moduleSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const esmFromRe = new RegExp(`(?:^|[;\\n}])\\s*(?:import|export)\\b[^;]*?\\bfrom\\s*['"]${esc}['"]`);
     const sideEffectRe = new RegExp(`(?:^|[;\\n}])\\s*import\\s*['"]${esc}['"]`);
-    const callRe = new RegExp(`\\b(?:import|require)\\s*\\(\\s*['"]${esc}['"]\\s*\\)`);
-    return esmFromRe.test(cleaned) || sideEffectRe.test(cleaned) || callRe.test(cleaned);
+    const callRe = new RegExp(`(?<![.\\w$])(?:import|require)\\s*\\(\\s*['"]${esc}['"]\\s*\\)`);
+    return esmFromRe.test(codeOnly) || sideEffectRe.test(codeOnly) || callRe.test(codeOnly);
 }
 
 function detectSealedBrickIdsForSource(cleaned, isPython) {

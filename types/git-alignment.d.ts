@@ -25,7 +25,10 @@ export interface CompiledSafeGlob {
 
 export declare const DEFAULT_COCHANGE_RULES: ReadonlyArray<CoChangeRule>;
 
-export declare function normalizeDiffRelativePath(rawPath: string): string | null;
+export declare function normalizeDiffRelativePath(
+    rawPath: string,
+    options?: { stripDiffPrefix?: boolean }
+): string | null;
 export declare function extractDiffTouchedFiles(diffText: string): string[];
 export declare function parseDiffOldHunks(
     diffText: string,
