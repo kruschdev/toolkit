@@ -876,7 +876,9 @@ function cloneRerankerValue(value, seen = new WeakMap()) {
         return copy;
     }
     if (Buffer.isBuffer(value)) {
-        return Buffer.from(value);
+        const dst = Buffer.alloc(value.length);
+        value.copy(dst);
+        return dst;
     }
     if (value instanceof ArrayBuffer) {
         return value.slice(0);

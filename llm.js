@@ -630,7 +630,7 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
 
     const contents = [];
     if (Array.isArray(config.messages)) {
-        const toolCallNamesById = new Map();
+        let toolCallNamesById = new Map();
         let lastToolCalls = [];
         let lastToolCallOrder = new Map();
         let pendingToolResponses = [];
@@ -660,10 +660,22 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                     }
                     return -1;
                 };
-                // Pass 2: all explicit-name matches against unused ID-less slots in input seq order.
+                const findUnusedIdBearingSlotByName = (item) => {
+                    for (const slot of lastToolCalls) {
+                        if (slot.id === null || usedSlots.has(slot.index)) continue;
+                        if (slot.name !== item.name) continue;
+                        return slot.index;
+                    }
+                    return -1;
+                };
+                // Pass 2: all explicit-name matches in input seq order (prefer unused ID-less slots,
+                // then fall back to unused ID-bearing slots with the same name).
                 for (const item of pendingToolResponses) {
                     if (item.order !== Number.MAX_SAFE_INTEGER || !item.hasExplicitName) continue;
-                    const slotIdx = findUnusedIdlessSlot(item, true);
+                    let slotIdx = findUnusedIdlessSlot(item, true);
+                    if (slotIdx === -1) {
+                        slotIdx = findUnusedIdBearingSlotByName(item);
+                    }
                     if (slotIdx !== -1) {
                         assignSlot(item, slotIdx);
                     }
@@ -688,6 +700,7 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
             if (!m || m.role === 'system') continue;
             if (m.role === 'assistant') {
                 flushPendingToolResponses();
+                toolCallNamesById = new Map();
                 lastToolCalls = [];
                 lastToolCallOrder = new Map();
                 const parts = [];

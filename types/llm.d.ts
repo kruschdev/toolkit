@@ -56,6 +56,26 @@ export interface ChatOptions {
     returnFullResponse?: boolean;
     retryRejectedField?: boolean;
     fetchImpl?: typeof fetch;
+    allowBurst?: boolean;
+    allowFrontier?: boolean;
+    tiers?: unknown[];
+    breaker?: unknown;
+    complexityScore?: number;
+    specialistRole?: string;
+    verifyResult?: (
+        result: ChatFullResponse,
+        context: {
+            tier: Record<string, unknown>;
+            attemptIndex: number;
+            complexityScore: number;
+            role: string;
+        }
+    ) =>
+        | { ok?: boolean; reason?: string }
+        | boolean
+        | void
+        | undefined
+        | Promise<{ ok?: boolean; reason?: string } | boolean | void | undefined>;
     [key: string]: unknown;
 }
 

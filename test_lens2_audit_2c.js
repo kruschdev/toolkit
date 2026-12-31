@@ -920,5 +920,37 @@ describe('Lens 2 Batch 2C Regressions', () => {
             assert.equal(ranked[0].meta.slice.byteLength, 4);
             assert.equal(new Uint8Array(ranked[0].meta.ab)[0], 9);
         });
+
+        it('R06 raw-rag: cloneRerankerValue allocates unpooled Buffer copy so DataView writes cannot mutate slab backing memory', async () => {
+            const { rerankCandidateWindows } = await import('./raw-rag.js');
+            const orig = Buffer.from([1, 2, 3, 4]);
+            let sawDetached = false;
+            let sawZeroOffset = false;
+
+            const ranked = await rerankCandidateWindows(
+                'UNPOOLED_BUFFER_TEST',
+                [{ windowId: 'w1', text: 'UNPOOLED_BUFFER_TEST', denseScore: 0.5, meta: orig }],
+                {
+                    rerankerFn: async (_q, cand) => {
+                        const copy = cand.meta;
+                        sawDetached = copy.buffer !== orig.buffer;
+                        sawZeroOffset = copy.byteOffset === 0;
+                        // Write via DataView at both copy offset 0 and orig.byteOffset (if within detached backing)
+                        new DataView(copy.buffer).setUint8(0, 99);
+                        if (orig.byteOffset < copy.buffer.byteLength) {
+                            new DataView(copy.buffer).setUint8(orig.byteOffset, 99);
+                        }
+                        return 1.0;
+                    }
+                }
+            );
+
+            assert.equal(sawDetached, true);
+            assert.equal(sawZeroOffset, true);
+            assert.equal(orig[0], 1);
+            assert.equal(ranked[0].meta.buffer !== orig.buffer, true);
+            assert.equal(ranked[0].meta.byteOffset, 0);
+            assert.deepEqual([...ranked[0].meta], [1, 2, 3, 4]);
+        });
     });
 });

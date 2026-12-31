@@ -1304,3 +1304,14 @@ test('R05 easi: detectResumableChunkIndex does not let overlapping evidence infl
     const whole = `First. ${sharedSuffix}`;
     assert.equal(detectResumableChunkIndex(whole, [whole, 'First.', `Other. ${whole}`]), 1);
 });
+
+test('R06 easi: detectResumableChunkIndex preserves full-match priority over disjoint partial multi-chunk candidate', () => {
+    const sharedSuffix = 'Shared tail paragraph that exceeds the fifty-five character probe window easily.';
+    const chunks = [
+        `Plan A ${sharedSuffix}`,
+        'Intro.',
+        `Other. ${sharedSuffix}`
+    ];
+    const tail = `Intro. ${sharedSuffix} Plan A ${sharedSuffix}`;
+    assert.equal(detectResumableChunkIndex(tail, chunks), 1);
+});

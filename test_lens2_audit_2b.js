@@ -1238,3 +1238,72 @@ test('R05 cascade.js: clear() advances generation epoch so stale pre-clear gener
     assert.equal(afterFresh.state, 'OPEN');
     assert.equal(afterFresh.failures, 1);
 });
+
+test('R06 llm.js: resets toolCallNamesById per assistant turn and falls back to ID-bearing slot on explicit-name match', async () => {
+    let capturedPayload = null;
+    const runContents = async (messages) => {
+        capturedPayload = null;
+        await chat('sys', 'ignored', {
+            provider: 'gemini',
+            model: 'gemini-3.8-flash',
+            apiKey: 'test-key',
+            messages
+        }, {
+            bypassCascade: true,
+            fetchImpl: async (_url, init) => {
+                capturedPayload = JSON.parse(init.body);
+                return makeJsonResponse({
+                    candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }]
+                });
+            }
+        });
+        return capturedPayload.contents;
+    };
+
+    // Astra P1-02: prior turn's call_0 ('previous') must not override current turn's ID-less 'lookup' slot
+    const c1 = await runContents([
+        { role: 'user', content: 'turn 1' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { id: 'call_0', type: 'function', function: { name: 'previous', arguments: '{}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'call_0', content: '{"from":"turn1"}' },
+        { role: 'user', content: 'turn 2' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'lookup', arguments: '{}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'call_0', content: '{"from":"turn2"}' }
+    ]);
+    assert.deepEqual(c1[5].parts.map((p) => p.functionResponse), [
+        { name: 'lookup', response: { from: 'turn2' } }
+    ]);
+
+    // Astra P1-01: mixed-ID explicit-name match falls back to remaining unused ID-bearing slot
+    const c2 = await runContents([
+        { role: 'user', content: 'run' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { id: 'a', type: 'function', function: { name: 'A', arguments: '{}' } },
+                { type: 'function', function: { name: 'B', arguments: '{}' } },
+                { id: 'c', type: 'function', function: { name: 'C', arguments: '{}' } }
+            ]
+        },
+        { role: 'tool', name: 'A', content: '{"r":"A"}' },
+        { role: 'tool', name: 'B', content: '{"r":"B"}' },
+        { role: 'tool', tool_call_id: 'c', name: 'C', content: '{"r":"C"}' }
+    ]);
+    assert.deepEqual(c2[2].parts.map((p) => p.functionResponse), [
+        { name: 'A', response: { r: 'A' } },
+        { name: 'B', response: { r: 'B' } },
+        { name: 'C', response: { r: 'C' } }
+    ]);
+});

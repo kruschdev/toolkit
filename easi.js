@@ -1480,6 +1480,15 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
         }
     }
 
+    const isBetterCandidate = (cand, best) => {
+        if (!best) return true;
+        if (cand.totalMatchLen !== best.totalMatchLen) return cand.totalMatchLen > best.totalMatchLen;
+        if (cand.allFullMatch !== best.allFullMatch) return cand.allFullMatch;
+        if (cand.count !== best.count) return cand.count > best.count;
+        if (cand.matchLen !== best.matchLen) return cand.matchLen > best.matchLen;
+        return false;
+    };
+
     // Rank candidates before committing coveredSpans so stronger total matched evidence
     // (including full exact matches and longer consecutive ordered runs) cannot be blocked
     // by a weaker overlapping singleton match.
@@ -1487,13 +1496,12 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
         if (b.totalMatchLen !== a.totalMatchLen) return b.totalMatchLen - a.totalMatchLen;
         if (a.allFullMatch !== b.allFullMatch) return a.allFullMatch ? -1 : 1;
         if (b.count !== a.count) return b.count - a.count;
+        if (b.matchLen !== a.matchLen) return b.matchLen - a.matchLen;
         return a.start - b.start;
     });
 
     const coveredSpans = [];
-    let bestMatchedCount = 0;
-    let bestEndIndex = 0;
-    let bestMatchLen = 0;
+    let bestCandidate = null;
 
     for (const candidate of candidates) {
         const overlapsExisting = candidate.spans.some((span) =>
@@ -1505,18 +1513,12 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
             coveredSpans.push(span);
         }
 
-        // Prefer longer ordered consecutive match; on tie prefer longer full-suffix match; on tie keep earliest chunk
-        if (
-            candidate.count > bestMatchedCount ||
-            (candidate.count === bestMatchedCount && candidate.matchLen > bestMatchLen)
-        ) {
-            bestMatchedCount = candidate.count;
-            bestEndIndex = candidate.endIndex;
-            bestMatchLen = candidate.matchLen;
+        if (isBetterCandidate(candidate, bestCandidate)) {
+            bestCandidate = candidate;
         }
     }
 
-    return bestEndIndex;
+    return bestCandidate ? bestCandidate.endIndex : 0;
 }
 
 /**
