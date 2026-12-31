@@ -1672,3 +1672,43 @@ def test_r07_schema_parent_coercion_budget_tuple_bounds_and_nested_exact_int() -
     assert res_p1_04_add["ok"] is True, res_p1_04_add
     assert res_p1_04_add["data"] == {"dyn": 9007199254740993}
     assert type(res_p1_04_add["data"]["dyn"]) is int
+
+
+def test_r08_schema_mixed_additional_props_and_nested_all_of_exact_ints() -> None:
+    # R08 Astra P1-01: mixed additionalProperties integer + properties number in both orders
+    b_add = {"additionalProperties": {"type": "integer"}}
+    b_prop = {"properties": {"x": {"type": "number", "minimum": 9007199254740993}}}
+    for branches in ([b_add, b_prop], [b_prop, b_add]):
+        res = validate_json_schema({"allOf": branches}, {"x": "9007199254740993"}, coerce=True)
+        assert res["ok"] is True, res
+        assert res["data"] == {"x": 9007199254740993}
+        assert type(res["data"]["x"]) is int
+
+    # R08 Astra P1-02: nested allOf integer hints for arrays and objects
+    res_arr = validate_json_schema(
+        {
+            "allOf": [
+                {"allOf": [{"items": {"type": "integer"}}]},
+                {"items": {"type": "number", "minimum": 9007199254740993}},
+            ]
+        },
+        ["9007199254740993"],
+        coerce=True,
+    )
+    assert res_arr["ok"] is True, res_arr
+    assert res_arr["data"] == [9007199254740993]
+    assert type(res_arr["data"][0]) is int
+
+    res_obj = validate_json_schema(
+        {
+            "allOf": [
+                {"allOf": [{"properties": {"x": {"type": "integer"}}}]},
+                {"properties": {"x": {"type": "number", "minimum": 9007199254740993}}},
+            ]
+        },
+        {"x": "9007199254740993"},
+        coerce=True,
+    )
+    assert res_obj["ok"] is True, res_obj
+    assert res_obj["data"] == {"x": 9007199254740993}
+    assert type(res_obj["data"]["x"]) is int

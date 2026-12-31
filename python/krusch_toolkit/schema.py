@@ -471,6 +471,43 @@ def _schema_requests_integer(
         _seen_ids.discard(schema_id)
 
 
+def _collect_flattened_all_of_schemas(
+    schemas: Sequence[Mapping[str, Any]],
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
+    _seen_ids: set[int] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Flatten direct schemas and nested allOf lists with depth and cycle guards."""
+    if _depth > _max_depth:
+        return []
+    if _seen_ids is None:
+        _seen_ids = set()
+    out: list[Mapping[str, Any]] = []
+    for s in schemas:
+        if not isinstance(s, Mapping):
+            continue
+        sid = id(s)
+        if sid in _seen_ids:
+            continue
+        _seen_ids.add(sid)
+        try:
+            out.append(s)
+            nested = s.get("allOf")
+            if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes, bytearray)):
+                out.extend(
+                    _collect_flattened_all_of_schemas(
+                        [b for b in nested if isinstance(b, Mapping)],
+                        _depth=_depth + 1,
+                        _max_depth=_max_depth,
+                        _seen_ids=_seen_ids,
+                    )
+                )
+        finally:
+            _seen_ids.discard(sid)
+    return out
+
+
 def _coerce_nested_exact_ints(
     val: Any,
     parent_schema: Mapping[str, Any],
@@ -490,28 +527,17 @@ def _coerce_nested_exact_ints(
         return val, False
     _seen_val_ids.add(val_id)
     try:
+        flat_schemas = _collect_flattened_all_of_schemas([parent_schema, *all_of_branches], _max_depth=_max_depth)
         if isinstance(val, Mapping):
-            parent_props = parent_schema.get("properties")
-            parent_add = parent_schema.get("additionalProperties")
             new_obj: dict[str, Any] | None = None
             for k, v in val.items():
                 sub_schemas: list[Mapping[str, Any]] = []
-                in_any_props = False
-                if isinstance(parent_props, Mapping) and isinstance(parent_props.get(k), Mapping):
-                    sub_schemas.append(parent_props[k])
-                    in_any_props = True
-                for br in all_of_branches:
-                    if isinstance(br, Mapping):
-                        bp = br.get("properties")
-                        if isinstance(bp, Mapping) and isinstance(bp.get(k), Mapping):
-                            sub_schemas.append(bp[k])
-                            in_any_props = True
-                if not in_any_props:
-                    if isinstance(parent_add, Mapping):
-                        sub_schemas.append(parent_add)
-                    for br in all_of_branches:
-                        if isinstance(br, Mapping) and isinstance(br.get("additionalProperties"), Mapping):
-                            sub_schemas.append(br["additionalProperties"])
+                for s in flat_schemas:
+                    props = s.get("properties")
+                    if isinstance(props, Mapping) and isinstance(props.get(k), Mapping):
+                        sub_schemas.append(props[k])
+                    elif isinstance(s.get("additionalProperties"), Mapping):
+                        sub_schemas.append(s["additionalProperties"])
                 if not sub_schemas:
                     continue
                 if isinstance(v, str) and any(_schema_requests_integer(s) for s in sub_schemas):
@@ -537,13 +563,9 @@ def _coerce_nested_exact_ints(
                 return new_obj, True
             return val, False
 
-        item_schemas: list[Mapping[str, Any]] = []
-        parent_items = parent_schema.get("items")
-        if isinstance(parent_items, Mapping):
-            item_schemas.append(parent_items)
-        for br in all_of_branches:
-            if isinstance(br, Mapping) and isinstance(br.get("items"), Mapping):
-                item_schemas.append(br["items"])
+        item_schemas: list[Mapping[str, Any]] = [
+            s["items"] for s in flat_schemas if isinstance(s.get("items"), Mapping)
+        ]
         if not item_schemas:
             return val, False
         req_int = any(_schema_requests_integer(s) for s in item_schemas)
