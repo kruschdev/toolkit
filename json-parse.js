@@ -22,7 +22,7 @@ function stripOuterWrappers(source) {
             changed = true;
             continue;
         }
-        const nextThinkEnd = out.replace(/\s*<think>[\s\S]*?<\/think>$/i, '');
+        const nextThinkEnd = out.replace(/\s*<think>(?:(?!<think>|<\/think>)[\s\S])*?<\/think>$/i, '');
         if (nextThinkEnd !== out) {
             out = nextThinkEnd.trim();
             changed = true;
@@ -33,6 +33,92 @@ function stripOuterWrappers(source) {
             out = fenceMatch[1].trim();
             changed = true;
         }
+    }
+    return out;
+}
+
+function startsWithCaseInsensitive(source, start, tag) {
+    return source.slice(start, start + tag.length).toLowerCase() === tag;
+}
+
+function findClosingThinkTag(source, fromIdx) {
+    for (let i = fromIdx; i <= source.length - 8; i++) {
+        if (source[i] === '<' && source[i + 1] === '/' && startsWithCaseInsensitive(source, i, '</think>')) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function findBalancedJsonEnd(source, start) {
+    const opener = source[start];
+    if (opener !== '{' && opener !== '[') {
+        return -1;
+    }
+
+    const stack = [opener === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start + 1; i < source.length; i++) {
+        const ch = source[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (ch === '"') {
+            inString = true;
+        } else if (ch === '{') {
+            stack.push('}');
+        } else if (ch === '[') {
+            stack.push(']');
+        } else if (ch === '}' || ch === ']') {
+            if (stack[stack.length - 1] !== ch) {
+                return -1;
+            }
+            stack.pop();
+            if (stack.length === 0) {
+                const candidate = source.slice(start, i + 1);
+                try {
+                    JSON.parse(candidate);
+                    return i + 1;
+                } catch {
+                    return -1;
+                }
+            }
+        }
+    }
+
+    return -1;
+}
+
+function stripExternalThinkBlocks(source) {
+    let out = '';
+    for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (ch === '{' || ch === '[') {
+            const jsonEnd = findBalancedJsonEnd(source, i);
+            if (jsonEnd !== -1) {
+                out += source.slice(i, jsonEnd);
+                i = jsonEnd - 1;
+                continue;
+            }
+        }
+        if (ch === '<' && startsWithCaseInsensitive(source, i, '<think>')) {
+            const closeIdx = findClosingThinkTag(source, i + 7);
+            if (closeIdx !== -1) {
+                i = closeIdx + 7;
+                continue;
+            }
+        }
+        out += ch;
     }
     return out;
 }
@@ -48,11 +134,10 @@ function stripOuterWrappers(source) {
  */
 function extractFirstBalancedJson(source, options = {}) {
     const skipThinkBlocks = Boolean(options.skipThinkBlocks);
-    const lowerSource = skipThinkBlocks ? source.toLowerCase() : '';
 
     for (let start = 0; start < source.length; start++) {
-        if (skipThinkBlocks && lowerSource.startsWith('<think>', start)) {
-            const closeIdx = lowerSource.indexOf('</think>', start + 7);
+        if (skipThinkBlocks && source[start] === '<' && startsWithCaseInsensitive(source, start, '<think>')) {
+            const closeIdx = findClosingThinkTag(source, start + 7);
             if (closeIdx !== -1) {
                 start = closeIdx + 7;
                 continue;
@@ -64,43 +149,9 @@ function extractFirstBalancedJson(source, options = {}) {
             continue;
         }
 
-        const stack = [opener === '{' ? '}' : ']'];
-        let inString = false;
-        let escaped = false;
-
-        for (let i = start + 1; i < source.length; i++) {
-            const ch = source[i];
-            if (inString) {
-                if (escaped) {
-                    escaped = false;
-                } else if (ch === '\\') {
-                    escaped = true;
-                } else if (ch === '"') {
-                    inString = false;
-                }
-                continue;
-            }
-
-            if (ch === '"') {
-                inString = true;
-            } else if (ch === '{') {
-                stack.push('}');
-            } else if (ch === '[') {
-                stack.push(']');
-            } else if (ch === '}' || ch === ']') {
-                if (stack[stack.length - 1] !== ch) {
-                    break;
-                }
-                stack.pop();
-                if (stack.length === 0) {
-                    const candidate = source.slice(start, i + 1);
-                    try {
-                        return JSON.parse(candidate);
-                    } catch {
-                        break;
-                    }
-                }
-            }
+        const jsonEnd = findBalancedJsonEnd(source, start);
+        if (jsonEnd !== -1) {
+            return JSON.parse(source.slice(start, jsonEnd));
         }
     }
 
@@ -138,14 +189,16 @@ export function parseAIJson(text, options = {}) {
         // Continue to next strategy
     }
 
+    const unwrappedNoThink = stripExternalThinkBlocks(unwrapped);
+
     if (options.allowPartial) {
-        const unwrappedBalanced = extractFirstBalancedJson(unwrapped, { skipThinkBlocks: true });
+        const unwrappedBalanced = extractFirstBalancedJson(unwrappedNoThink, { skipThinkBlocks: true });
         if (unwrappedBalanced !== undefined) {
             return unwrappedBalanced;
         }
     }
 
-    const unwrappedMatch = unwrapped.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+    const unwrappedMatch = unwrappedNoThink.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
     if (unwrappedMatch) {
         try {
             return JSON.parse(unwrappedMatch[1]);
@@ -154,9 +207,8 @@ export function parseAIJson(text, options = {}) {
         }
     }
 
-    // Strategy 2: Strip all <think> blocks and markdown code fences as fallback
-    const stripped = text
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    // Strategy 2: Strip external <think> blocks (outside JSON literals) and markdown code fences as fallback
+    const stripped = stripExternalThinkBlocks(text)
         .replace(/```(?:json|javascript|js)?\n?/gi, '')
         .replace(/```\n?/g, '')
         .trim();

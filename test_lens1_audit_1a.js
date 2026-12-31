@@ -191,6 +191,9 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     const deletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
     assert.equal(deletes.length, 2);
     assert.deepEqual(deletes[0].params, ['proj-1', 'evidence-clip.mp4-1-2', 'clip.mp4', 1.1, 2.1]);
+    assert.match(deletes[0].sql, /ABS\(start_sec - \$4\) <= 0\.005/);
+    assert.match(deletes[0].sql, /ABS\(end_sec - \$5\) <= 0\.005/);
+    assert.doesNotMatch(deletes[0].sql, /<= 0\.5\b/);
 
     // 2b. Two projects indexing identical clip.mp4 interval 1.101-2.1 stay scoped by project_id, and integer-second IDs skip legacy delete
     queries.length = 0;
@@ -212,6 +215,69 @@ test('polygres.js: initializeSchema isolates pgvector failure with SAVEPOINT and
     assert.equal(multiDeletes.length, 2); // skipped for integer-second 3-4 where legacyId === evidenceId
     assert.equal(multiDeletes[0].params[0], 'proj-A');
     assert.equal(multiDeletes[1].params[0], 'proj-B');
+
+    // 2c. R03: Custom IDs never trigger legacy DELETE, and tight 0.005s tolerance protects exact-integer rows [1,2]
+    queries.length = 0;
+    const evqaCustom = new EvidenceGroundingEngine('proj-custom');
+    evqaCustom.indexEvidence({
+        id: 'custom-seg-1',
+        sourceClip: 'clip.mp4',
+        startSec: 1.1,
+        endSec: 2.1,
+        description: 'custom id subsecond',
+    });
+    await client.syncEvidenceIndex(evqaCustom);
+    const customDeletes = queries.filter((q) => q.sql.includes('DELETE FROM roughin_video_evidence'));
+    assert.equal(customDeletes.length, 0);
+
+    // Simulate a real table containing exact-integer row [1,2] and verify syncing [1.1,2.1] does NOT delete it
+    const simulatedRows = [
+        { project_id: 'proj-sim', id: 'evidence-clip.mp4-1-2', source_clip: 'clip.mp4', start_sec: 1, end_sec: 2 },
+    ];
+    const simPool = {
+        async connect() {
+            return {
+                async query(sql, params) {
+                    if (sql.includes('DELETE FROM roughin_video_evidence')) {
+                        const tolMatch = sql.match(/ABS\(start_sec - \$4\) <= ([0-9.]+)/);
+                        const tol = tolMatch ? Number(tolMatch[1]) : 0;
+                        const [pid, lid, clip, s, e] = params;
+                        for (let i = simulatedRows.length - 1; i >= 0; i--) {
+                            const row = simulatedRows[i];
+                            if (
+                                row.project_id === pid &&
+                                row.id === lid &&
+                                row.source_clip === clip &&
+                                Math.abs(row.start_sec - s) <= tol &&
+                                Math.abs(row.end_sec - e) <= tol
+                            ) {
+                                simulatedRows.splice(i, 1);
+                            }
+                        }
+                    } else if (sql.includes('INSERT INTO roughin_video_evidence')) {
+                        simulatedRows.push({
+                            project_id: params[1],
+                            id: params[0],
+                            source_clip: params[2],
+                            start_sec: params[3],
+                            end_sec: params[4],
+                        });
+                    }
+                    return { rows: [], rowCount: 1 };
+                },
+                release() {},
+            };
+        },
+    };
+    const simClient = new PolygresClient({ connectionString: 'postgresql://u:p@localhost:5432/db' });
+    simClient.pool = simPool;
+    const evqaNeighbor = new EvidenceGroundingEngine('proj-sim');
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.1, endSec: 2.1, description: 'neighbor' });
+    evqaNeighbor.indexEvidence({ sourceClip: 'clip.mp4', startSec: 1.2, endSec: 2.3, description: 'neighbor 2' });
+    await simClient.syncEvidenceIndex(evqaNeighbor);
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1-2' && r.start_sec === 1 && r.end_sec === 2));
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.1-2.1'));
+    assert.ok(simulatedRows.some((r) => r.id === 'evidence-clip.mp4-1.2-2.3'));
 
     // 3. loadEvidenceEngine restores bbox, confidence=0, and forwards row.id to indexEvidence()
     const origIndexEvidence = EvidenceGroundingEngine.prototype.indexEvidence;
@@ -699,6 +765,67 @@ test('cli.js: resolves conflicting option types across subcommands', async () =>
     const rAlpha = await cli.run(['--target', 'alpha'], io);
     assert.equal(rAlpha.exitCode, 0);
     assert.deepEqual(rAlpha.result, { cmd: 'alpha', target: true });
+});
+
+test('R03 evqa-grounding.js: preserves caller-supplied non-empty id verbatim including trailing whitespace', () => {
+    const engine = new EvidenceGroundingEngine('proj-ws');
+    const exact = engine.indexEvidence({
+        id: 'scene-17',
+        sourceClip: 'clip.mp4',
+        startSec: 1,
+        endSec: 2,
+        description: 'exact',
+    });
+    const trailingSpace = engine.indexEvidence({
+        id: 'scene-17 ',
+        sourceClip: 'clip.mp4',
+        startSec: 1,
+        endSec: 2,
+        description: 'trailing space',
+    });
+    const blank = engine.indexEvidence({
+        id: '   ',
+        sourceClip: 'clip.mp4',
+        startSec: 1,
+        endSec: 2,
+        description: 'blank fallback',
+    });
+
+    assert.equal(exact.id, 'scene-17');
+    assert.equal(trailingSpace.id, 'scene-17 ');
+    assert.notEqual(exact.id, trailingSpace.id);
+    assert.equal(blank.id, 'evidence-clip.mp4-1-2');
+});
+
+test('R03 cli.js: canParseStrictly checks candidate positional match when status also accepts string --target', async () => {
+    const cli = defineCli({
+        name: 'conflict-status-cli',
+        commands: {
+            alpha: {
+                options: { target: { type: 'boolean' } },
+                run: ({ values }) => ({ cmd: 'alpha', target: values.target }),
+            },
+            beta: {
+                options: { target: { type: 'string' } },
+                run: ({ values }) => ({ cmd: 'beta', target: values.target }),
+            },
+            status: {
+                options: { target: { type: 'string' } },
+                run: ({ values }) => ({ cmd: 'status', target: values.target }),
+            },
+        },
+    });
+
+    const out = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => out.push(l) };
+
+    const rBetaStatus = await cli.run(['--target', 'status', 'beta'], io);
+    assert.equal(rBetaStatus.exitCode, 0);
+    assert.deepEqual(rBetaStatus.result, { cmd: 'beta', target: 'status' });
+
+    const rStatus = await cli.run(['--target', 'prod', 'status'], io);
+    assert.equal(rStatus.exitCode, 0);
+    assert.deepEqual(rStatus.result, { cmd: 'status', target: 'prod' });
 });
 
 test('scheduler.js: start() is idempotent without orphaned jobs and sync throw in runImmediately does not abort start()', async () => {

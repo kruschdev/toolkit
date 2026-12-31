@@ -353,6 +353,7 @@ export class PolygresClient {
         const legacyId = computeLegacyEvidenceId(ev);
         const evidenceId = resolveEvidenceId(ev);
         if (
+          (!ev.id || ev.id === legacyId) &&
           legacyId !== evidenceId &&
           Number.isFinite(Number(ev.startSec)) &&
           Number.isFinite(Number(ev.endSec))
@@ -362,8 +363,8 @@ export class PolygresClient {
              WHERE project_id = $1
                AND id = $2
                AND source_clip = $3
-               AND ABS(start_sec - $4) <= 0.5
-               AND ABS(end_sec - $5) <= 0.5`,
+               AND ABS(start_sec - $4) <= 0.005
+               AND ABS(end_sec - $5) <= 0.005`,
             [projectId, legacyId, ev.sourceClip, ev.startSec, ev.endSec]
           );
         }

@@ -562,16 +562,16 @@ function findConflictingOptionKeys(baseOptions, commandRegistry) {
     return conflicts;
 }
 
-function canParseStrictly(safeArgv, cmdOptions, globalOptions) {
+function canParseStrictly(safeArgv, cmdOptions, globalOptions, candidateName) {
     const activeOptions = buildMergedOptions(globalOptions, cmdOptions);
     try {
-        parseArgs({
+        const parsed = parseArgs({
             args: safeArgv,
             options: activeOptions,
             strict: true,
             allowPositionals: true,
         });
-        return true;
+        return candidateName === undefined || parsed.positionals[0] === candidateName;
     } catch {
         return false;
     }
@@ -734,14 +734,15 @@ export function defineCli({
         }
 
         if (conflictingOptionKeys.size > 0) {
-            const prelimCmd =
+            const prelimCmdName =
                 !prelimError &&
                 prelimPositionals[0] !== undefined &&
                 Object.hasOwn(commandRegistry, prelimPositionals[0])
-                    ? commandRegistry[prelimPositionals[0]]
+                    ? prelimPositionals[0]
                     : null;
+            const prelimCmd = prelimCmdName !== null ? commandRegistry[prelimCmdName] : null;
             const prelimStrictOk = prelimCmd
-                ? canParseStrictly(safeArgv, prelimCmd.options, globalOptions)
+                ? canParseStrictly(safeArgv, prelimCmd.options, globalOptions, prelimCmdName)
                 : false;
 
             if (prelimError || !prelimCmd || !prelimStrictOk) {

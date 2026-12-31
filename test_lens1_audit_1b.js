@@ -175,6 +175,60 @@ test('parseAIJson allowPartial extracts first balanced JSON object or array in s
     );
 });
 
+test('R03 parseAIJson protects internal <think> tags, strips external <think> before fenced answers, and avoids U+0130 offset shift', () => {
+    // 1. Trailing outer <think>done</think> must not stretch back into a JSON string containing "<think>first</think>"
+    assert.deepEqual(
+        parseAIJson('{"notes":"<think>first</think>"} <think>done</think>'),
+        { notes: '<think>first</think>' }
+    );
+    assert.deepEqual(
+        parseAIJson('```json\n{"notes":"<think>first</think>"}\n```\n<think>done</think>'),
+        { notes: '<think>first</think>' }
+    );
+    assert.deepEqual(
+        parseAIJson('Notes:\n{"notes":"<think>first</think>"}\n<think>done</think>'),
+        { notes: '<think>first</think>' }
+    );
+
+    // 2. allowPartial: false with <think>{"draft":1}</think> before markdown-fenced [1,2] returns [1,2]
+    assert.deepEqual(
+        parseAIJson('<think>{"draft":1}</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis:\n<think>{"draft":1}</think>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+    assert.deepEqual(
+        parseAIJson('Analysis:\n<THINK>{"draft":1}</THINK>\n```json\n{"notes":"<think>keep</think>"}\n```', { allowPartial: false }),
+        { notes: '<think>keep</think>' }
+    );
+
+    // 3. Fallback never globally strips <think> from JSON string literals
+    assert.throws(
+        () => parseAIJson('{"notes":"<think>keep</think>"} trailing {"other":1}', { allowPartial: false }),
+        /could not extract valid JSON/
+    );
+    assert.deepEqual(
+        parseAIJson('prefix {bad} {"notes":"<think>keep</think>"}', { allowPartial: true }),
+        { notes: '<think>keep</think>' }
+    );
+
+    // 4. U+0130 (İ) length expansion on .toLowerCase() must not shift UTF-16 <think> offsets
+    assert.deepEqual(
+        parseAIJson('\u0130\u0130\u0130 <think>{"draft":1}</think> {"ok":true}', { allowPartial: true }),
+        { ok: true }
+    );
+    assert.deepEqual(
+        parseAIJson('<think>\u0130\u0130{"draft":1}</think> {"ok":true}', { allowPartial: true }),
+        { ok: true }
+    );
+    assert.deepEqual(
+        parseAIJson('\u0130\u0130 <THINK>{"draft":1}</THINK>\n```json\n[1,2]\n```', { allowPartial: false }),
+        [1, 2]
+    );
+});
+
 // ============================================================================
 // react.js
 // ============================================================================

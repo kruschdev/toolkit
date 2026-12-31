@@ -30,8 +30,8 @@ export class VideoEvidenceSegment {
     bbox = null,
     confidence = 1.0
   }) {
-    this.id = (typeof id === 'string' && id.trim())
-      ? id.trim()
+    this.id = (typeof id === 'string' && id.trim().length > 0)
+      ? id
       : `evidence-${sourceClip}-${Math.round(startSec)}-${Math.round(endSec)}`;
     this.sourceClip = sourceClip;
     this.startSec = startSec;
