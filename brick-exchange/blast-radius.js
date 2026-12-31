@@ -199,13 +199,21 @@ function parseFileSymbolsAndImports(source, relPath) {
         exportsSet.add(m[1]);
     }
 
+    const namedReExports = [];
+    const localExportAliases = new Map();
+
     if (/\bexport\s+default\b/.test(cleaned) || /\bmodule\.exports\s*=/.test(cleaned)) {
         hasDefaultExport = true;
         exportsSet.add('default');
     }
 
-    const namedReExports = [];
-    const localExportAliases = new Map();
+    const defaultNamedFn = /\bexport\s+default\s+(?:async\s+)?function\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(cleaned);
+    const defaultNamedCls = /\bexport\s+default\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(cleaned);
+    if (defaultNamedFn) {
+        localExportAliases.set('default', defaultNamedFn[1]);
+    } else if (defaultNamedCls && defaultNamedCls[1] !== 'extends') {
+        localExportAliases.set('default', defaultNamedCls[1]);
+    }
 
     // Named export lists: `export { a, b as c }` or `export { a } from './x.js'`
     for (const m of cleaned.matchAll(
@@ -583,7 +591,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
     }
 
-    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string> }>} */
+    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string>, unresolved: Set<string> }>} */
     const resolvedState = new Map();
     /** @type {Set<string>} */
     const unresolvedCyclicBindings = new Set();
@@ -602,6 +610,8 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             const bindings = new Map();
             /** @type {Set<string>} */
             const ambiguous = new Set();
+            /** @type {Set<string>} */
+            const unresolved = new Set();
 
             for (const sym of direct) {
                 const reEntries = namedReExportMap?.get(sym);
@@ -610,7 +620,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                     bindings.set(sym, new Set([`${filePath}::${canonicalLocal}`]));
                 }
             }
-            resolvedState.set(filePath, { bindings, ambiguous });
+            resolvedState.set(filePath, { bindings, ambiguous, unresolved });
         }
 
         let changed = true;
@@ -639,6 +649,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                                     for (const o of subOrigins) origins.add(o);
                                 } else if (
                                     !sccSet.has(entry.targetFile) &&
+                                    !sub.unresolved.has(entry.localName) &&
                                     !unresolvedCyclicBindings.has(`${entry.targetFile}::${entry.localName}`)
                                 ) {
                                     origins.add(`${entry.targetFile}::${entry.localName}`);
@@ -650,12 +661,16 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                         if (isAmb || origins.size > 1) {
                             st.ambiguous.add(sym);
                             st.bindings.delete(sym);
+                            st.unresolved.delete(sym);
                             changed = true;
                         } else if (origins.size === 1) {
                             let existing = st.bindings.get(sym);
                             if (!existing) {
                                 existing = new Set();
                                 st.bindings.set(sym, existing);
+                                changed = true;
+                            }
+                            if (st.unresolved.delete(sym)) {
                                 changed = true;
                             }
                             for (const o of origins) {
@@ -667,6 +682,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                             if (existing.size > 1) {
                                 st.ambiguous.add(sym);
                                 st.bindings.delete(sym);
+                                st.unresolved.delete(sym);
                                 changed = true;
                             }
                         }
@@ -681,6 +697,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                         if (!st.ambiguous.has(ambSym)) {
                             st.ambiguous.add(ambSym);
                             st.bindings.delete(ambSym);
+                            st.unresolved.delete(ambSym);
                             changed = true;
                         }
                     }
@@ -691,6 +708,9 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                             existing = new Set();
                             st.bindings.set(sym, existing);
                         }
+                        if (st.unresolved.delete(sym)) {
+                            changed = true;
+                        }
                         for (const origin of origins) {
                             if (!existing.has(origin)) {
                                 existing.add(origin);
@@ -700,6 +720,21 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                         if (existing.size > 1) {
                             st.ambiguous.add(sym);
                             st.bindings.delete(sym);
+                            st.unresolved.delete(sym);
+                            changed = true;
+                        }
+                    }
+                    for (const unresSym of sub.unresolved) {
+                        if (
+                            unresSym === 'default' ||
+                            directSet.has(unresSym) ||
+                            st.bindings.has(unresSym) ||
+                            st.ambiguous.has(unresSym)
+                        ) {
+                            continue;
+                        }
+                        if (!st.unresolved.has(unresSym)) {
+                            st.unresolved.add(unresSym);
                             changed = true;
                         }
                     }
@@ -707,24 +742,57 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             }
         }
 
-        // Record any named re-exports left without a concrete origin inside this SCC so outer
-        // SCCs never fabricate synthetic `${targetFile}::${localName}` origins from pure cycles.
+        // Record any named re-exports left without a concrete origin inside this SCC and propagate
+        // unresolved provenance across star edges so outer SCCs never fabricate synthetic origins.
+        let unresolvedChanged = false;
         for (const filePath of scc) {
             const namedReExportMap = namedReExportsByFile.get(filePath);
             if (!namedReExportMap) continue;
             const st = resolvedState.get(filePath);
             for (const sym of namedReExportMap.keys()) {
-                if (!st.ambiguous.has(sym) && !st.bindings.has(sym)) {
+                if (!st.ambiguous.has(sym) && !st.bindings.has(sym) && !st.unresolved.has(sym)) {
+                    st.unresolved.add(sym);
                     unresolvedCyclicBindings.add(`${filePath}::${sym}`);
+                    unresolvedChanged = true;
+                }
+            }
+        }
+        while (unresolvedChanged) {
+            unresolvedChanged = false;
+            for (const filePath of scc) {
+                const st = resolvedState.get(filePath);
+                const directSet = directSets.get(filePath);
+                for (const starTarget of starReExportsByFile.get(filePath) || []) {
+                    const sub = resolvedState.get(starTarget);
+                    if (!sub) continue;
+                    for (const unresSym of sub.unresolved) {
+                        if (
+                            unresSym === 'default' ||
+                            directSet.has(unresSym) ||
+                            st.bindings.has(unresSym) ||
+                            st.ambiguous.has(unresSym)
+                        ) {
+                            continue;
+                        }
+                        if (!st.unresolved.has(unresSym)) {
+                            st.unresolved.add(unresSym);
+                            unresolvedChanged = true;
+                        }
+                    }
                 }
             }
         }
     }
 
-    for (const relPath of starReExportsByFile.keys()) {
+    const reExportFiles = new Set([
+        ...starReExportsByFile.keys(),
+        ...namedReExportsByFile.keys()
+    ]);
+    for (const relPath of reExportFiles) {
         const st = resolvedState.get(relPath);
         if (!st) continue;
         symbolsByFile[relPath].exports = [...st.bindings.keys()].sort();
+        symbolsByFile[relPath].hasDefaultExport = st.bindings.has('default');
         if (st.ambiguous.size > 0) {
             symbolsByFile[relPath].ambiguousExports = [...st.ambiguous].sort();
         }

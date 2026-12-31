@@ -1408,3 +1408,249 @@ test('R04 #7 catalog: control-flow parens, block braces, and postfix ++/-- class
         );
     }
 });
+
+// ============================================================================
+// R05 Lens 4 Regression Tests
+// ============================================================================
+
+test('R05 #1 blast-radius: named default function/class declarations canonicalize to the same local binding', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(
+            path.join(dir, 'shared-fn.js'),
+            'export default function x() {}\nexport { x, x as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'fn-b1.js'), "export { default as x } from './shared-fn.js';\n");
+        fs.writeFileSync(path.join(dir, 'fn-b2.js'), "export { alias as x } from './shared-fn.js';\n");
+        fs.writeFileSync(path.join(dir, 'fn-barrel.js'), "export * from './fn-b1.js';\nexport * from './fn-b2.js';\n");
+
+        fs.writeFileSync(
+            path.join(dir, 'shared-cls.js'),
+            'export default class Widget {}\nexport { Widget, Widget as aliasWidget };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'cls-b1.js'), "export { default as Widget } from './shared-cls.js';\n");
+        fs.writeFileSync(path.join(dir, 'cls-b2.js'), "export { aliasWidget as Widget } from './shared-cls.js';\n");
+        fs.writeFileSync(path.join(dir, 'cls-barrel.js'), "export * from './cls-b1.js';\nexport * from './cls-b2.js';\n");
+
+        // `export default class extends Base {}` must NOT alias `default` to `extends`
+        fs.writeFileSync(path.join(dir, 'base.js'), 'export class Base {}\nexport const extendsVal = 1;\n');
+        fs.writeFileSync(
+            path.join(dir, 'anon-sub.js'),
+            "import { Base } from './base.js';\nexport default class extends Base {}\n"
+        );
+
+        const graph = extractRepoAstGraph(dir);
+        assert.deepEqual(graph.symbolsByFile['fn-barrel.js'].exports, ['x']);
+        assert.equal(graph.symbolsByFile['fn-barrel.js'].ambiguousExports, undefined);
+
+        assert.deepEqual(graph.symbolsByFile['cls-barrel.js'].exports, ['Widget']);
+        assert.equal(graph.symbolsByFile['cls-barrel.js'].ambiguousExports, undefined);
+
+        assert.equal(graph.symbolsByFile['anon-sub.js'].hasDefaultExport, true);
+        assert.ok(graph.symbolsByFile['anon-sub.js'].exports.includes('default'));
+    });
+});
+
+test('R05 #2 blast-radius: pure named cycles clear exports and hasDefaultExport on both cycle members', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'p.js'), "export { ghost } from './q.js';\n");
+        fs.writeFileSync(path.join(dir, 'q.js'), "export { ghost } from './p.js';\n");
+
+        fs.writeFileSync(path.join(dir, 'd1.js'), "export { default } from './d2.js';\n");
+        fs.writeFileSync(path.join(dir, 'd2.js'), "export { default } from './d1.js';\n");
+
+        // Non-cyclic named re-export must retain exports and hasDefaultExport
+        fs.writeFileSync(path.join(dir, 'real.js'), 'export default function ok() {}\nexport const val = 1;\n');
+        fs.writeFileSync(path.join(dir, 'reexp.js'), "export { default, val } from './real.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        assert.deepEqual(graph.symbolsByFile['p.js'].exports, []);
+        assert.deepEqual(graph.symbolsByFile['q.js'].exports, []);
+        assert.equal(graph.symbolsByFile['p.js'].hasDefaultExport, false);
+        assert.equal(graph.symbolsByFile['q.js'].hasDefaultExport, false);
+
+        assert.deepEqual(graph.symbolsByFile['d1.js'].exports, []);
+        assert.deepEqual(graph.symbolsByFile['d2.js'].exports, []);
+        assert.equal(graph.symbolsByFile['d1.js'].hasDefaultExport, false);
+        assert.equal(graph.symbolsByFile['d2.js'].hasDefaultExport, false);
+
+        assert.deepEqual(graph.symbolsByFile['reexp.js'].exports, ['default', 'val']);
+        assert.equal(graph.symbolsByFile['reexp.js'].hasDefaultExport, true);
+    });
+});
+
+test('R05 #3 blast-radius: star intermediaries preserve unresolved-cycle provenance downstream', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'p.js'), "export { ghost } from './q.js';\n");
+        fs.writeFileSync(path.join(dir, 'q.js'), "export { ghost } from './p.js';\n");
+        fs.writeFileSync(path.join(dir, 'r.js'), "export * from './p.js';\n");
+        fs.writeFileSync(path.join(dir, 's.js'), "export { ghost } from './r.js';\n");
+        fs.writeFileSync(path.join(dir, 't.js'), "export * from './s.js';\n");
+
+        fs.writeFileSync(path.join(dir, 'genuine.js'), 'export const ghost = 42;\n');
+        fs.writeFileSync(path.join(dir, 'combined.js'), "export * from './s.js';\nexport * from './genuine.js';\n");
+
+        // Same-SCC variant where cycle member also star-exports intermediary chain
+        fs.writeFileSync(path.join(dir, 'sp.js'), "export { ghost } from './sq.js';\nexport * from './ss.js';\n");
+        fs.writeFileSync(path.join(dir, 'sq.js'), "export { ghost } from './sp.js';\n");
+        fs.writeFileSync(path.join(dir, 'sr.js'), "export * from './sp.js';\n");
+        fs.writeFileSync(path.join(dir, 'ss.js'), "export { ghost } from './sr.js';\n");
+        fs.writeFileSync(path.join(dir, 'st.js'), "export * from './ss.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        for (const f of ['p.js', 'q.js', 'r.js', 's.js', 't.js', 'sp.js', 'sq.js', 'sr.js', 'ss.js', 'st.js']) {
+            assert.deepEqual(graph.symbolsByFile[f].exports, [], `${f} should not expose unresolved ghost`);
+            assert.equal(graph.symbolsByFile[f].ambiguousExports, undefined, `${f} should not be ambiguous`);
+        }
+        assert.deepEqual(graph.symbolsByFile['combined.js'].exports, ['ghost']);
+        assert.equal(graph.symbolsByFile['combined.js'].ambiguousExports, undefined);
+    });
+});
+
+test('R05 #4-#7 catalog: pendingPropAccess, update-op braces, statement blocks, and function/class expressions', () => {
+    const cases = [
+        // #4 pendingPropAccess across newline, spaces, comments, and .if()
+        {
+            name: 'obj.<newline>return division',
+            code: "const v = obj.\nreturn / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'obj . return division',
+            code: "const v = obj . return / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'obj./* comment */return division',
+            code: "const v = obj./* c */return / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'obj.<newline>if(ok) division',
+            code: "const n = obj.\n  if(ok) / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        // #5 isExprBrace omits !lastWasUpdateOp
+        {
+            name: 'postfix ++ before block then regex with backtick',
+            code: "n++\n{ a(); }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'postfix -- before block then regex with backtick',
+            code: "n--\n{ a(); }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        // #6 statement blocks vs object expressions
+        {
+            name: 'else empty block then regex with backtick',
+            code: "if (ok) {} else {} /`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'standalone leading block then regex with backtick',
+            code: "{ a(); }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'labeled block then regex with backtick',
+            code: "lbl: { a(); }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'switch case/default blocks then regex with backtick',
+            code: "switch (x) { case 1: { a(); } /`/.test(s); break; default: { b(); } /`/.test(s); }\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'finally block then regex with backtick',
+            code: "try {} finally {} /`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'object literal nested object division',
+            code: "const o = { a: { valueOf() { return 1; } } / require('@krusch/toolkit/pg').count };\n",
+            expectPg: true
+        },
+        {
+            name: 'ternary object literal division',
+            code: "const o = cond ? a : { valueOf() { return 1; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'optional chain and nullish before ternary object division',
+            code: "const v = (a?.b ?? c) ? d : { valueOf() { return 1; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'nested object inside ternary preserves outer ternary',
+            code: "const v = cond ? { x: 1 } : { valueOf() { return 2; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        // #7 function and class expression bodies vs declarations
+        {
+            name: 'class expression body division',
+            code: "const n = class {\n  static valueOf() { return 12; }\n} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'named class expression with extends ternary object',
+            code: "const n = class Foo extends (a ? {} : Base) { static valueOf() { return 12; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'unparenthesized function expression body division',
+            code: "const n = function() { return 12; } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'async generator function expression with default param object',
+            code: "const n = async function*(a = {}) { return 12; } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'arrow returning function expression body division',
+            code: "const f = () => function() { return 12; } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'function declaration followed by regex with backtick',
+            code: "function foo() { return 12; }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'async function declaration followed by regex with backtick',
+            code: "async function foo() { return 12; }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'class declaration followed by regex with backtick',
+            code: "class Foo { static valueOf() { return 12; } }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'export default function declaration followed by regex with backtick',
+            code: "export default function foo() { return 12; }\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        // Negative controls: require inside regex literal must still be ignored
+        {
+            name: 'require inside regex after class declaration stays excluded',
+            code: "class Foo {}\n/require('@krusch\\/toolkit\\/pg')/g.test(s);\n",
+            expectPg: false
+        },
+        {
+            name: 'require inside regex after standalone block stays excluded',
+            code: "{ a(); }\n/require('@krusch\\/toolkit\\/pg')/g.test(s);\n",
+            expectPg: false
+        }
+    ];
+
+    for (const tc of cases) {
+        const res = scoreLegoBrickCoverage([{ filePath: 'src/case.js', code: tc.code }]);
+        assert.equal(
+            res.data.sealedBrickIds.includes('pg'),
+            tc.expectPg,
+            `${tc.name}: expected pg=${tc.expectPg}, got ${JSON.stringify(res.data.sealedBrickIds)}`
+        );
+    }
+});

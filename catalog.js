@@ -2810,6 +2810,11 @@ const JS_REGEX_PREFIX_KEYWORDS = new Set([
     'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do'
 ]);
 
+const JS_EXPR_BRACE_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'typeof', 'void', 'delete',
+    'in', 'of', 'instanceof', 'yield', 'await'
+]);
+
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 function createJsSlashTracker() {
@@ -2818,24 +2823,79 @@ function createJsSlashTracker() {
     let prevWord = '';
     let wordBuf = '';
     let currentWordWasProp = false;
+    let currentWordStartsExpr = false;
     let lastWordWasProp = false;
     let pendingPropAccess = false;
     let lastWasArrow = false;
     let lastWasUpdateOp = false;
+    let lastWasRegex = false;
     let lastCloseWasControlParen = false;
     let lastCloseWasBlockBrace = false;
-    /** @type {boolean[]} */
+    let lastColonWasExpr = false;
+    let questionAdjacent = false;
+    let ternaryDepth = 0;
+    let pendingAsyncExpr = false;
+    /** @type {'function' | 'class' | null} */
+    let pendingFnOrClassExpr = null;
+    let pendingFnOrClassBaseDepth = 0;
+    /** @type {Array<{ isControl: boolean, savedTernary: number }>} */
     const parenStack = [];
-    /** @type {boolean[]} */
+    /** @type {number[]} */
+    const bracketTernaryStack = [];
+    /** @type {Array<{ isBlock: boolean, isObject: boolean, savedTernary: number }>} */
     const braceStack = [];
+
+    const currentDepth = () => parenStack.length + bracketTernaryStack.length + braceStack.length;
+
+    const isExprStartBeforeWord = () => {
+        if (lastWasUpdateOp) return false;
+        if (lastSigChar === '') return false;
+        if (lastSigChar === ':') return lastColonWasExpr;
+        if (lastSigChar === ')') return false;
+        if (lastSigChar === '}') return false;
+        if (lastSigChar === '>') return true;
+        if (lastSigChar === '/') return !lastWasRegex;
+        if ('([,=?&|+-*~^%<!'.includes(lastSigChar)) return true;
+        return (
+            /[a-zA-Z_$]/.test(lastSigChar) &&
+            !lastWordWasProp &&
+            JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)
+        );
+    };
 
     const flushWord = () => {
         if (wordBuf) {
+            const word = wordBuf;
+            const wasProp = currentWordWasProp;
+            const startsExpr = currentWordStartsExpr;
             prevWord = lastWord;
-            lastWord = wordBuf;
-            lastWordWasProp = currentWordWasProp;
+            lastWord = word;
+            lastWordWasProp = wasProp;
             wordBuf = '';
             currentWordWasProp = false;
+            currentWordStartsExpr = false;
+            if (!wasProp) {
+                if (word === 'async') {
+                    pendingAsyncExpr = startsExpr;
+                } else if (word === 'function') {
+                    const isExpr = startsExpr || pendingAsyncExpr;
+                    pendingAsyncExpr = false;
+                    if (isExpr) {
+                        pendingFnOrClassExpr = 'function';
+                        pendingFnOrClassBaseDepth = currentDepth();
+                    }
+                } else if (word === 'class') {
+                    pendingAsyncExpr = false;
+                    if (startsExpr) {
+                        pendingFnOrClassExpr = 'class';
+                        pendingFnOrClassBaseDepth = currentDepth();
+                    }
+                } else {
+                    pendingAsyncExpr = false;
+                }
+            } else {
+                pendingAsyncExpr = false;
+            }
         }
     };
 
@@ -2846,8 +2906,12 @@ function createJsSlashTracker() {
         lastWordWasProp = false;
         lastWasArrow = false;
         lastWasUpdateOp = false;
+        lastWasRegex = false;
         lastCloseWasControlParen = false;
         lastCloseWasBlockBrace = false;
+        lastColonWasExpr = false;
+        questionAdjacent = false;
+        pendingAsyncExpr = false;
     };
 
     return {
@@ -2868,6 +2932,7 @@ function createJsSlashTracker() {
         markRegex() {
             pendingPropAccess = false;
             resetNonValue('/');
+            lastWasRegex = true;
         },
         markLiteral(sigChar) {
             pendingPropAccess = false;
@@ -2880,75 +2945,138 @@ function createJsSlashTracker() {
         markUpdateOp(sigChar) {
             flushWord();
             pendingPropAccess = false;
-            lastSigChar = sigChar;
-            lastWord = '';
-            prevWord = '';
-            lastWordWasProp = false;
-            lastWasArrow = false;
+            resetNonValue(sigChar);
             lastWasUpdateOp = true;
-            lastCloseWasControlParen = false;
-            lastCloseWasBlockBrace = false;
         },
         markArrow() {
             flushWord();
             pendingPropAccess = false;
-            lastSigChar = '>';
-            lastWord = '';
-            prevWord = '';
-            lastWordWasProp = false;
+            resetNonValue('>');
             lastWasArrow = true;
-            lastWasUpdateOp = false;
-            lastCloseWasControlParen = false;
-            lastCloseWasBlockBrace = false;
         },
         pushChar(ch) {
-            if (/[a-zA-Z0-9_$.]/.test(ch)) {
+            if (/[a-zA-Z0-9_$]/.test(ch)) {
                 if (!wordBuf) {
                     currentWordWasProp = pendingPropAccess;
                     pendingPropAccess = false;
+                    currentWordStartsExpr = !currentWordWasProp && isExprStartBeforeWord();
                 }
                 wordBuf += ch;
                 lastSigChar = ch;
                 lastWasArrow = false;
                 lastWasUpdateOp = false;
+                lastWasRegex = false;
                 lastCloseWasControlParen = false;
                 lastCloseWasBlockBrace = false;
+                lastColonWasExpr = false;
+                questionAdjacent = false;
                 return;
             }
             flushWord();
-            if (/\s/.test(ch)) return;
+            if (/\s/.test(ch)) {
+                questionAdjacent = false;
+                return;
+            }
+            const wasQuestionAdjacent = questionAdjacent;
             pendingPropAccess = ch === '.';
+            if (ch === '.' && wasQuestionAdjacent) {
+                if (ternaryDepth > 0) ternaryDepth -= 1;
+                questionAdjacent = false;
+                lastSigChar = '.';
+                return;
+            }
+            if (ch === '?') {
+                if (wasQuestionAdjacent) {
+                    if (ternaryDepth > 0) ternaryDepth -= 1;
+                    resetNonValue('?');
+                } else {
+                    ternaryDepth += 1;
+                    resetNonValue('?');
+                    questionAdjacent = true;
+                }
+                return;
+            }
+            if (ch === ':') {
+                let colonIsExpr = false;
+                if (ternaryDepth > 0) {
+                    ternaryDepth -= 1;
+                    colonIsExpr = true;
+                } else if (braceStack.length > 0 && braceStack[braceStack.length - 1].isObject) {
+                    colonIsExpr = true;
+                }
+                if (pendingFnOrClassExpr && currentDepth() === pendingFnOrClassBaseDepth) {
+                    pendingFnOrClassExpr = null;
+                }
+                resetNonValue(':');
+                lastColonWasExpr = colonIsExpr;
+                return;
+            }
             if (ch === '(') {
                 const isControl =
                     !lastWordWasProp &&
                     (JS_CONTROL_PAREN_KEYWORDS.has(lastWord) ||
                         (lastWord === 'await' && prevWord === 'for'));
-                parenStack.push(isControl);
+                parenStack.push({ isControl, savedTernary: ternaryDepth });
+                ternaryDepth = 0;
                 resetNonValue('(');
                 return;
             }
             if (ch === ')') {
-                const isControl = parenStack.length > 0 ? parenStack.pop() : false;
+                const popped = parenStack.length > 0 ? parenStack.pop() : null;
+                ternaryDepth = popped ? popped.savedTernary : 0;
                 resetNonValue(')');
-                lastCloseWasControlParen = isControl;
+                lastCloseWasControlParen = popped ? popped.isControl : false;
+                return;
+            }
+            if (ch === '[') {
+                bracketTernaryStack.push(ternaryDepth);
+                ternaryDepth = 0;
+                resetNonValue('[');
+                return;
+            }
+            if (ch === ']') {
+                ternaryDepth = bracketTernaryStack.length > 0 ? bracketTernaryStack.pop() : 0;
+                resetNonValue(']');
                 return;
             }
             if (ch === '{') {
-                const isExprBrace =
-                    !lastWasArrow &&
-                    ('(,[=?:!&|+-*~^%<>'.includes(lastSigChar) ||
-                        (/[a-zA-Z_$]/.test(lastSigChar) &&
-                            !lastWordWasProp &&
-                            JS_REGEX_PREFIX_KEYWORDS.has(lastWord)));
-                braceStack.push(!isExprBrace);
+                let isBlock;
+                let isObject = false;
+                if (pendingFnOrClassExpr && currentDepth() === pendingFnOrClassBaseDepth) {
+                    isBlock = false;
+                    pendingFnOrClassExpr = null;
+                } else {
+                    const isExprBrace =
+                        !lastWasArrow &&
+                        !lastWasUpdateOp &&
+                        lastSigChar !== '' &&
+                        (lastSigChar === ':'
+                            ? lastColonWasExpr
+                            : '(,[=?&|+-*~^%<>!'.includes(lastSigChar) ||
+                              (/[a-zA-Z_$]/.test(lastSigChar) &&
+                                  !lastWordWasProp &&
+                                  JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)));
+                    isBlock = !isExprBrace;
+                    isObject = isExprBrace;
+                }
+                braceStack.push({ isBlock, isObject, savedTernary: ternaryDepth });
+                ternaryDepth = 0;
                 resetNonValue('{');
                 return;
             }
             if (ch === '}') {
-                const isBlock = braceStack.length > 0 ? braceStack.pop() : true;
+                const popped = braceStack.length > 0 ? braceStack.pop() : null;
+                ternaryDepth = popped ? popped.savedTernary : 0;
                 resetNonValue('}');
-                lastCloseWasBlockBrace = isBlock;
+                lastCloseWasBlockBrace = popped ? popped.isBlock : true;
                 return;
+            }
+            if (
+                pendingFnOrClassExpr &&
+                currentDepth() === pendingFnOrClassBaseDepth &&
+                (ch === ';' || ch === ',')
+            ) {
+                pendingFnOrClassExpr = null;
             }
             resetNonValue(ch);
         }
