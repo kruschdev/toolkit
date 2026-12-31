@@ -384,6 +384,12 @@ export async function chat(systemPrompt, userMessage, config, options = {}) {
         ? config.analysisModel
         : config.model;
 
+    if (isClassificationOnlyModel(resolvedModel)) {
+        throw new Error(
+            `${provider || 'llm'}: model "${String(resolvedModel || '').trim()}" is classification-only (/v1/systemone) and cannot be dispatched to generative chat`
+        );
+    }
+
     // Resolve model: analysis model override or default
     const resolvedConfig = {
         ...config,
@@ -622,16 +628,95 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
     const hasDeclaredTools = hasNonEmptyGeminiTools(resolvedTools);
     const resolvedToolConfig = resolveGeminiToolConfig(config, options);
 
+    const contents = [];
+    if (Array.isArray(config.messages)) {
+        const toolCallNamesById = new Map();
+        for (const m of config.messages) {
+            if (!m || m.role === 'system') continue;
+            if (m.role === 'assistant') {
+                const parts = [];
+                if (typeof m.content === 'string' && m.content.length > 0) {
+                    parts.push({ text: m.content });
+                }
+                if (Array.isArray(m.tool_calls)) {
+                    for (const tc of m.tool_calls) {
+                        const fnName = tc?.function?.name ?? tc?.name;
+                        if (typeof fnName !== 'string' || !fnName.trim()) continue;
+                        if (tc?.id != null && tc.id !== '') {
+                            toolCallNamesById.set(String(tc.id), fnName);
+                        }
+                        let parsedArgs = {};
+                        const rawArgs = tc?.function?.arguments ?? tc?.args;
+                        if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                            try {
+                                const parsed = JSON.parse(rawArgs);
+                                parsedArgs = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                                    ? parsed
+                                    : { value: parsed };
+                            } catch {
+                                parsedArgs = {};
+                            }
+                        } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+                            parsedArgs = rawArgs;
+                        }
+                        parts.push({
+                            functionCall: {
+                                name: fnName,
+                                args: parsedArgs
+                            }
+                        });
+                    }
+                }
+                if (parts.length === 0) {
+                    parts.push({ text: typeof m.content === 'string' ? m.content : '' });
+                }
+                contents.push({ role: 'model', parts });
+            } else if (m.role === 'tool') {
+                const mappedName = m.tool_call_id != null ? toolCallNamesById.get(String(m.tool_call_id)) : undefined;
+                const fnName = (typeof m.name === 'string' && m.name.trim()) ? m.name.trim() : (mappedName || 'tool');
+                let responseObj;
+                if (m.content && typeof m.content === 'object' && !Array.isArray(m.content)) {
+                    responseObj = m.content;
+                } else if (typeof m.content === 'string') {
+                    try {
+                        const parsed = JSON.parse(m.content);
+                        responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                            ? parsed
+                            : { result: parsed };
+                    } catch {
+                        responseObj = { result: m.content };
+                    }
+                } else {
+                    responseObj = { result: m.content ?? null };
+                }
+                const fnPart = {
+                    functionResponse: {
+                        name: fnName,
+                        response: responseObj
+                    }
+                };
+                const prev = contents[contents.length - 1];
+                if (prev && prev.role === 'user' && Array.isArray(prev.parts) && prev.parts.every((p) => p && p.functionResponse)) {
+                    prev.parts.push(fnPart);
+                } else {
+                    contents.push({ role: 'user', parts: [fnPart] });
+                }
+            } else {
+                contents.push({
+                    role: 'user',
+                    parts: [{ text: typeof m.content === 'string' ? m.content : String(m.content ?? '') }]
+                });
+            }
+        }
+    } else {
+        contents.push({ role: 'user', parts: [{ text: userMessage }] });
+    }
+
     return {
         system_instruction: config.messages
             ? { parts: [{ text: config.messages.find(m => m.role === 'system')?.content || systemPrompt || '' }] }
             : { parts: [{ text: systemPrompt }] },
-        contents: config.messages
-            ? config.messages.filter(m => m.role !== 'system').map(m => ({
-                role: m.role === 'assistant' ? 'model' : 'user',
-                parts: [{ text: m.content }]
-            }))
-            : [{ role: 'user', parts: [{ text: userMessage }] }],
+        contents,
         generationConfig,
         ...(hasDeclaredTools ? { tools: resolvedTools } : {}),
         ...(resolvedToolConfig ? { toolConfig: resolvedToolConfig } : {}),
@@ -695,7 +780,34 @@ function buildRequestSignal(timeoutMs, externalSignal) {
     return externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
 }
 
+function extractGeminiToolCalls(parts = []) {
+    if (!Array.isArray(parts)) return [];
+    const calls = [];
+    for (const part of parts) {
+        const fc = part?.functionCall;
+        if (fc && typeof fc === 'object' && typeof fc.name === 'string' && fc.name.trim()) {
+            const argsObj = fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args)
+                ? fc.args
+                : {};
+            calls.push({
+                id: fc.id != null && String(fc.id) !== '' ? String(fc.id) : `call_gemini_${calls.length + 1}`,
+                type: 'function',
+                function: {
+                    name: fc.name,
+                    arguments: JSON.stringify(argsObj)
+                }
+            });
+        }
+    }
+    return calls;
+}
+
 async function chatGemini(systemPrompt, userMessage, config, options = {}) {
+    if (isClassificationOnlyModel(config.model)) {
+        throw new Error(
+            `Gemini: model "${String(config.model || '').trim()}" is classification-only (/v1/systemone) and cannot be dispatched to generative chat`
+        );
+    }
     const apiKey = config.apiKey;
     const gemini4 = isGemini4Model(config.model);
     // Gemini 4 Argon developer guide recommends 20-minute (1,200,000ms) HTTP read timeouts per hop
@@ -768,12 +880,14 @@ async function chatGemini(systemPrompt, userMessage, config, options = {}) {
     }
 
     const text = extractGeminiTextParts(allParts);
-    if (!text && lastCandidate?.finishReason !== 'CONTINUATION') {
+    const toolCalls = extractGeminiToolCalls(allParts);
+    if (!text && toolCalls.length === 0 && lastCandidate?.finishReason !== 'CONTINUATION') {
         console.error(`\n[LLM DEBUG] Gemini returned empty response. Raw payload:`, JSON.stringify(lastData, null, 2));
     }
 
     return {
         text: text.trim(),
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
         finishReason: lastCandidate?.finishReason || null,
         continuationToken: token || null,
         hops,

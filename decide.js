@@ -991,12 +991,18 @@ export function createSystem1Decider(defaultConfig = {}) {
     const maxCacheSize = Number.isInteger(rawMax) && rawMax >= 0 ? rawMax : 256;
     const cache = new Map();
 
-    function makeKey(merged) {
-        const resolvedChoices = Array.isArray(merged.choices) && merged.choices.length >= 2
-            ? merged.choices.map(String)
-            : (Array.isArray(defaultConfig.choices) && defaultConfig.choices.length >= 2
-                ? defaultConfig.choices.map(String)
-                : ['YES', 'NO']);
+    function resolveEffectiveChoices(rawChoices) {
+        if (rawChoices !== undefined) {
+            return Array.isArray(rawChoices) && rawChoices.length >= 2
+                ? rawChoices.map(String)
+                : ['YES', 'NO'];
+        }
+        return Array.isArray(defaultConfig.choices) && defaultConfig.choices.length >= 2
+            ? defaultConfig.choices.map(String)
+            : ['YES', 'NO'];
+    }
+
+    function makeKey(merged, resolvedChoices) {
         const raw = safeSerializeState({
             state: merged.state,
             question: merged.question,
@@ -1010,8 +1016,13 @@ export function createSystem1Decider(defaultConfig = {}) {
 
     return {
         async decide(params = {}) {
-            const merged = { ...omitUndefined(defaultConfig), ...omitUndefined(params) };
-            const key = makeKey(merged);
+            const effectiveChoices = resolveEffectiveChoices(params.choices);
+            const merged = {
+                ...omitUndefined(defaultConfig),
+                ...omitUndefined(params),
+                choices: effectiveChoices
+            };
+            const key = makeKey(merged, effectiveChoices);
             if (maxCacheSize > 0 && cache.has(key)) {
                 const hit = cache.get(key);
                 cache.delete(key);

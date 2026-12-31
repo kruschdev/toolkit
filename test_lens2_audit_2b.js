@@ -707,3 +707,187 @@ test('hydradb.js: waitForIndexing propagates remaining deadline budget and does 
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 1000, `Expected timeout close to 80ms, took ${elapsed}ms`);
 });
+
+// ── R02 Lens 2 Regressions (llm.js, decide.js, cascade.js) ───────────────────
+
+test('R02 llm.js: isClassificationOnlyModel blocks direct Gemini dispatch and analysisModel override before fetch', async () => {
+    let fetchCalls = 0;
+    const fetchImpl = async () => {
+        fetchCalls += 1;
+        throw new Error('fetch should not be called');
+    };
+
+    await assert.rejects(
+        () => chat(
+            'sys',
+            'hi',
+            { provider: 'gemini', model: 'vllm-d3:q4_k_m', apiKey: 'test-key' },
+            { bypassCascade: true, fetchImpl }
+        ),
+        /classification-only/i
+    );
+
+    await assert.rejects(
+        () => chat(
+            'sys',
+            'hi',
+            { provider: 'gemini', model: 'gemini-4-argon', analysisModel: 'vllm-d3:q4_k_m', apiKey: 'test-key' },
+            { useAnalysisModel: true, bypassCascade: true, fetchImpl }
+        ),
+        /classification-only/i
+    );
+
+    assert.equal(fetchCalls, 0);
+});
+
+test('R02 llm.js: chatGemini translates tool_calls/tool messages and extracts returned functionCall parts', async () => {
+    let capturedPayload = null;
+    const fetchImpl = async (_url, init) => {
+        capturedPayload = JSON.parse(init.body);
+        return makeJsonResponse({
+            candidates: [{
+                content: {
+                    role: 'model',
+                    parts: [{ functionCall: { id: 'fc-9', name: 'lookup_weather', args: { city: 'Austin' } } }]
+                },
+                finishReason: 'STOP'
+            }],
+            usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 8, totalTokenCount: 20 }
+        });
+    };
+
+    const messages = [
+        { role: 'system', content: 'Be helpful' },
+        { role: 'user', content: 'Weather in Austin and Denver?' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { id: 'c1', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Austin"}' } },
+                { id: 'c2', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Denver"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'c1', content: '{"temp":85}' },
+        { role: 'tool', tool_call_id: 'c2', content: 'cold and snowy' }
+    ];
+
+    const res = await chat(
+        'Be helpful',
+        '',
+        { provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'k', messages, tools: [{ functionDeclarations: [{ name: 'lookup_weather' }] }] },
+        { bypassCascade: true, returnFullResponse: true, fetchImpl }
+    );
+
+    assert.deepEqual(capturedPayload.contents[1], {
+        role: 'model',
+        parts: [
+            { functionCall: { name: 'lookup_weather', args: { city: 'Austin' } } },
+            { functionCall: { name: 'lookup_weather', args: { city: 'Denver' } } }
+        ]
+    });
+    assert.deepEqual(capturedPayload.contents[2], {
+        role: 'user',
+        parts: [
+            { functionResponse: { name: 'lookup_weather', response: { temp: 85 } } },
+            { functionResponse: { name: 'lookup_weather', response: { result: 'cold and snowy' } } }
+        ]
+    });
+    assert.equal(res.text, '');
+    assert.deepEqual(res.tool_calls, [
+        {
+            id: 'fc-9',
+            type: 'function',
+            function: { name: 'lookup_weather', arguments: '{"city":"Austin"}' }
+        }
+    ]);
+});
+
+test('R02 decide.js: createSystem1Decider resolves choices: [] to YES/NO without poisoning defaultConfig.choices cache key', async () => {
+    const requestedChoices = [];
+    const fetchImpl = async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const keys = Object.keys(body.questions.decision.criteria);
+        requestedChoices.push(keys);
+        const answer = keys[0];
+        return makeJsonResponse({
+            answers: {
+                decision: {
+                    choice: answer,
+                    probabilities: Object.fromEntries(keys.map((k, idx) => [k, idx === 0 ? 0.9 : 0.1]))
+                }
+            }
+        });
+    };
+
+    const decider = createSystem1Decider({
+        provider: 'systemone',
+        endpoint: 'http://127.0.0.1:18080/v1/systemone',
+        choices: ['APPROVE', 'REJECT'],
+        fetchImpl
+    });
+
+    const emptyOverride = await decider.decide({ state: 's', question: 'q?', choices: [] });
+    assert.equal(emptyOverride.choice, 'YES');
+
+    const defaultCall = await decider.decide({ state: 's', question: 'q?' });
+    assert.equal(defaultCall.choice, 'APPROVE');
+    assert.equal(defaultCall.cached, false);
+    assert.deepEqual(requestedChoices, [['YES', 'NO'], ['APPROVE', 'REJECT']]);
+});
+
+test('R02 cascade.js: rejects stale recordFailure after recovery while preserving concurrent same-gen CLOSED failures', () => {
+    let now = 1000;
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 2,
+        cooldownMs: 500,
+        nowFn: () => now
+    });
+
+    // Two concurrent requests in same CLOSED generation (0) both fail -> circuit opens
+    const a1 = breaker.canAttempt('t1');
+    const a2 = breaker.canAttempt('t1');
+    assert.equal(a1.generation, 0);
+    assert.equal(a2.generation, 0);
+    breaker.recordFailure('t1', 'err1', a1.generation);
+    assert.equal(breaker.getState('t1').state, 'CLOSED');
+    assert.equal(breaker.getState('t1').failures, 1);
+    breaker.recordFailure('t1', 'err2', a2.generation);
+    assert.equal(breaker.getState('t1').state, 'OPEN');
+
+    // Cooldown elapses -> probe -> recovery to new CLOSED generation
+    now += 600;
+    const probe = breaker.canAttempt('t1');
+    assert.equal(probe.state, 'HALF_OPEN');
+    breaker.recordSuccess('t1', probe.generation);
+    assert.equal(breaker.getState('t1').state, 'CLOSED');
+    assert.equal(breaker.getState('t1').failures, 0);
+
+    // Stale failure from old generation 0 must be ignored against recovered CLOSED generation
+    const afterStale = breaker.recordFailure('t1', 'late-old-gen', a1.generation);
+    assert.equal(afterStale.state, 'CLOSED');
+    assert.equal(afterStale.failures, 0);
+});
+
+test('R02 cascade.js: never exceeds maxTiers when every existing entry has halfOpenInFlight=true', () => {
+    let now = 1000;
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 1,
+        cooldownMs: 100,
+        maxTiers: 2,
+        nowFn: () => now
+    });
+
+    breaker.recordFailure('t1', 'down');
+    breaker.recordFailure('t2', 'down');
+    now += 200;
+    assert.equal(breaker.canAttempt('t1').probe, true);
+    assert.equal(breaker.canAttempt('t2').probe, true);
+    assert.equal(breaker.size(), 2);
+
+    // Both existing entries are HALF_OPEN in-flight -> inserting t3 must NOT exceed maxTiers
+    breaker.recordFailure('t3', 'down');
+    breaker.recordSuccess('t3');
+    assert.equal(breaker.size(), 2);
+    assert.equal(breaker.getState('t1').halfOpenInFlight, true);
+    assert.equal(breaker.getState('t2').halfOpenInFlight, true);
+});

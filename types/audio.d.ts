@@ -62,6 +62,7 @@ export interface SynthesizeSpeechAudioOptions {
     responseFormat?: TtsResponseFormat | (string & {});
     speed?: number;
     apiKey?: string;
+    allowOctetStream?: boolean;
     maxTextChars?: number;
     maxResponseBytes?: number;
     timeoutMs?: number;

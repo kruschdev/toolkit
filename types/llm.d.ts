@@ -129,6 +129,13 @@ export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
+    options: ChatOptions & { returnFullResponse: true }
+): Promise<ChatFullResponse & { parsed: TResult }>;
+
+export declare function chatJson<TResult = Record<string, any>>(
+    systemPrompt: string,
+    userMessage: string,
+    config: LLMConfig,
     options?: ChatOptions
 ): Promise<TResult>;
 

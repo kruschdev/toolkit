@@ -297,7 +297,7 @@ export function createTierCircuitBreaker(options = {}) {
     let nextGeneration = 0;
 
     const ensureCapacityForKey = (key) => {
-        if (states.has(key)) return;
+        if (states.has(key)) return true;
         while (states.size >= safeMaxTiers) {
             let victimKey;
             for (const [existingKey, existingVal] of states.entries()) {
@@ -318,9 +318,10 @@ export function createTierCircuitBreaker(options = {}) {
             if (victimKey !== undefined) {
                 states.delete(victimKey);
             } else {
-                break;
+                return false;
             }
         }
+        return true;
     };
 
     const getState = (tierId) => {
@@ -463,7 +464,9 @@ export function createTierCircuitBreaker(options = {}) {
                 return getState(key);
             }
         }
-        ensureCapacityForKey(key);
+        if (!ensureCapacityForKey(key)) {
+            return getState(key);
+        }
         states.set(key, {
             state: 'CLOSED',
             failures: 0,
@@ -479,13 +482,18 @@ export function createTierCircuitBreaker(options = {}) {
         const key = normalizeTierKey(tierId);
         if (!key) return getState('');
         const existing = states.get(key);
-        if (expectedGeneration !== undefined && existing && existing.generation !== expectedGeneration) {
-            // Ignore stale failures against a newer OPEN or HALF_OPEN probe generation
-            if (existing.state === 'HALF_OPEN' || existing.state === 'OPEN') {
+        if (expectedGeneration !== undefined) {
+            if (existing && existing.generation !== expectedGeneration) {
+                // Ignore stale failures from any older circuit generation (including after recovery to CLOSED)
+                return getState(key);
+            }
+            if (!existing && expectedGeneration !== 0) {
                 return getState(key);
             }
         }
-        ensureCapacityForKey(key);
+        if (!ensureCapacityForKey(key)) {
+            return getState(key);
+        }
 
         const base = existing || {
             state: 'CLOSED',

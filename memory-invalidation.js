@@ -28,36 +28,37 @@ export function filterActiveMemories(memories = [], options = {}) {
     const strictLineage = options.strictLineage !== false;
     const dedupByEntity = !!options.dedupByEntity;
 
-    const normId = (id) => (id !== null && id !== undefined ? String(id) : null);
+    const normId = (id) => {
+        if (id === null || id === undefined) return null;
+        const s = String(id);
+        return s === '' ? null : s;
+    };
 
     // 1. Identify all IDs that have been explicitly superseded or invalidated
     const supersededIds = new Set();
     const invalidatedIds = new Set();
 
     for (const mem of memories) {
-        if (mem.supersedesId != null) {
-            supersededIds.add(normId(mem.supersedesId));
-        }
-        if (mem.supersedes_id != null) {
-            supersededIds.add(normId(mem.supersedes_id));
-        }
+        const memId = normId(mem.id);
+        const addSupersededRef = (rawRef) => {
+            const ref = normId(rawRef);
+            if (ref !== null && ref !== memId) {
+                supersededIds.add(ref);
+            }
+        };
+        addSupersededRef(mem.supersedesId);
+        addSupersededRef(mem.supersedes_id);
         if (Array.isArray(mem.supersedesIds)) {
-            mem.supersedesIds.forEach(id => {
-                const n = normId(id);
-                if (n !== null) supersededIds.add(n);
-            });
+            mem.supersedesIds.forEach(addSupersededRef);
         }
         if (Array.isArray(mem.supersedes_ids)) {
-            mem.supersedes_ids.forEach(id => {
-                const n = normId(id);
-                if (n !== null) supersededIds.add(n);
-            });
+            mem.supersedes_ids.forEach(addSupersededRef);
         }
-        if (mem.status === 'SUPERSEDED') {
-            supersededIds.add(normId(mem.id));
+        if (mem.status === 'SUPERSEDED' && memId !== null) {
+            supersededIds.add(memId);
         }
-        if (mem.status === 'INVALIDATED') {
-            invalidatedIds.add(normId(mem.id));
+        if (mem.status === 'INVALIDATED' && memId !== null) {
+            invalidatedIds.add(memId);
         }
     }
 
@@ -79,8 +80,10 @@ export function filterActiveMemories(memories = [], options = {}) {
             if (!existing) {
                 entityMap.set(key, mem);
             } else {
-                const existingTime = new Date(existing.timestamp || existing.created_at || 0).getTime();
-                const memTime = new Date(mem.timestamp || mem.created_at || 0).getTime();
+                const parsedExisting = new Date(existing.timestamp || existing.created_at || 0).getTime();
+                const parsedMem = new Date(mem.timestamp || mem.created_at || 0).getTime();
+                const existingTime = Number.isFinite(parsedExisting) ? parsedExisting : 0;
+                const memTime = Number.isFinite(parsedMem) ? parsedMem : 0;
                 if (memTime > existingTime) {
                     entityMap.set(key, mem);
                 }
@@ -170,15 +173,33 @@ export function buildMemoryLineage(memories = [], memoryId) {
 export class MemoryInvalidationEngine {
     constructor(initialMemories = []) {
         this.memories = new Map();
+        const normalizeRef = (ref, selfId) => {
+            if (ref === null || ref === undefined || ref === '') return null;
+            const s = String(ref);
+            return s === selfId ? null : s;
+        };
+        const normalizeRefList = (list, selfId) => {
+            if (!Array.isArray(list)) return undefined;
+            return list
+                .map((ref) => normalizeRef(ref, selfId))
+                .filter((ref) => ref !== null);
+        };
         for (const mem of initialMemories) {
             const id = String(mem.id !== undefined && mem.id !== null && mem.id !== ''
                 ? mem.id
                 : `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
-            const timestamp = mem.timestamp || mem.created_at || new Date().toISOString();
-            const rawSupersedesId = mem.supersedesId !== null && mem.supersedesId !== undefined && mem.supersedesId !== ''
-                ? String(mem.supersedesId)
-                : null;
-            this.memories.set(id, {
+            const hasTimestamp = mem.timestamp !== undefined && mem.timestamp !== null && mem.timestamp !== '';
+            const hasCreatedAt = mem.created_at !== undefined && mem.created_at !== null && mem.created_at !== '';
+            const timestamp = hasTimestamp ? mem.timestamp : (hasCreatedAt ? mem.created_at : null);
+            const created_at = hasCreatedAt ? mem.created_at : (hasTimestamp ? mem.timestamp : null);
+
+            const normSupersedesId = normalizeRef(mem.supersedesId, id);
+            const normSupersedesSnake = normalizeRef(mem.supersedes_id, id);
+            const normSupersedesIds = normalizeRefList(mem.supersedesIds, id);
+            const normSupersedesIdsSnake = normalizeRefList(mem.supersedes_ids, id);
+            const effectiveSupersedesId = normSupersedesId ?? normSupersedesSnake ?? null;
+
+            const normalizedEntry = {
                 entity: null,
                 key: null,
                 content: "",
@@ -190,10 +211,20 @@ export class MemoryInvalidationEngine {
                 ...mem,
                 id,
                 tags: Array.isArray(mem.tags) ? mem.tags : [],
-                supersedesId: rawSupersedesId === id ? null : rawSupersedesId,
+                supersedesId: effectiveSupersedesId,
                 timestamp,
-                created_at: mem.created_at || timestamp
-            });
+                created_at
+            };
+            if (Object.prototype.hasOwnProperty.call(mem, 'supersedes_id')) {
+                normalizedEntry.supersedes_id = normSupersedesSnake;
+            }
+            if (normSupersedesIds !== undefined) {
+                normalizedEntry.supersedesIds = normSupersedesIds;
+            }
+            if (normSupersedesIdsSnake !== undefined) {
+                normalizedEntry.supersedes_ids = normSupersedesIdsSnake;
+            }
+            this.memories.set(id, normalizedEntry);
         }
     }
 

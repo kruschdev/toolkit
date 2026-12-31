@@ -1302,6 +1302,93 @@ export function createRawRagIndex(options = {}) {
     const sidecarRecords = [];
     const mutationLog = [];
     const erasedTurnIds = new Set();
+    const knownTurnIds = new Set();
+    let nextAutoTurnSeq = 0;
+    let mutationChain = Promise.resolve();
+
+    function runSerializedMutation(fn) {
+        const task = mutationChain.then(fn, fn);
+        mutationChain = task.catch(() => {});
+        return task;
+    }
+
+    function allocateAutoTurnId(batchIds) {
+        while (true) {
+            const seq = nextAutoTurnSeq;
+            nextAutoTurnSeq += 1;
+            const candidate = `turn_${seq}`;
+            if (!knownTurnIds.has(candidate) && !erasedTurnIds.has(candidate) && !batchIds.has(candidate)) {
+                return { turnId: candidate, displayNum: seq + 1 };
+            }
+        }
+    }
+
+    async function addTurnsUnlocked(newTurns = []) {
+        if (!Array.isArray(newTurns) || newTurns.length === 0) {
+            return { addedTurns: 0, totalTurns: rawTurns.length, totalWindows: windows.length, llmIngestionCalls: 0 };
+        }
+        const batchIds = new Set();
+        const normalizedNewTurns = new Array(newTurns.length);
+        for (let i = 0; i < newTurns.length; i++) {
+            const rawTurn = newTurns[i];
+            if (typeof rawTurn === 'string') {
+                const { turnId, displayNum } = allocateAutoTurnId(batchIds);
+                batchIds.add(turnId);
+                normalizedNewTurns[i] = {
+                    turnId,
+                    date: 'unknown',
+                    speaker: `Turn ${displayNum}`,
+                    content: rawTurn
+                };
+            } else if (rawTurn && typeof rawTurn === 'object') {
+                const explicitId = rawTurn.turnId ?? rawTurn.id;
+                if (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') {
+                    const turnId = String(explicitId);
+                    batchIds.add(turnId);
+                    normalizedNewTurns[i] = { ...rawTurn, turnId };
+                } else {
+                    const { turnId } = allocateAutoTurnId(batchIds);
+                    batchIds.add(turnId);
+                    normalizedNewTurns[i] = { ...rawTurn, turnId };
+                }
+            } else {
+                const { turnId } = allocateAutoTurnId(batchIds);
+                batchIds.add(turnId);
+                normalizedNewTurns[i] = { turnId, content: '' };
+            }
+        }
+
+        const stagedRawTurns = rawTurns.slice();
+        for (let i = 0; i < normalizedNewTurns.length; i++) {
+            stagedRawTurns.push(normalizedNewTurns[i]);
+        }
+        const chunked = chunkConversationWindows(stagedRawTurns, {
+            windowTokens: config.windowTokens,
+            overlapTokens: config.overlapTokens,
+            isolatePhases: config.isolatePhases,
+            idPrefix: config.idPrefix
+        });
+        const newVectors = await computeMissingVectors(chunked.windows);
+
+        for (let i = 0; i < normalizedNewTurns.length; i++) {
+            rawTurns.push(normalizedNewTurns[i]);
+        }
+        for (const id of batchIds) {
+            knownTurnIds.add(id);
+        }
+        serializedTurns = chunked.serializedTurns;
+        windows = chunked.windows;
+        for (const [hash, vec] of newVectors) {
+            vectorByHash.set(hash, vec);
+        }
+
+        return {
+            addedTurns: newTurns.length,
+            totalTurns: rawTurns.length,
+            totalWindows: windows.length,
+            llmIngestionCalls: 0
+        };
+    }
 
     async function computeMissingVectors(targetWindows, knownVectors = vectorByHash) {
         const seenMissing = new Set();
@@ -1364,36 +1451,7 @@ export function createRawRagIndex(options = {}) {
          * @param {Array<object|string>} newTurns
          */
         async addTurns(newTurns = []) {
-            if (!Array.isArray(newTurns) || newTurns.length === 0) {
-                return { addedTurns: 0, totalTurns: rawTurns.length, totalWindows: windows.length, llmIngestionCalls: 0 };
-            }
-            const stagedRawTurns = rawTurns.slice();
-            for (let i = 0; i < newTurns.length; i++) {
-                stagedRawTurns.push(newTurns[i]);
-            }
-            const chunked = chunkConversationWindows(stagedRawTurns, {
-                windowTokens: config.windowTokens,
-                overlapTokens: config.overlapTokens,
-                isolatePhases: config.isolatePhases,
-                idPrefix: config.idPrefix
-            });
-            const newVectors = await computeMissingVectors(chunked.windows);
-
-            for (let i = 0; i < newTurns.length; i++) {
-                rawTurns.push(newTurns[i]);
-            }
-            serializedTurns = chunked.serializedTurns;
-            windows = chunked.windows;
-            for (const [hash, vec] of newVectors) {
-                vectorByHash.set(hash, vec);
-            }
-
-            return {
-                addedTurns: newTurns.length,
-                totalTurns: rawTurns.length,
-                totalWindows: windows.length,
-                llmIngestionCalls: 0
-            };
+            return runSerializedMutation(() => addTurnsUnlocked(newTurns));
         },
 
         /**
@@ -1404,73 +1462,105 @@ export function createRawRagIndex(options = {}) {
          * @param {object} [writeOptions={}]
          */
         async applyWriteProposal(proposal = {}, writeOptions = {}) {
-            const normalized = normalizeAppendOnlyWriteOp(proposal, sidecarRecords, writeOptions);
+            return runSerializedMutation(async () => {
+                const combinedTargets = [
+                    ...sidecarRecords,
+                    ...serializedTurns
+                        .filter((t) => !erasedTurnIds.has(t.turnId) && !sidecarRecords.some((r) => r.id === t.turnId))
+                        .map((t) => ({ id: t.turnId, text: t.content, deleted: false }))
+                ];
+                const normalized = normalizeAppendOnlyWriteOp(proposal, combinedTargets, writeOptions);
 
-            if (normalized.action === 'ADD') {
-                const recordId = String(proposal.newId ?? (proposal.action === 'ADD' && proposal.id ? proposal.id : `rec_${sidecarRecords.length + 1}`));
-                const entry = {
-                    id: recordId,
-                    text: normalized.text,
-                    supersedesId: normalized.supersedesId,
-                    date: proposal.date ?? 'unknown',
-                    speaker: proposal.speaker ?? 'MemoryNote',
-                    phase: proposal.phase ?? null
-                };
-                await this.addTurns([{
-                    turnId: recordId,
-                    date: entry.date,
-                    speaker: entry.speaker,
-                    content: normalized.supersedesId
-                        ? `[Supersedes ${normalized.supersedesId}] ${entry.text}`
-                        : entry.text,
-                    phase: entry.phase
-                }]);
-                sidecarRecords.push(entry);
-                mutationLog.push(normalized);
-            } else if (normalized.action === 'COMPLIANCE_TOMBSTONE' && normalized.targetId) {
-                mutationLog.push(normalized);
-                const target = sidecarRecords.find((r) => r.id === normalized.targetId);
-                if (target) target.deleted = true;
-                erasedTurnIds.add(normalized.targetId);
+                if (normalized.action === 'ADD') {
+                    const explicitCandidate = proposal.newId !== undefined && proposal.newId !== null && String(proposal.newId) !== ''
+                        ? proposal.newId
+                        : (proposal.action === 'ADD' && proposal.id !== undefined && proposal.id !== null && String(proposal.id) !== ''
+                            ? proposal.id
+                            : undefined);
+                    let recordId;
+                    const idExists = (candidateId) =>
+                        knownTurnIds.has(candidateId) ||
+                        erasedTurnIds.has(candidateId) ||
+                        serializedTurns.some((t) => t.turnId === candidateId) ||
+                        sidecarRecords.some((r) => r.id === candidateId);
 
-                for (let i = rawTurns.length - 1; i >= 0; i--) {
-                    const t = rawTurns[i];
-                    if (t && typeof t === 'object' && String(t.turnId ?? t.id ?? '') === normalized.targetId) {
-                        rawTurns.splice(i, 1);
-                    }
-                }
-                const chunked = chunkConversationWindows(rawTurns, {
-                    windowTokens: config.windowTokens,
-                    overlapTokens: config.overlapTokens,
-                    isolatePhases: config.isolatePhases,
-                    idPrefix: config.idPrefix
-                });
-                const liveWindows = chunked.windows.filter(
-                    (w) => !(w.turnIds || []).some((id) => erasedTurnIds.has(id))
-                );
-                const liveHashes = new Set(liveWindows.map((w) => w.contentHash));
-                for (const hash of Array.from(vectorByHash.keys())) {
-                    if (!liveHashes.has(hash)) {
-                        vectorByHash.delete(hash);
-                    }
-                }
-                serializedTurns = chunked.serializedTurns;
-                windows = liveWindows;
-                if (liveWindows.length > 0) {
-                    try {
-                        const newVectors = await computeMissingVectors(liveWindows);
-                        for (const [hash, vec] of newVectors) {
-                            vectorByHash.set(hash, vec);
+                    if (explicitCandidate !== undefined) {
+                        recordId = String(explicitCandidate);
+                        if (idExists(recordId)) {
+                            throw new Error(`Sidecar ADD turnId collision: "${recordId}" already exists`);
                         }
-                    } catch {
-                        // Keep erased data purged even if re-embedding newly merged windows fails
+                    } else {
+                        let seq = sidecarRecords.length + 1;
+                        while (idExists(`rec_${seq}`)) {
+                            seq += 1;
+                        }
+                        recordId = `rec_${seq}`;
                     }
-                }
-            } else {
-                mutationLog.push(normalized);
-            }
 
-            return normalized;
+                    const entry = {
+                        id: recordId,
+                        text: normalized.text,
+                        supersedesId: normalized.supersedesId,
+                        date: proposal.date ?? 'unknown',
+                        speaker: proposal.speaker ?? 'MemoryNote',
+                        phase: proposal.phase ?? null
+                    };
+                    await addTurnsUnlocked([{
+                        turnId: recordId,
+                        date: entry.date,
+                        speaker: entry.speaker,
+                        content: normalized.supersedesId
+                            ? `[Supersedes ${normalized.supersedesId}] ${entry.text}`
+                            : entry.text,
+                        phase: entry.phase
+                    }]);
+                    sidecarRecords.push(entry);
+                    mutationLog.push(normalized);
+                } else if (normalized.action === 'COMPLIANCE_TOMBSTONE' && normalized.targetId) {
+                    mutationLog.push(normalized);
+                    const target = sidecarRecords.find((r) => r.id === normalized.targetId);
+                    if (target) target.deleted = true;
+                    erasedTurnIds.add(normalized.targetId);
+
+                    for (let i = rawTurns.length - 1; i >= 0; i--) {
+                        const t = rawTurns[i];
+                        if (t && typeof t === 'object' && String(t.turnId ?? t.id ?? '') === normalized.targetId) {
+                            rawTurns.splice(i, 1);
+                        }
+                    }
+                    const chunked = chunkConversationWindows(rawTurns, {
+                        windowTokens: config.windowTokens,
+                        overlapTokens: config.overlapTokens,
+                        isolatePhases: config.isolatePhases,
+                        idPrefix: config.idPrefix
+                    });
+                    const liveWindows = chunked.windows.filter(
+                        (w) => !(w.turnIds || []).some((id) => erasedTurnIds.has(id))
+                    );
+                    const liveHashes = new Set(liveWindows.map((w) => w.contentHash));
+                    for (const hash of Array.from(vectorByHash.keys())) {
+                        if (!liveHashes.has(hash)) {
+                            vectorByHash.delete(hash);
+                        }
+                    }
+                    serializedTurns = chunked.serializedTurns;
+                    windows = liveWindows;
+                    if (liveWindows.length > 0) {
+                        try {
+                            const newVectors = await computeMissingVectors(liveWindows);
+                            for (const [hash, vec] of newVectors) {
+                                vectorByHash.set(hash, vec);
+                            }
+                        } catch {
+                            // Keep erased data purged even if re-embedding newly merged windows fails
+                        }
+                    }
+                } else {
+                    mutationLog.push(normalized);
+                }
+
+                return normalized;
+            });
         },
 
         /**
@@ -1482,7 +1572,12 @@ export function createRawRagIndex(options = {}) {
          */
         async retrieve(query, retrieveOptions = {}) {
             const cleanQuery = String(query || '').trim();
-            if (!cleanQuery || windows.length === 0) {
+            const snapshotSerializedTurns = serializedTurns;
+            const snapshotWindows = windows;
+            const snapshotErasedTurnIds = new Set(erasedTurnIds);
+            const snapshotVectorByHash = new Map(vectorByHash);
+
+            if (!cleanQuery || snapshotWindows.length === 0) {
                 return {
                     query: cleanQuery,
                     contextText: '',
@@ -1503,48 +1598,89 @@ export function createRawRagIndex(options = {}) {
 
             const isTurnVisible = (turn) => {
                 if (!turn) return false;
-                if (erasedTurnIds.has(turn.turnId)) return false;
+                if (snapshotErasedTurnIds.has(turn.turnId)) return false;
                 if (maxPhase !== null && turn.phase !== null && turn.phase > maxPhase) return false;
                 if (maxTimestamp !== null && turn.timestamp !== null && turn.timestamp > maxTimestamp) return false;
                 return true;
+            };
+
+            let cachedTurnOffsets = null;
+            let cachedTurnTokens = null;
+            const ensureTurnTokenSpans = () => {
+                if (cachedTurnOffsets) return;
+                cachedTurnOffsets = new Array(snapshotSerializedTurns.length);
+                cachedTurnTokens = new Array(snapshotSerializedTurns.length);
+                let cursor = 0;
+                for (let i = 0; i < snapshotSerializedTurns.length; i++) {
+                    const toks = tokenizeWithOffsets(snapshotSerializedTurns[i]?.serialized || '');
+                    cachedTurnOffsets[i] = cursor;
+                    cachedTurnTokens[i] = toks;
+                    cursor += toks.length;
+                }
             };
 
             const visibleWindows = [];
             const boundaryWindows = [];
             const seenBoundaryHashes = new Set();
 
-            for (const win of windows) {
+            for (const win of snapshotWindows) {
                 const phaseBlocked = maxPhase !== null && win.maxPhase !== null && win.maxPhase > maxPhase;
                 const tsBlocked = maxTimestamp !== null && win.maxTimestamp !== null && win.maxTimestamp > maxTimestamp;
-                const erasedBlocked = erasedTurnIds.size > 0 && (win.turnIds || []).some((id) => erasedTurnIds.has(id));
+                const erasedBlocked = snapshotErasedTurnIds.size > 0 && (win.turnIds || []).some((id) => snapshotErasedTurnIds.has(id));
 
                 if (!phaseBlocked && !tsBlocked && !erasedBlocked) {
                     visibleWindows.push(win);
                     continue;
                 }
 
-                const eligibleTurnIndices = (win.turnIndices || []).filter((tIdx) => isTurnVisible(serializedTurns[tIdx]));
+                const eligibleTurnIndices = (win.turnIndices || []).filter((tIdx) => isTurnVisible(snapshotSerializedTurns[tIdx]));
                 if (eligibleTurnIndices.length === 0) continue;
 
-                const eligibleTurns = eligibleTurnIndices.map((tIdx) => serializedTurns[tIdx]);
-                const boundaryText = eligibleTurns.map((t) => t.serialized).join('\n');
+                ensureTurnTokenSpans();
+                const clippedPieces = [];
+                const clippedTurnIndices = [];
+                const clippedTurns = [];
+                let minClippedStart = null;
+                let boundaryTokenCount = 0;
+
+                for (const tIdx of eligibleTurnIndices) {
+                    const turn = snapshotSerializedTurns[tIdx];
+                    const toks = cachedTurnTokens[tIdx];
+                    const turnStart = cachedTurnOffsets[tIdx];
+                    if (!turn || !toks || toks.length === 0) continue;
+                    const clipStart = Math.max(win.startToken, turnStart) - turnStart;
+                    const clipEnd = Math.min(win.endToken, turnStart + toks.length) - turnStart;
+                    if (clipEnd <= clipStart) continue;
+                    clippedPieces.push(turn.serialized.slice(toks[clipStart].start, toks[clipEnd - 1].end));
+                    clippedTurnIndices.push(tIdx);
+                    clippedTurns.push(turn);
+                    const globalClipStart = turnStart + clipStart;
+                    if (minClippedStart === null || globalClipStart < minClippedStart) {
+                        minClippedStart = globalClipStart;
+                    }
+                    boundaryTokenCount += clipEnd - clipStart;
+                }
+
+                if (clippedPieces.length === 0) continue;
+
+                const boundaryText = clippedPieces.join('\n');
                 const boundaryHash = crypto.createHash('sha256').update(boundaryText).digest('hex');
                 if (seenBoundaryHashes.has(boundaryHash)) continue;
                 seenBoundaryHashes.add(boundaryHash);
 
-                const phases = eligibleTurns.map((t) => t.phase).filter((p) => p !== null);
-                const timestamps = eligibleTurns.map((t) => t.timestamp).filter((ts) => ts !== null);
-                const boundaryTokenCount = estimateTokenCount(boundaryText);
+                const phases = clippedTurns.map((t) => t.phase).filter((p) => p !== null);
+                const timestamps = clippedTurns.map((t) => t.timestamp).filter((ts) => ts !== null);
+                const boundaryStart = minClippedStart ?? win.startToken;
                 const boundaryWin = {
                     windowId: `${win.windowId}_cutoff`,
                     windowIndex: win.windowIndex,
                     text: boundaryText,
                     contentHash: boundaryHash,
-                    startToken: win.startToken,
-                    endToken: win.startToken + boundaryTokenCount,
+                    startToken: boundaryStart,
+                    endToken: boundaryStart + boundaryTokenCount,
                     tokenCount: boundaryTokenCount,
-                    turnIndices: eligibleTurnIndices,
-                    turnIds: eligibleTurns.map((t) => t.turnId),
+                    turnIndices: clippedTurnIndices,
+                    turnIds: clippedTurns.map((t) => t.turnId),
                     minPhase: phases.length > 0 ? Math.min(...phases) : null,
                     maxPhase: phases.length > 0 ? Math.max(...phases) : null,
                     minTimestamp: timestamps.length > 0 ? Math.min(...timestamps) : null,
@@ -1571,7 +1707,7 @@ export function createRawRagIndex(options = {}) {
             }
 
             const tempVectors = boundaryWindows.length > 0
-                ? await computeMissingVectors(boundaryWindows)
+                ? await computeMissingVectors(boundaryWindows, snapshotVectorByHash)
                 : new Map();
 
             const queryVector = await computeQueryVector(cleanQuery);
@@ -1585,7 +1721,7 @@ export function createRawRagIndex(options = {}) {
             );
 
             const denseScored = visibleWindows.map((win) => {
-                const docVec = tempVectors.get(win.contentHash) ?? vectorByHash.get(win.contentHash);
+                const docVec = tempVectors.get(win.contentHash) ?? snapshotVectorByHash.get(win.contentHash);
                 const rawCos = docVec ? cosineSimilarity(queryVector, docVec) : 0;
                 const calibrated = config.offline
                     ? Math.max(0, rawCos)
@@ -1613,7 +1749,7 @@ export function createRawRagIndex(options = {}) {
                 fetchImpl: retrieveOptions.fetchImpl ?? options.fetchImpl
             });
 
-            const assembled = assembleReaderEvidence(selectedWindows, serializedTurns, {
+            const assembled = assembleReaderEvidence(selectedWindows, snapshotSerializedTurns, {
                 maxEvidenceTokens: retrieveOptions.maxEvidenceTokens ?? config.maxEvidenceTokens,
                 turnExpansion: retrieveOptions.turnExpansion ?? config.turnExpansion,
                 deduplicateTurns: retrieveOptions.deduplicateTurns ?? config.deduplicateTurns,

@@ -129,6 +129,8 @@ export class HydraDbClient {
   }): Promise<Record<string, unknown>>;
   getDatabaseStatus(options?: {
     database?: string;
+    timeoutMs?: number;
+    deadline?: number;
   }): Promise<Record<string, unknown>>;
   waitForDatabaseReady(options?: {
     database?: string;
@@ -151,6 +153,8 @@ export class HydraDbClient {
     ids: string[] | string;
     database?: string;
     collection?: string;
+    timeoutMs?: number;
+    deadline?: number;
   }): Promise<{
     items?: Array<Record<string, unknown>>;
     scopeMissDetected: boolean;

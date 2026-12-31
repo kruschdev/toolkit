@@ -1633,12 +1633,12 @@ function appendBoundedStderr(chunks, chunk, state) {
     }
 }
 
-function findWebglFatalError(pageErrors, consoleErrors) {
-    return [...pageErrors, ...consoleErrors].find((msg) => WEBGL_CONTEXT_ERROR_RE.test(msg)) || null;
+function findWebglFatalError(pageErrors, consoleErrors, extraConsoleMessages = []) {
+    return [...pageErrors, ...consoleErrors, ...extraConsoleMessages].find((msg) => WEBGL_CONTEXT_ERROR_RE.test(msg)) || null;
 }
 
-function assertNoWebglFatalError(pageErrors, consoleErrors) {
-    const webglError = findWebglFatalError(pageErrors, consoleErrors);
+function assertNoWebglFatalError(pageErrors, consoleErrors, extraConsoleMessages = []) {
+    const webglError = findWebglFatalError(pageErrors, consoleErrors, extraConsoleMessages);
     if (webglError) {
         throw new Error(`WebGL context creation failed: ${webglError}`);
     }
@@ -1780,6 +1780,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
         const stderrChunks = [];
         const stderrState = { bytes: 0 };
         const consoleErrors = [];
+        const webglConsoleMessages = [];
         const pageErrors = [];
 
         try {
@@ -1791,8 +1792,13 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     pageErrors.push(err instanceof Error ? err.message : String(err));
                 });
                 page.on('console', (msg) => {
-                    if (typeof msg?.type === 'function' && msg.type() === 'error') {
-                        consoleErrors.push(typeof msg.text === 'function' ? msg.text() : String(msg));
+                    const msgType = typeof msg?.type === 'function' ? msg.type() : '';
+                    const msgText = typeof msg?.text === 'function' ? msg.text() : String(msg);
+                    if (msgType === 'error') {
+                        consoleErrors.push(msgText);
+                    }
+                    if (WEBGL_CONTEXT_ERROR_RE.test(msgText)) {
+                        webglConsoleMessages.push(msgText);
                     }
                 });
             }
@@ -1811,7 +1817,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     }
                     lastEvalError = readyRes.err;
                 }
-                assertNoWebglFatalError(pageErrors, consoleErrors);
+                assertNoWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
                 if (Date.now() > deadline) {
                     const details = [
                         lastEvalError ? `lastEvalError=${lastEvalError}` : '',
@@ -1824,14 +1830,14 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                 await delayMs(30);
             }
 
-            assertNoWebglFatalError(pageErrors, consoleErrors);
+            assertNoWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
             await page.evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready.then(() => true) : true));
             const settleFrames = Math.max(0, Math.round(settleSeconds * fps));
             for (let i = 0; i < settleFrames; i++) {
                 await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), dtMs, null);
                 await delayMs(15);
             }
-            assertNoWebglFatalError(pageErrors, consoleErrors);
+            assertNoWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
 
             await page.evaluate(() => window.__arm());
 
@@ -1869,7 +1875,6 @@ export async function recordPageVideo(url, outputPath, options = {}) {
             ];
 
             ff = spawnFn(ffmpegBin, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
-            ffSpawned = Boolean(ff);
             if (ff.stdin && typeof ff.stdin.on === 'function') {
                 ff.stdin.on('error', (err) => {
                     if (!ffError) ffError = err;
@@ -1895,10 +1900,13 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     resolve(st);
                     return;
                 }
+                ff.once('spawn', () => {
+                    ffSpawned = true;
+                });
                 ff.once('error', (err) => {
                     if (!ffError) ffError = err;
-                    // ENOENT/EACCES may emit after frame 0 is buffered in stdin; the encoder never executed.
-                    if (err?.code === 'ENOENT' || err?.code === 'EACCES') {
+                    // Any error before the 'spawn' event (ENOENT, EACCES, EAGAIN, EMFILE, etc.) means ffmpeg never started.
+                    if (!ffSpawned) {
                         ffSpawnFailed = true;
                     }
                     ffClosed = true;
@@ -1916,7 +1924,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
 
             for (let n = 0; n < totalFrames; n++) {
                 if (ffError) throw ffError;
-                const preFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+                const preFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
                 if (preFrameWebglErr) {
                     return {
                         ok: false,
@@ -1942,7 +1950,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                 const y = interpolateScrollAt(keys, t);
                 await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), n === 0 ? 0 : dtMs, y);
                 const png = await captureFrameBuffer(page, screenshotRetries);
-                const postFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+                const postFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
                 if (postFrameWebglErr) {
                     return {
                         ok: false,
@@ -1988,7 +1996,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                 throw new Error(`ffmpeg exited with ${reason}${errText ? `: ${errText}` : ''}`);
             }
 
-            const finalWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+            const finalWebglErr = findWebglFatalError(pageErrors, consoleErrors, webglConsoleMessages);
             if (finalWebglErr) {
                 return {
                     ok: false,
@@ -2051,8 +2059,10 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     });
                 }
             }
-            // Only remove outputPath if ffmpeg actually spawned and failed (preserve pre-existing files on pre-spawn/ENOENT errors).
-            if (!ffSucceeded && ffSpawned && !ffSpawnFailed) {
+            // Only remove outputPath if ffmpeg actually emitted 'spawn' (or a non-real mock child ran and closed without error).
+            // Preserves pre-existing files on pre-spawn/ENOENT/EACCES/EAGAIN/EMFILE errors.
+            const mockConfirmedActive = spawnFn !== spawn && Boolean(ff) && !ffError && ffClosed;
+            if (!ffSucceeded && !ffSpawnFailed && (ffSpawned || mockConfirmedActive)) {
                 try {
                     if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
                 } catch {

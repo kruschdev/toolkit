@@ -500,4 +500,174 @@ describe('Lens 2 Batch 2C Regressions', () => {
             assert.deepEqual(drift.driftedClaimIds, ['empty_claim']);
         });
     });
+
+    describe('R02 Lens 2 Regressions (raw-rag.js & memory-invalidation.js)', () => {
+        it('serializes concurrent addTurns and applyWriteProposal calls without losing turns or duplicating IDs', async () => {
+            const index = createRawRagIndex({
+                offline: true,
+                windowTokens: 64,
+                overlapTokens: 8
+            });
+
+            await Promise.all([
+                index.addTurns(['alpha unique token one']),
+                index.addTurns(['beta unique token two'])
+            ]);
+            assert.equal(index.getStats().turnCount, 2);
+            const snapTurns = index.exportSnapshot().serializedTurns;
+            assert.equal(new Set(snapTurns.map((t) => t.turnId)).size, 2);
+
+            await Promise.all([
+                index.applyWriteProposal({ action: 'ADD', text: 'first sidecar note' }),
+                index.applyWriteProposal({ action: 'ADD', text: 'second sidecar note' })
+            ]);
+            const snap = index.exportSnapshot();
+            assert.equal(snap.sidecarRecords.length, 2);
+            assert.equal(new Set(snap.sidecarRecords.map((r) => r.id)).size, 2);
+            assert.equal(snap.sidecarRecords[0].id, 'rec_1');
+            assert.equal(snap.sidecarRecords[1].id, 'rec_2');
+        });
+
+        it('assigns stable turnId on entry surviving earlier erasure and rejects colliding sidecar ADD IDs', async () => {
+            const index = createRawRagIndex({ offline: true, windowTokens: 64, overlapTokens: 8 });
+            await index.addTurns(['first turn to erase', 'second turn survives']);
+            const initialTurns = index.exportSnapshot().serializedTurns;
+            assert.equal(initialTurns[0].turnId, 'turn_0');
+            assert.equal(initialTurns[1].turnId, 'turn_1');
+
+            await index.applyWriteProposal(
+                { action: 'DELETE', targetId: 'turn_0' },
+                { explicitComplianceErase: true }
+            );
+            const afterErase = index.exportSnapshot().serializedTurns;
+            assert.equal(afterErase.length, 1);
+            assert.equal(afterErase[0].turnId, 'turn_1');
+            assert.equal(afterErase[0].content, 'second turn survives');
+
+            await assert.rejects(
+                () => index.applyWriteProposal({ action: 'ADD', id: 'turn_1', text: 'collision attempt' }),
+                /collision/i
+            );
+        });
+
+        it('snapshots immutable generation in retrieve() so concurrent erasure cannot leak future-phase turns', async () => {
+            let signalEmbedStarted;
+            const embedStarted = new Promise((resolve) => { signalEmbedStarted = resolve; });
+            let releaseEmbed;
+            const embedGate = new Promise((resolve) => { releaseEmbed = resolve; });
+
+            const fetchImpl = async (_url, init) => {
+                const body = JSON.parse(init.body);
+                const inputs = Array.isArray(body.input) ? body.input : [body.input];
+                const isQuery = inputs.length === 1 && String(inputs[0]).includes('query-secret');
+                if (isQuery) {
+                    signalEmbedStarted();
+                    await embedGate;
+                }
+                const vec = new Array(1024).fill(0);
+                vec[0] = 1;
+                return new Response(JSON.stringify({ embeddings: inputs.map(() => vec) }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            };
+
+            const index = createRawRagIndex({
+                offline: false,
+                windowTokens: 64,
+                overlapTokens: 8,
+                isolatePhases: false,
+                fetchImpl
+            });
+
+            await index.addTurns([
+                { turnId: 'p1_erase', phase: 1, content: 'phase-one-erased alpha' },
+                { turnId: 'p1_keep', phase: 1, content: 'phase-one-keep beta' },
+                { turnId: 'p2_future', phase: 2, content: 'FUTURE_PHASE_LEAK_TOKEN' }
+            ]);
+
+            const retrievePromise = index.retrieve('query-secret', { maxPhase: 1 });
+            await embedStarted;
+
+            // Erase turn 0 while retrieve() is awaiting query embedding
+            const erased = await index.applyWriteProposal(
+                { action: 'DELETE', targetId: 'p1_erase' },
+                { explicitComplianceErase: true }
+            );
+            assert.equal(erased.action, 'COMPLIANCE_TOMBSTONE');
+            assert.equal(index.getStats().turnCount, 2);
+            releaseEmbed();
+
+            const res = await retrievePromise;
+            assert.doesNotMatch(res.contextText, /FUTURE_PHASE_LEAK_TOKEN/);
+            assert.match(res.contextText, /phase-one-keep beta/);
+        });
+
+        it('clips boundary windows to [win.startToken, win.endToken) instead of expanding full early turn', async () => {
+            const longEarlyWords = Array.from({ length: 200 }, (_, i) => `earlyword${i}`).join(' ');
+            const index = createRawRagIndex({
+                offline: true,
+                windowTokens: 32,
+                overlapTokens: 8,
+                isolatePhases: false
+            });
+            await index.addTurns([
+                { turnId: 'early', phase: 1, content: longEarlyWords },
+                { turnId: 'late', phase: 2, content: 'future secret phase two content words' }
+            ]);
+
+            const res = await index.retrieve('earlyword195', {
+                maxPhase: 1,
+                turnExpansion: false
+            });
+            const boundaryWin = res.selectedWindows.find((w) => w.windowId.endsWith('_cutoff'));
+            assert.ok(boundaryWin, 'Expected a clipped cutoff boundary window');
+            assert.ok(
+                boundaryWin.tokenCount <= 32,
+                `Expected clipped boundary window <= 32 tokens, got ${boundaryWin.tokenCount}`
+            );
+            assert.doesNotMatch(res.contextText, /future secret/);
+        });
+
+        it('ignores self-references across all supersession aliases in filterActiveMemories and constructor', () => {
+            const pool = [
+                { id: 'self_camel', supersedesId: 'self_camel', content: 'keep 1' },
+                { id: 'self_snake', supersedes_id: 'self_snake', content: 'keep 2' },
+                { id: 'self_arr_camel', supersedesIds: ['self_arr_camel'], content: 'keep 3' },
+                { id: 'self_arr_snake', supersedes_ids: ['self_arr_snake'], content: 'keep 4' },
+                { id: 10, supersedesId: '10', content: 'keep 5' },
+                { id: 'old_target', content: 'drop' },
+                { id: 'replacer', supersedes_ids: ['old_target'], content: 'keep 6' }
+            ];
+            const filtered = filterActiveMemories(pool);
+            assert.deepEqual(
+                filtered.map((m) => String(m.id)),
+                ['self_camel', 'self_snake', 'self_arr_camel', 'self_arr_snake', '10', 'replacer']
+            );
+
+            const engine = new MemoryInvalidationEngine(pool);
+            const activeIds = engine.getActiveMemories().map((m) => String(m.id));
+            assert.deepEqual(
+                activeIds,
+                ['self_camel', 'self_snake', 'self_arr_camel', 'self_arr_snake', '10', 'replacer']
+            );
+        });
+
+        it('preserves missing/null/0 timestamps on constructor-loaded legacy records so dated records win entity dedup', () => {
+            const engine = new MemoryInvalidationEngine([
+                { id: 'legacy_undated', entity: 'host_ip', content: '10.0.0.1' },
+                { id: 'dated_newer', entity: 'host_ip', timestamp: '2026-06-01T00:00:00Z', content: '10.0.0.2' },
+                { id: 'legacy_zero', entity: 'port', timestamp: 0, content: '8080' },
+                { id: 'dated_port', entity: 'port', timestamp: '2025-01-01T00:00:00Z', content: '9090' }
+            ]);
+
+            assert.equal(engine.memories.get('legacy_undated').timestamp, null);
+            assert.equal(engine.memories.get('legacy_zero').timestamp, 0);
+
+            const deduped = engine.getActiveMemories({ dedupByEntity: true });
+            const byEntity = Object.fromEntries(deduped.map((m) => [m.entity, m.id]));
+            assert.equal(byEntity.host_ip, 'dated_newer');
+            assert.equal(byEntity.port, 'dated_port');
+        });
+    });
 });

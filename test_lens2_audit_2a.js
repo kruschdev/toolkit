@@ -999,3 +999,221 @@ test('vision: callGeminiMediaJson parses direct valid JSON before stripping embe
         globalThis.fetch = origFetch;
     }
 });
+
+// ============================================================================
+// R02 Lens 2 Regressions (browser.js & easi.js)
+// ============================================================================
+
+test('R02 browser: async EAGAIN/EMFILE spawn errors preserve pre-existing outputPath; post-spawn failure cleans up', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-spawn-'));
+    try {
+        const out = path.join(tmpDir, 'existing.mp4');
+        fs.writeFileSync(out, 'keep-me-safe');
+
+        for (const code of ['EAGAIN', 'EMFILE']) {
+            await assert.rejects(
+                () => recordPageVideo('http://127.0.0.1:9999/', out, {
+                    seconds: 0.1,
+                    fps: 10,
+                    settleSeconds: 0,
+                    launchFn: createFakeRecordingBrowser().launchFn,
+                    spawnFn: () => createFakeFfmpegChild({
+                        spawnError: Object.assign(new Error(`spawn ffmpeg ${code}`), { code })
+                    })
+                }),
+                new RegExp(code)
+            );
+            assert.equal(fs.readFileSync(out, 'utf8'), 'keep-me-safe', `Must preserve outputPath on ${code}`);
+        }
+
+        // Child that emits 'spawn' and then fails MUST delete partial output
+        await assert.rejects(
+            () => recordPageVideo('http://127.0.0.1:9999/', out, {
+                seconds: 0.1,
+                fps: 10,
+                settleSeconds: 0,
+                launchFn: createFakeRecordingBrowser().launchFn,
+                spawnFn: () => {
+                    const proc = createFakeFfmpegChild({ autoClose: false });
+                    setImmediate(() => {
+                        proc.emit('spawn');
+                        setImmediate(() => {
+                            proc.emit('error', new Error('mid-encode failure'));
+                        });
+                    });
+                    return proc;
+                }
+            }),
+            /mid-encode failure/
+        );
+        assert.equal(fs.existsSync(out), false, 'Post-spawn failure must remove partial output');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R02 browser: catches fatal WebGL context loss across warn/log/info console levels without polluting consoleErrors', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-webgl-levels-'));
+    try {
+        for (const level of ['warn', 'log', 'info']) {
+            const pageRef = {};
+            const listeners = {};
+            let stepCount = 0;
+            const fakePage = {
+                async setViewport() {},
+                on(ev, fn) { listeners[ev] = fn; },
+                async evaluateOnNewDocument() {},
+                async goto() {},
+                async evaluate(fn) {
+                    const src = String(fn);
+                    if (src.includes('document.readyState')) return { ok: true, err: null };
+                    if (src.includes('window.__step')) {
+                        stepCount += 1;
+                        if (stepCount === 1 && listeners.console) {
+                            listeners.console({
+                                type: () => level,
+                                text: () => 'THREE.WebGLRenderer: Context Lost.'
+                            });
+                        }
+                        return undefined;
+                    }
+                    if (src.includes('window.innerHeight')) return { vh: 1080, max: 0 };
+                    if (src.includes('querySelectorAll')) return [];
+                    return true;
+                },
+                async screenshot() { return Buffer.from('fake-png'); },
+                async close() {}
+            };
+            pageRef.page = fakePage;
+            const res = await recordPageVideo('http://127.0.0.1:9999/', path.join(tmpDir, `${level}.mp4`), {
+                seconds: 0.2,
+                fps: 10,
+                settleSeconds: 0,
+                launchFn: async () => ({
+                    newPage: async () => fakePage,
+                    close: async () => {},
+                    process: () => null
+                }),
+                spawnFn: () => createFakeFfmpegChild()
+            });
+            assert.equal(res.ok, false, `Expected failure for console.${level} WebGL context loss`);
+            assert.match(res.error, /Context Lost/i);
+            assert.deepEqual(res.consoleErrors, [], `console.${level} must not pollute consoleErrors`);
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R02 easi: uploadFileViaChooser rejects disagreeing filenames in size-only fallback', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-upload-'));
+    try {
+        const filePath = path.join(tmpDir, 'report.png');
+        const payload = Buffer.from('1234567890');
+        fs.writeFileSync(filePath, payload);
+
+        // Newly added file has same size but different name -> must NOT match
+        const wrongNameClient = createEasiClient({
+            caller: async (toolName) => {
+                if (toolName === 'list_files') {
+                    return wrongNameCalls++ === 0
+                        ? { ok: true, structured: { files: [] } }
+                        : { ok: true, structured: { files: [{ id: 99, name: 'other.png', size: payload.length }] } };
+                }
+                if (toolName === 'send_file') {
+                    return { ok: true, structured: { url: 'http://127.0.0.1:9999/put' } };
+                }
+                return { ok: true, structured: {} };
+            }
+        });
+        let wrongNameCalls = 0;
+        await assert.rejects(
+            () => uploadFileViaChooser(wrongNameClient, {
+                session: 's1',
+                filePath,
+                putFn: async () => 'OK',
+                pollIntervalMs: 0,
+                sleepFn: async () => {}
+            }),
+            /no unambiguous newly added file id/i
+        );
+
+        // Same size with missing filename metadata -> allowed
+        let noNameCalls = 0;
+        const noNameClient = createEasiClient({
+            caller: async (toolName) => {
+                if (toolName === 'list_files') {
+                    noNameCalls += 1;
+                    if (noNameCalls === 1) return { ok: true, structured: { files: [] } };
+                    if (noNameCalls === 2) return { ok: true, structured: { files: [{ id: 42, size: payload.length }] } };
+                    return { ok: true, structured: { files: [{ id: 42, size: payload.length }], chooser: { request: 'req-42' } } };
+                }
+                if (toolName === 'send_file') {
+                    return { ok: true, structured: { url: 'http://127.0.0.1:9999/put' } };
+                }
+                return { ok: true, structured: {} };
+            }
+        });
+        const okRes = await uploadFileViaChooser(noNameClient, {
+            session: 's1',
+            filePath,
+            putFn: async () => 'OK',
+            pollIntervalMs: 0,
+            sleepFn: async () => {}
+        });
+        assert.equal(okRes.fileId, 42);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('R02 easi: detectResumableChunkIndex prevents later probes inside an already matched chunk from advancing progress', () => {
+    const chunks = [
+        'Agenda: Budget discussion. Next steps.',
+        'Minutes and attendance.',
+        'Budget discussion.',
+        'Next steps.'
+    ];
+    assert.equal(detectResumableChunkIndex('Agenda: Budget discussion. Next steps.', chunks), 1);
+    assert.equal(detectResumableChunkIndex(chunks.join(' '), chunks), 4);
+});
+
+test('R02 easi: streamContentEditableChunks fails cleanly when preflight baseline inspection times out', async () => {
+    const existingText = 'Pre-existing text that already ends with the exact target chunk tail.';
+    let inspectCalls = 0;
+    let typeCalls = 0;
+    const client = createEasiClient({
+        caller: async (toolName) => {
+            if (toolName === 'type_text') {
+                typeCalls += 1;
+                return { ok: true, structured: {} };
+            }
+            if (toolName === 'inspect_page') {
+                inspectCalls += 1;
+                if (inspectCalls === 1) {
+                    return { ok: false, error: 'inspect_page timed out waiting for renderer' };
+                }
+                return {
+                    ok: true,
+                    structured: { url: 'https://example.com', elements: [{ tag: 'p', text: existingText }] }
+                };
+            }
+            return { ok: true, structured: {} };
+        }
+    });
+
+    await assert.rejects(
+        () => streamContentEditableChunks(client, {
+            session: 's1',
+            pid: 1,
+            windowId: 1,
+            chunks: [existingText],
+            initialWaitMs: 0,
+            pollIntervalMs: 0,
+            maxPolls: 2,
+            sleepFn: async () => {}
+        }),
+        /preflight editor baseline/i
+    );
+    assert.equal(typeCalls, 0);
+});

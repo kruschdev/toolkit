@@ -424,6 +424,15 @@ describe('@krusch/toolkit/easi — Sandboxed Chrome MCP & Small-Model Policy Flo
                 if (toolName === 'inspect_page') {
                     inspectCount += 1;
                     if (inspectCount === 1) {
+                        return {
+                            ok: true,
+                            structured: {
+                                url: 'https://www.linkedin.com/pulse/edit/new/',
+                                elements: [{ tag: 'p', text: chunks[0] }]
+                            }
+                        };
+                    }
+                    if (inspectCount === 2) {
                         return { ok: false, error: 'the page did not answer' };
                     }
                     return {

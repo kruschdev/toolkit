@@ -50,6 +50,7 @@ export interface CircuitBreakerGateResult {
     allowed: boolean;
     state: CircuitState;
     probe: boolean;
+    generation?: number;
     reason?: string;
     retryAfterMs?: number;
 }
@@ -65,9 +66,9 @@ export interface CircuitBreakerTierState {
 
 export interface TierCircuitBreaker {
     canAttempt(tierId: string): CircuitBreakerGateResult;
-    recordSuccess(tierId: string): CircuitBreakerTierState;
-    recordFailure(tierId: string, reason?: string): CircuitBreakerTierState;
-    releaseProbe(tierId: string): boolean;
+    recordSuccess(tierId: string, expectedGeneration?: number): CircuitBreakerTierState;
+    recordFailure(tierId: string, reason?: string, expectedGeneration?: number): CircuitBreakerTierState;
+    releaseProbe(tierId: string, expectedGeneration?: number): boolean;
     getState(tierId: string): CircuitBreakerTierState;
     snapshot(): Record<string, CircuitBreakerTierState>;
     reset(tierId: string): boolean;

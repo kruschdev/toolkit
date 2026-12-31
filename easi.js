@@ -1391,8 +1391,37 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
     const normalizedTail = normalizeEditorWhitespace(tailText);
     if (!normalizedTail || !Array.isArray(chunks) || chunks.length === 0) return 0;
     const probeLength = Math.max(16, Number(options.probeLength || 55));
-    const probes = chunks.map((c) => normalizeEditorWhitespace(c).slice(-probeLength));
+    const normChunks = chunks.map((c) => normalizeEditorWhitespace(c));
+    const probes = normChunks.map((nc) => nc.slice(-probeLength));
 
+    const computeMatchedSpan = (normChunk, matchEnd, probeLen) => {
+        if (normChunk.length <= probeLen) {
+            return { start: matchEnd - probeLen, end: matchEnd, matchLen: probeLen };
+        }
+        const tailSlice = normalizedTail.slice(0, matchEnd);
+        const minLen = Math.min(normChunk.length, tailSlice.length);
+        let shared = 0;
+        while (shared < minLen && normChunk[normChunk.length - 1 - shared] === tailSlice[tailSlice.length - 1 - shared]) {
+            shared += 1;
+        }
+        const matchLen = Math.max(probeLen, shared);
+        return { start: matchEnd - matchLen, end: matchEnd, matchLen };
+    };
+
+    const findUncoveredPos = (needle, startOffset, spans) => {
+        let searchFrom = startOffset;
+        while (searchFrom <= normalizedTail.length - needle.length) {
+            const candidatePos = normalizedTail.indexOf(needle, searchFrom);
+            if (candidatePos === -1) return -1;
+            const candidateEnd = candidatePos + needle.length;
+            const overlapping = spans.find((s) => candidatePos < s.end && candidateEnd > s.start);
+            if (!overlapping) return candidatePos;
+            searchFrom = Math.max(overlapping.end, candidatePos + 1);
+        }
+        return -1;
+    };
+
+    const coveredSpans = [];
     let bestMatchedCount = 0;
     let bestEndIndex = 0;
     let bestMatchLen = 0;
@@ -1400,33 +1429,32 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
     for (let start = 0; start < chunks.length; start += 1) {
         const firstProbe = probes[start];
         if (!firstProbe) continue;
-        const firstPos = normalizedTail.indexOf(firstProbe);
+        const firstPos = findUncoveredPos(firstProbe, 0, coveredSpans);
         if (firstPos === -1) continue;
 
+        const firstEnd = firstPos + firstProbe.length;
+        const firstSpan = computeMatchedSpan(normChunks[start], firstEnd, firstProbe.length);
+        const runSpans = [{ start: firstSpan.start, end: firstSpan.end }];
         let count = 1;
-        let cursor = firstPos + firstProbe.length;
+        let cursor = firstEnd;
         let endIndex = start + 1;
 
         for (let idx = start + 1; idx < chunks.length; idx += 1) {
             const p = probes[idx];
             if (!p) break;
-            const pos = normalizedTail.indexOf(p, cursor);
+            const pos = findUncoveredPos(p, cursor, coveredSpans);
             if (pos === -1) break;
+            const matchEnd = pos + p.length;
+            const span = computeMatchedSpan(normChunks[idx], matchEnd, p.length);
+            runSpans.push({ start: span.start, end: span.end });
             count += 1;
-            cursor = pos + p.length;
+            cursor = matchEnd;
             endIndex = idx + 1;
         }
 
-        const normStart = normalizeEditorWhitespace(chunks[start]);
-        let matchLen = firstProbe.length;
-        if (count === 1 && normStart.length > firstProbe.length) {
-            const tailSlice = normalizedTail.slice(0, firstPos + firstProbe.length);
-            const minLen = Math.min(normStart.length, tailSlice.length);
-            let shared = 0;
-            while (shared < minLen && normStart[normStart.length - 1 - shared] === tailSlice[tailSlice.length - 1 - shared]) {
-                shared += 1;
-            }
-            matchLen = shared;
+        const matchLen = count === 1 ? firstSpan.matchLen : firstProbe.length;
+        for (const span of runSpans) {
+            coveredSpans.push(span);
         }
 
         // Prefer longer ordered consecutive match; on tie prefer longer full-suffix match; on tie keep earliest chunk
@@ -1597,7 +1625,12 @@ export async function streamContentEditableChunks(client, options = {}) {
             const normChunk = normalizeEditorWhitespace(chunk);
             const expectedTail = normChunk.slice(-probeLength);
             const preSnap = await readEditorTailDom(client, session, { selector });
-            const previousTailText = preSnap.busy ? lastConfirmedTail : preSnap.text;
+            if (preSnap.busy) {
+                throw new Error(
+                    `Chunk ${i + 1}/${chunks.length} could not read preflight editor baseline (renderer busy or timed out)`
+                );
+            }
+            const previousTailText = preSnap.text;
             const prevExpectedCount = countOccurrences(previousTailText, expectedTail);
             const prevChunkCount = countOccurrences(previousTailText, normChunk);
 
@@ -1823,9 +1856,14 @@ export async function uploadFileViaChooser(client, options = {}) {
         const newlyAdded = sentList.filter(
             (f) => f && f.id !== undefined && f.id !== null && !preUploadIds.has(f.id)
         );
+        const getEntryName = (f) => {
+            const raw = f?.name ?? f?.filename ?? f?.fileName;
+            return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+        };
         const exactMatches = newlyAdded.filter((f) => {
             const sizeMatches = f.size === buffer.length;
-            const nameMatches = !f.name || f.name === fileName;
+            const entryName = getEntryName(f);
+            const nameMatches = entryName === null || entryName === fileName;
             return sizeMatches && nameMatches;
         });
         if (exactMatches.length === 1) {
@@ -1835,7 +1873,7 @@ export async function uploadFileViaChooser(client, options = {}) {
                 `Ambiguous upload match: ${exactMatches.length} newly added files matched name "${fileName}" and size ${buffer.length}`
             );
         } else if (newlyAdded.length > 0) {
-            const sizeMatches = newlyAdded.filter((f) => f.size === buffer.length);
+            const sizeMatches = newlyAdded.filter((f) => f.size === buffer.length && getEntryName(f) === null);
             if (sizeMatches.length === 1) {
                 fileId = sizeMatches[0].id;
             } else if (sizeMatches.length > 1) {
