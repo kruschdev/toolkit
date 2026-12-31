@@ -90,8 +90,58 @@ function isSensitiveHostDirectory(absPath) {
     );
 }
 
+const BLAST_REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'typeof', 'void', 'delete',
+    'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do'
+]);
+
+function isJsLineTerminator(ch) {
+    return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+function tryScanBlastJsRegex(source, startIdx) {
+    const len = source.length;
+    let j = startIdx + 1;
+    let inCharClass = false;
+    while (j < len) {
+        const c = source[j];
+        if (isJsLineTerminator(c)) return -1;
+        if (c === '\\') {
+            if (j + 1 >= len || isJsLineTerminator(source[j + 1])) return -1;
+            j += 2;
+            continue;
+        }
+        if (c === '[') {
+            inCharClass = true;
+            j += 1;
+            continue;
+        }
+        if (c === ']' && inCharClass) {
+            inCharClass = false;
+            j += 1;
+            continue;
+        }
+        if (c === '/' && !inCharClass) {
+            j += 1;
+            while (j < len && /[dgimsuvy]/.test(source[j])) j += 1;
+            return j;
+        }
+        j += 1;
+    }
+    return -1;
+}
+
+function canStartBlastRegex(prevSigChar, prevWord) {
+    if (prevSigChar === '') return true;
+    if ('(,[=:{;!&|?+-*~^%>'.includes(prevSigChar)) return true;
+    if (/[A-Za-z_$]/.test(prevSigChar) && BLAST_REGEX_PREFIX_KEYWORDS.has(prevWord)) {
+        return true;
+    }
+    return false;
+}
+
 /**
- * Strip JS/TS comments while preserving string and template literals so commented-out
+ * Strip JS/TS comments while preserving string, template, and regex literals so commented-out
  * `import` or `export` tokens never create phantom AST edges.
  *
  * @param {string} source
@@ -101,10 +151,60 @@ function stripCommentsPreservingStrings(source) {
     let out = '';
     let i = 0;
     const len = source.length;
+    const templateBraceStack = [];
+    let prevSigChar = '';
+    let wordBuf = '';
+    let wordEnded = false;
+
+    const noteChar = (c) => {
+        if (/[A-Za-z0-9_$]/.test(c)) {
+            if (wordEnded) {
+                wordBuf = '';
+                wordEnded = false;
+            }
+            wordBuf += c;
+            prevSigChar = c;
+        } else if (/\s/.test(c)) {
+            wordEnded = true;
+        } else {
+            wordBuf = '';
+            wordEnded = false;
+            prevSigChar = c;
+        }
+    };
+
+    const scanTemplateBody = () => {
+        while (i < len) {
+            const c = source[i];
+            out += c;
+            if (c === '\\' && i + 1 < len) {
+                out += source[i + 1];
+                i += 2;
+                continue;
+            }
+            if (c === '$' && source[i + 1] === '{') {
+                out += '{';
+                i += 2;
+                templateBraceStack.push(0);
+                prevSigChar = '{';
+                wordBuf = '';
+                wordEnded = false;
+                return;
+            }
+            i += 1;
+            if (c === '`') {
+                prevSigChar = '`';
+                wordBuf = '';
+                wordEnded = false;
+                return;
+            }
+        }
+    };
+
     while (i < len) {
         const ch = source[i];
         const next = source[i + 1];
-        if (ch === "'" || ch === '"' || ch === '`') {
+        if (ch === "'" || ch === '"') {
             const quote = ch;
             out += ch;
             i += 1;
@@ -117,39 +217,89 @@ function stripCommentsPreservingStrings(source) {
                     continue;
                 }
                 i += 1;
-                if (c === quote) break;
+                if (c === quote || isJsLineTerminator(c)) break;
             }
+            prevSigChar = quote;
+            wordBuf = '';
+            wordEnded = false;
+            continue;
+        }
+        if (ch === '`') {
+            out += '`';
+            i += 1;
+            scanTemplateBody();
             continue;
         }
         if (ch === '/' && next === '/') {
-            while (i < len && source[i] !== '\n') {
+            while (i < len && !isJsLineTerminator(source[i])) {
                 out += ' ';
                 i += 1;
             }
+            wordEnded = true;
             continue;
         }
         if (ch === '/' && next === '*') {
             out += '  ';
             i += 2;
             while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-                out += source[i] === '\n' ? '\n' : ' ';
+                out += isJsLineTerminator(source[i]) ? source[i] : ' ';
                 i += 1;
             }
             if (i < len) {
                 out += '  ';
                 i += 2;
             }
+            wordEnded = true;
             continue;
         }
+        if (ch === '/' && canStartBlastRegex(prevSigChar, wordBuf)) {
+            const regexEnd = tryScanBlastJsRegex(source, i);
+            if (regexEnd > i) {
+                out += source.slice(i, regexEnd);
+                i = regexEnd;
+                prevSigChar = '/';
+                wordBuf = '';
+                wordEnded = false;
+                continue;
+            }
+        }
+        if (templateBraceStack.length > 0) {
+            if (ch === '{') {
+                templateBraceStack[templateBraceStack.length - 1] += 1;
+                out += '{';
+                i += 1;
+                prevSigChar = '{';
+                wordBuf = '';
+                wordEnded = false;
+                continue;
+            }
+            if (ch === '}') {
+                if (templateBraceStack[templateBraceStack.length - 1] > 0) {
+                    templateBraceStack[templateBraceStack.length - 1] -= 1;
+                    out += '}';
+                    i += 1;
+                    prevSigChar = '}';
+                    wordBuf = '';
+                    wordEnded = false;
+                    continue;
+                }
+                templateBraceStack.pop();
+                out += '}';
+                i += 1;
+                scanTemplateBody();
+                continue;
+            }
+        }
         out += ch;
+        noteChar(ch);
         i += 1;
     }
     return out;
 }
 
 /**
- * Mask string and template literal text bodies with spaces (preserving quotes, newlines,
- * and template `${...}` interpolation code) so declaration regexes never match inside literals.
+ * Mask string, template, and regex literal text bodies with spaces (preserving delimiters,
+ * newlines, and template `${...}` interpolation code) so declaration regexes never match inside literals.
  *
  * @param {string} source
  * @returns {string}
@@ -159,13 +309,33 @@ function maskStringAndTemplateBodies(source) {
     let i = 0;
     const len = source.length;
     const templateBraceStack = [];
+    let prevSigChar = '';
+    let wordBuf = '';
+    let wordEnded = false;
+
+    const noteChar = (c) => {
+        if (/[A-Za-z0-9_$]/.test(c)) {
+            if (wordEnded) {
+                wordBuf = '';
+                wordEnded = false;
+            }
+            wordBuf += c;
+            prevSigChar = c;
+        } else if (/\s/.test(c)) {
+            wordEnded = true;
+        } else {
+            wordBuf = '';
+            wordEnded = false;
+            prevSigChar = c;
+        }
+    };
 
     const scanTemplateBody = () => {
         while (i < len) {
             const c = source[i];
             if (c === '\\' && i + 1 < len) {
                 const nextChar = source[i + 1];
-                out += nextChar === '\n' ? ' \n' : '  ';
+                out += isJsLineTerminator(nextChar) ? ' ' + nextChar : '  ';
                 i += 2;
                 continue;
             }
@@ -173,14 +343,20 @@ function maskStringAndTemplateBodies(source) {
                 out += '${';
                 i += 2;
                 templateBraceStack.push(0);
+                prevSigChar = '{';
+                wordBuf = '';
+                wordEnded = false;
                 return;
             }
             if (c === '`') {
                 out += '`';
                 i += 1;
+                prevSigChar = '`';
+                wordBuf = '';
+                wordEnded = false;
                 return;
             }
-            out += c === '\n' ? '\n' : ' ';
+            out += isJsLineTerminator(c) ? c : ' ';
             i += 1;
         }
     };
@@ -195,7 +371,7 @@ function maskStringAndTemplateBodies(source) {
                 const c = source[i];
                 if (c === '\\' && i + 1 < len) {
                     const nextChar = source[i + 1];
-                    out += nextChar === '\n' ? ' \n' : '  ';
+                    out += isJsLineTerminator(nextChar) ? ' ' + nextChar : '  ';
                     i += 2;
                     continue;
                 }
@@ -204,9 +380,12 @@ function maskStringAndTemplateBodies(source) {
                     i += 1;
                     break;
                 }
-                out += c === '\n' ? '\n' : ' ';
+                out += isJsLineTerminator(c) ? c : ' ';
                 i += 1;
             }
+            prevSigChar = quote;
+            wordBuf = '';
+            wordEnded = false;
             continue;
         }
         if (ch === '`') {
@@ -215,11 +394,30 @@ function maskStringAndTemplateBodies(source) {
             scanTemplateBody();
             continue;
         }
+        if (ch === '/' && source[i + 1] !== '/' && source[i + 1] !== '*' && canStartBlastRegex(prevSigChar, wordBuf)) {
+            const regexEnd = tryScanBlastJsRegex(source, i);
+            if (regexEnd > i) {
+                const closeSlash = source.lastIndexOf('/', regexEnd - 1);
+                if (closeSlash > i) {
+                    out += '/' + ' '.repeat(closeSlash - i - 1) + source.slice(closeSlash, regexEnd);
+                } else {
+                    out += source.slice(i, regexEnd);
+                }
+                i = regexEnd;
+                prevSigChar = '/';
+                wordBuf = '';
+                wordEnded = false;
+                continue;
+            }
+        }
         if (templateBraceStack.length > 0) {
             if (ch === '{') {
                 templateBraceStack[templateBraceStack.length - 1] += 1;
                 out += '{';
                 i += 1;
+                prevSigChar = '{';
+                wordBuf = '';
+                wordEnded = false;
                 continue;
             }
             if (ch === '}') {
@@ -227,6 +425,9 @@ function maskStringAndTemplateBodies(source) {
                     templateBraceStack[templateBraceStack.length - 1] -= 1;
                     out += '}';
                     i += 1;
+                    prevSigChar = '}';
+                    wordBuf = '';
+                    wordEnded = false;
                     continue;
                 }
                 templateBraceStack.pop();
@@ -237,6 +438,7 @@ function maskStringAndTemplateBodies(source) {
             }
         }
         out += ch;
+        noteChar(ch);
         i += 1;
     }
     return out;
@@ -308,7 +510,7 @@ function parseFileSymbolsAndImports(source, relPath) {
         exportsSet.add('default');
     }
 
-    const defaultNamedFn = /\bexport\s+default\s+(?:async\s+)?function(?:\s*\*\s*|\s+)([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(codeOnly);
+    const defaultNamedFn = /\bexport\s+default\s+(?:async[ \t]+)?function(?:\s*\*\s*|\s+)([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(codeOnly);
     const defaultNamedCls = /\bexport\s+default\s+class\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(codeOnly);
     if (defaultNamedFn) {
         localExportAliases.set('default', defaultNamedFn[1]);
@@ -543,6 +745,8 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
     const symbolsByFile = {};
     /** @type {Map<string, string[]>} */
     const starReExportsByFile = new Map();
+    /** @type {Set<string>} */
+    const hasSyntacticStarReExport = new Set();
     /** @type {Map<string, Map<string, Array<{ localName: string, specifier: string, targetFile: string | null }>>>} */
     const namedReExportsByFile = new Map();
     /** @type {Map<string, Map<string, string>>} */
@@ -579,6 +783,9 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
 
         const resolvedStars = [];
+        if ((parsed.starReExports || []).length > 0) {
+            hasSyntacticStarReExport.add(relPath);
+        }
         for (const starSpec of parsed.starReExports || []) {
             const starTarget = resolveRelativeImportTarget(relPath, starSpec, repoFileSet);
             if (starTarget && starTarget !== relPath && !resolvedStars.includes(starTarget)) {
@@ -755,7 +962,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                                     !(
                                         entry.localName === 'default' &&
                                         (sub.unresolvedDefault ||
-                                            (!sub.bindings.has('default') && starReExportsByFile.has(entry.targetFile)))
+                                            (!sub.bindings.has('default') && hasSyntacticStarReExport.has(entry.targetFile)))
                                     )
                                 ) {
                                     origins.add(`${entry.targetFile}::${entry.localName}`);
@@ -768,6 +975,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                             st.ambiguous.add(sym);
                             st.bindings.delete(sym);
                             st.unresolved.delete(sym);
+                            if (sym === 'default') st.unresolvedDefault = false;
                             changed = true;
                         } else if (origins.size === 1) {
                             let existing = st.bindings.get(sym);
@@ -777,6 +985,10 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                                 changed = true;
                             }
                             if (st.unresolved.delete(sym)) {
+                                changed = true;
+                            }
+                            if (sym === 'default' && st.unresolvedDefault) {
+                                st.unresolvedDefault = false;
                                 changed = true;
                             }
                             for (const o of origins) {
@@ -789,6 +1001,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                                 st.ambiguous.add(sym);
                                 st.bindings.delete(sym);
                                 st.unresolved.delete(sym);
+                                if (sym === 'default') st.unresolvedDefault = false;
                                 changed = true;
                             }
                         }

@@ -2812,18 +2812,23 @@ const JS_REGEX_PREFIX_KEYWORDS = new Set([
 
 const JS_EXPR_BRACE_PREFIX_KEYWORDS = new Set([
     'return', 'throw', 'case', 'typeof', 'void', 'delete',
-    'in', 'of', 'instanceof', 'yield', 'await'
+    'in', 'of', 'instanceof', 'yield', 'await', 'new'
 ]);
 
 const JS_EXPR_WORD_PREFIX_KEYWORDS = new Set([
     ...JS_EXPR_BRACE_PREFIX_KEYWORDS,
-    'new'
+    'extends'
 ]);
 
 const JS_RESTRICTED_NEWLINE_KEYWORDS = new Set(['return', 'throw', 'yield']);
 
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
+/**
+ * Zero-dependency static lexical tracker for JS regex/division and brace classification.
+ * CONTRACT-10: esoteric grammar edge cases (Unicode escape aliasing, template-tag heritage
+ * chains, exotic ASI-adjacent forms) are documented boundaries of this heuristic.
+ */
 function createJsSlashTracker() {
     let lastSigChar = '';
     let lastWord = '';
@@ -2853,8 +2858,9 @@ function createJsSlashTracker() {
     const bracketTernaryStack = [];
     /** @type {Array<{ isBlock: boolean, isObject: boolean, savedTernary: number }>} */
     const braceStack = [];
+    let templateDepth = 0;
 
-    const currentDepth = () => parenStack.length + bracketTernaryStack.length + braceStack.length;
+    const currentDepth = () => parenStack.length + bracketTernaryStack.length + braceStack.length + templateDepth;
 
     const pruneStalePendingFnOrClass = () => {
         const depth = currentDepth();
@@ -2969,8 +2975,15 @@ function createJsSlashTracker() {
         },
         markTemplateStart() {
             pendingPropAccess = false;
+            templateDepth += 1;
             resetNonValue('{');
             lastWasTemplateExprStart = true;
+        },
+        markTemplateEnd() {
+            if (templateDepth > 0) templateDepth -= 1;
+            pruneStalePendingFnOrClass();
+            pendingPropAccess = false;
+            resetNonValue('}');
         },
         markSpread() {
             flushWord();
@@ -3237,7 +3250,11 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                 }
                 i += 1;
             }
-            if (commentHasNewline) tracker.markLineTerminator();
+            if (commentHasNewline) {
+                tracker.markLineTerminator();
+            } else {
+                out += ' ';
+            }
             if (i < len) i += 2;
             continue;
         }
@@ -3245,7 +3262,13 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         if (!isPython && ch === '/' && next === '/') {
             tracker.flushWord();
             i += 2;
-            while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1;
+            while (
+                i < len &&
+                text[i] !== '\n' &&
+                text[i] !== '\r' &&
+                text[i] !== '\u2028' &&
+                text[i] !== '\u2029'
+            ) i += 1;
             continue;
         }
 
@@ -3367,7 +3390,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                     continue;
                 }
                 templateBraceStack.pop();
-                tracker.markLiteral('}');
+                tracker.markTemplateEnd();
                 out += '}';
                 i += 1;
                 scanTemplateBody();
@@ -4330,7 +4353,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
                     continue;
                 }
                 tplStack.pop();
-                tracker.markLiteral('}');
+                tracker.markTemplateEnd();
                 out += '}';
                 i += 1;
                 scanTpl();
@@ -4475,7 +4498,7 @@ function hasModuleImportSpecifier(cleaned, moduleSpec) {
     const esc = moduleSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const esmFromRe = new RegExp(`(?:^|[;\\n}])\\s*(?:import|export)\\b[^;]*?\\bfrom\\s*['"]${esc}['"]`);
     const sideEffectRe = new RegExp(`(?:^|[;\\n}])\\s*import\\s*['"]${esc}['"]`);
-    const callRe = new RegExp(`(?<![.\\w$])(?:import|require)\\s*\\(\\s*['"]${esc}['"]\\s*\\)`);
+    const callRe = new RegExp(`(?:(?<![.\\w$])|(?<=\\.\\.\\.))(?:import|require)\\s*\\(\\s*['"]${esc}['"]\\s*\\)`);
     return esmFromRe.test(codeOnly) || sideEffectRe.test(codeOnly) || callRe.test(codeOnly);
 }
 

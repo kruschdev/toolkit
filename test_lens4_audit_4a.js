@@ -1930,3 +1930,121 @@ test('R06 #4-#9 catalog: decimal ternary, expr prefixes, spread, template interp
         );
     }
 });
+
+test('R07 blast-radius: nested template comments, regex literals, async newline, external star barrel, and Unicode line terminators', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-blast-r07-'));
+    try {
+        // 1. Nested template interpolation comments must not create phantom defaults or hide real exports
+        fs.writeFileSync(
+            path.join(tmp, 'tpl.js'),
+            'const s = `a ${1 /* export default function fake(){} */} b`;\n' +
+            'const u = `prefix ${`https://example.test`} suffix`;\n' +
+            'export const real = 1;\n',
+            'utf8'
+        );
+        // 2. Regex literal containing quote must not mask real default declaration
+        fs.writeFileSync(
+            path.join(tmp, 're.js'),
+            "const re=/'/; export default function real(){} export {real as alias};\n",
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 're_barrel.js'),
+            "export {default as out} from './re.js';\nexport {alias as out} from './re.js';\n",
+            'utf8'
+        );
+        // 3. Restricted newline between async and function must not alias default to real
+        fs.writeFileSync(
+            path.join(tmp, 'async_nl.js'),
+            'const async = 1;\nexport default async\nfunction real() {}\nexport { real as alias };\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 'async_barrel.js'),
+            "export {default as out} from './async_nl.js';\nexport {alias as out} from './async_nl.js';\n",
+            'utf8'
+        );
+        // 4. External star re-export must not synthesize default
+        fs.writeFileSync(path.join(tmp, 'ext_mid.js'), "export * from 'node:fs';\n", 'utf8');
+        fs.writeFileSync(path.join(tmp, 'ext_end.js'), "export {default} from './ext_mid.js';\n", 'utf8');
+        // 5. U+2028 / U+2029 terminate line comments
+        fs.writeFileSync(
+            path.join(tmp, 'ls.js'),
+            '// comment\u2028export default function afterLs() {}\n// comment\u2029export const afterPs = 1;\n',
+            'utf8'
+        );
+
+        const g = extractRepoAstGraph(tmp);
+        const syms = g.symbolsByFile;
+        assert.equal(syms['tpl.js'].hasDefaultExport, false);
+        assert.equal(syms['tpl.js'].exports.includes('real'), true);
+        assert.equal(syms['re.js'].hasDefaultExport, true);
+        assert.equal((syms['re_barrel.js'].ambiguousExports || []).includes('out'), false);
+        assert.equal((syms['async_barrel.js'].ambiguousExports || []).includes('out'), true);
+        assert.equal(syms['ext_end.js'].hasDefaultExport, false);
+        assert.equal(syms['ext_end.js'].exports.includes('default'), false);
+        assert.equal(syms['ls.js'].hasDefaultExport, true);
+        assert.equal(syms['ls.js'].exports.includes('afterPs'), true);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R07 catalog: new object literal, comment spacing, spread require, nested template/class heritage, and Unicode line terminators', () => {
+    const cases = [
+        {
+            name: 'new object literal expression brace',
+            code: "new { C: class {}, n: {} / require('@krusch/toolkit/pg').count }.C;\n",
+            expectPg: true
+        },
+        {
+            name: 'same-line comment separates new and function',
+            code: "const x = new/**/function(){} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'same-line comment separates async and function',
+            code: "const x = async/**/function(){} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'directly spread require',
+            code: "const x = {...require('@krusch/toolkit/pg')};\n",
+            expectPg: true
+        },
+        {
+            name: 'template interpolation inside class heritage does not consume outer class',
+            code: "const x = class extends mixin`${{}}` {} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'unparenthesized nested class extends class',
+            code: "const x = class extends class {} {} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'unparenthesized nested class extends function',
+            code: "const x = class extends function() {} {} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'line comment terminated by U+2028',
+            code: "// comment\u2028function f(){}; require('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'line comment terminated by U+2029',
+            code: "// comment\u2029function f(){}; require('@krusch/toolkit/pg');\n",
+            expectPg: true
+        }
+    ];
+
+    for (const tc of cases) {
+        const res = scoreLegoBrickCoverage([{ filePath: 'src/r07.js', code: tc.code }]);
+        assert.equal(
+            res.data.sealedBrickIds.includes('pg'),
+            tc.expectPg,
+            `${tc.name}: expected pg=${tc.expectPg}, got ${JSON.stringify(res.data.sealedBrickIds)}`
+        );
+    }
+});
