@@ -471,6 +471,74 @@ def _schema_requests_integer(
         _seen_ids.discard(schema_id)
 
 
+def _coerce_nested_exact_ints(
+    val: Any,
+    parent_schema: Mapping[str, Any],
+    all_of_branches: Sequence[Mapping[str, Any]],
+) -> tuple[Any, bool]:
+    """Coerce nested exact-integer strings when parent or sibling allOf schemas request integer."""
+    if isinstance(val, Mapping):
+        parent_props = parent_schema.get("properties")
+        new_obj: dict[str, Any] | None = None
+        for k, v in val.items():
+            sub_schemas: list[Mapping[str, Any]] = []
+            if isinstance(parent_props, Mapping) and isinstance(parent_props.get(k), Mapping):
+                sub_schemas.append(parent_props[k])
+            for br in all_of_branches:
+                if isinstance(br, Mapping):
+                    bp = br.get("properties")
+                    if isinstance(bp, Mapping) and isinstance(bp.get(k), Mapping):
+                        sub_schemas.append(bp[k])
+            if not sub_schemas:
+                continue
+            if isinstance(v, str) and any(_schema_requests_integer(s) for s in sub_schemas):
+                parsed = _parse_exact_int_str(v)
+                if parsed is not None:
+                    if new_obj is None:
+                        new_obj = dict(val)
+                    new_obj[k] = parsed
+            elif isinstance(v, (Mapping, list)):
+                updated, changed = _coerce_nested_exact_ints(v, sub_schemas[0], sub_schemas[1:])
+                if changed:
+                    if new_obj is None:
+                        new_obj = dict(val)
+                    new_obj[k] = updated
+        if new_obj is not None:
+            return new_obj, True
+        return val, False
+
+    if isinstance(val, list):
+        item_schemas: list[Mapping[str, Any]] = []
+        parent_items = parent_schema.get("items")
+        if isinstance(parent_items, Mapping):
+            item_schemas.append(parent_items)
+        for br in all_of_branches:
+            if isinstance(br, Mapping) and isinstance(br.get("items"), Mapping):
+                item_schemas.append(br["items"])
+        if not item_schemas:
+            return val, False
+        req_int = any(_schema_requests_integer(s) for s in item_schemas)
+        new_list: list[Any] | None = None
+        for idx, item in enumerate(val):
+            if isinstance(item, str) and req_int:
+                parsed = _parse_exact_int_str(item)
+                if parsed is not None:
+                    if new_list is None:
+                        new_list = list(val)
+                    new_list[idx] = parsed
+            elif isinstance(item, (Mapping, list)):
+                updated, changed = _coerce_nested_exact_ints(item, item_schemas[0], item_schemas[1:])
+                if changed:
+                    if new_list is None:
+                        new_list = list(val)
+                    new_list[idx] = updated
+        if new_list is not None:
+            return new_list, True
+        return val, False
+
+    return val, False
+
+
 def _merge_scalar_candidate(
     original_val: Any,
     current: Any,
@@ -605,6 +673,10 @@ def _merge_out_accumulators(
     dst_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] | None,
     dst_item_schemas: list[Mapping[str, Any]] | None,
     dst_unique_items: list[bool] | None,
+    src_min_items: list[int | None] | None = None,
+    src_max_items: list[int | None] | None = None,
+    dst_min_items: list[int | None] | None = None,
+    dst_max_items: list[int | None] | None = None,
 ) -> None:
     if dst_declared is not None:
         dst_declared.update(src_declared)
@@ -624,6 +696,14 @@ def _merge_out_accumulators(
         dst_item_schemas.extend(src_item_schemas)
     if dst_unique_items is not None and src_unique_items[0]:
         dst_unique_items[0] = True
+    if dst_min_items is not None and src_min_items is not None and src_min_items[0] is not None:
+        dst_min_items[0] = (
+            src_min_items[0] if dst_min_items[0] is None else max(dst_min_items[0], src_min_items[0])
+        )
+    if dst_max_items is not None and src_max_items is not None and src_max_items[0] is not None:
+        dst_max_items[0] = (
+            src_max_items[0] if dst_max_items[0] is None else min(dst_max_items[0], src_max_items[0])
+        )
 
 
 def _validate_node(
@@ -648,6 +728,8 @@ def _validate_node(
     _out_additional_rules: list[tuple[frozenset[str], Mapping[str, Any]]] | None = None,
     _out_item_schemas: list[Mapping[str, Any]] | None = None,
     _out_unique_items: list[bool] | None = None,
+    _out_min_items: list[int | None] | None = None,
+    _out_max_items: list[int | None] | None = None,
 ) -> Any:
     if depth > max_depth:
         raise _SchemaBailoutError(
@@ -702,6 +784,8 @@ def _validate_node(
                         t_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
                         t_item_schemas: list[Mapping[str, Any]] = []
                         t_unique_items: list[bool] = [False]
+                        t_min_items: list[int | None] = [None]
+                        t_max_items: list[int | None] = [None]
                         trial_val = _validate_node(
                             substituted,
                             original_val,
@@ -723,6 +807,8 @@ def _validate_node(
                             _out_additional_rules=t_add_rules,
                             _out_item_schemas=t_item_schemas,
                             _out_unique_items=t_unique_items,
+                            _out_min_items=t_min_items,
+                            _out_max_items=t_max_items,
                         )
                         if not trial_issues:
                             _merge_out_accumulators(
@@ -734,6 +820,8 @@ def _validate_node(
                                 src_add_rules=t_add_rules,
                                 src_item_schemas=t_item_schemas,
                                 src_unique_items=t_unique_items,
+                                src_min_items=t_min_items,
+                                src_max_items=t_max_items,
                                 dst_declared=_out_declared_keys,
                                 dst_additional=_out_additional_keys,
                                 dst_allow_add=_out_allow_additional,
@@ -742,6 +830,8 @@ def _validate_node(
                                 dst_add_rules=_out_additional_rules,
                                 dst_item_schemas=_out_item_schemas,
                                 dst_unique_items=_out_unique_items,
+                                dst_min_items=_out_min_items,
+                                dst_max_items=_out_max_items,
                             )
                             return trial_val
                         branch_failures.append(trial_issues)
@@ -766,6 +856,8 @@ def _validate_node(
                     list[tuple[frozenset[str], Mapping[str, Any]]],
                     list[Mapping[str, Any]],
                     list[bool],
+                    list[int | None],
+                    list[int | None],
                 ] | None = None
                 one_of_failures: list[list[dict[str, Any]]] = []
                 for branch in branches:
@@ -780,6 +872,8 @@ def _validate_node(
                     t_add_rules = []
                     t_item_schemas = []
                     t_unique_items = [False]
+                    t_min_items = [None]
+                    t_max_items = [None]
                     trial_val = _validate_node(
                         substituted,
                         original_val,
@@ -801,6 +895,8 @@ def _validate_node(
                         _out_additional_rules=t_add_rules,
                         _out_item_schemas=t_item_schemas,
                         _out_unique_items=t_unique_items,
+                        _out_min_items=t_min_items,
+                        _out_max_items=t_max_items,
                     )
                     if not trial_issues:
                         match_count += 1
@@ -815,6 +911,8 @@ def _validate_node(
                                 t_add_rules,
                                 t_item_schemas,
                                 t_unique_items,
+                                t_min_items,
+                                t_max_items,
                             )
                     else:
                         one_of_failures.append(trial_issues)
@@ -848,6 +946,8 @@ def _validate_node(
                         w_add_rules,
                         w_item_schemas,
                         w_unique_items,
+                        w_min_items,
+                        w_max_items,
                     ) = winning_outs
                     _merge_out_accumulators(
                         src_declared=w_declared,
@@ -858,6 +958,8 @@ def _validate_node(
                         src_add_rules=w_add_rules,
                         src_item_schemas=w_item_schemas,
                         src_unique_items=w_unique_items,
+                        src_min_items=w_min_items,
+                        src_max_items=w_max_items,
                         dst_declared=_out_declared_keys,
                         dst_additional=_out_additional_keys,
                         dst_allow_add=_out_allow_additional,
@@ -866,6 +968,8 @@ def _validate_node(
                         dst_add_rules=_out_additional_rules,
                         dst_item_schemas=_out_item_schemas,
                         dst_unique_items=_out_unique_items,
+                        dst_min_items=_out_min_items,
+                        dst_max_items=_out_max_items,
                     )
                 return winning_val
             finally:
@@ -879,10 +983,15 @@ def _validate_node(
         branch_additional_schemas_by_key: dict[str, list[Mapping[str, Any]]] = {}
         branch_additional_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
         branch_item_schemas: list[Mapping[str, Any]] = []
+        branch_item_validated_val: list[Any] | None = None
         branch_unique_items = False
+        branch_min_items: int | None = None
+        branch_max_items: int | None = None
         branch_allow_additional = False
         branch_had_object_match = False
         branch_scalar_coerced = False
+        any_all_of_issue = False
+        all_of_branches: Sequence[Mapping[str, Any]] = ()
 
         # 1. Branchless `allOf` evaluation against original input
         if "allOf" in schema:
@@ -917,6 +1026,8 @@ def _validate_node(
                     b_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
                     b_item_schemas: list[Mapping[str, Any]] = []
                     b_unique_items: list[bool] = [False]
+                    b_min_items: list[int | None] = [None]
+                    b_max_items: list[int | None] = [None]
                     b_issues: list[dict[str, Any]] = []
                     candidate_val = _validate_node(
                         branch,
@@ -939,6 +1050,8 @@ def _validate_node(
                         _out_additional_rules=b_add_rules,
                         _out_item_schemas=b_item_schemas,
                         _out_unique_items=b_unique_items,
+                        _out_min_items=b_min_items,
+                        _out_max_items=b_max_items,
                     )
                     if b_issues and exact_int is not None:
                         retry_issues: list[dict[str, Any]] = []
@@ -961,6 +1074,59 @@ def _validate_node(
                             candidate_val = retry_val
                             current = exact_int
                             branch_scalar_coerced = True
+                    elif b_issues and coerce and isinstance(original_val, (Mapping, list)):
+                        nested_retry_input, nested_changed = _coerce_nested_exact_ints(
+                            original_val, schema, all_of_branches
+                        )
+                        if nested_changed:
+                            r_declared: set[str] = set()
+                            r_additional: set[str] = set()
+                            r_allow_add: list[bool] = [False]
+                            r_prop_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                            r_add_schemas: dict[str, list[Mapping[str, Any]]] = {}
+                            r_add_rules: list[tuple[frozenset[str], Mapping[str, Any]]] = []
+                            r_item_schemas: list[Mapping[str, Any]] = []
+                            r_unique_items: list[bool] = [False]
+                            r_min_items: list[int | None] = [None]
+                            r_max_items: list[int | None] = [None]
+                            retry_issues = []
+                            retry_val = _validate_node(
+                                branch,
+                                nested_retry_input,
+                                path=path,
+                                depth=depth,
+                                max_depth=max_depth,
+                                coerce=True,
+                                strip_unknown=strip_unknown,
+                                active_payload_ids=active_payload_ids,
+                                active_schema_ids=active_schema_ids,
+                                issues=retry_issues,
+                                _preserve_outer_keys=_preserve_outer_keys,
+                                _branch_budget=_branch_budget,
+                                _out_declared_keys=r_declared,
+                                _out_additional_keys=r_additional,
+                                _out_allow_additional=r_allow_add,
+                                _out_prop_schemas=r_prop_schemas,
+                                _out_additional_schemas_by_key=r_add_schemas,
+                                _out_additional_rules=r_add_rules,
+                                _out_item_schemas=r_item_schemas,
+                                _out_unique_items=r_unique_items,
+                                _out_min_items=r_min_items,
+                                _out_max_items=r_max_items,
+                            )
+                            if not retry_issues:
+                                b_issues = []
+                                b_declared = r_declared
+                                b_additional = r_additional
+                                b_allow_add = r_allow_add
+                                b_prop_schemas = r_prop_schemas
+                                b_add_schemas = r_add_schemas
+                                b_add_rules = r_add_rules
+                                b_item_schemas = r_item_schemas
+                                b_unique_items = r_unique_items
+                                b_min_items = r_min_items
+                                b_max_items = r_max_items
+                                candidate_val = retry_val
                     if b_issues:
                         any_all_of_issue = True
                         issues.extend(b_issues)
@@ -979,9 +1145,20 @@ def _validate_node(
                             if k in candidate_val:
                                 _merge_branch_override(branch_normalized_overrides, original_val, k, candidate_val[k])
                     elif isinstance(candidate_val, list):
-                        branch_item_schemas.extend(b_item_schemas)
+                        if b_item_schemas:
+                            branch_item_schemas.extend(b_item_schemas)
+                            if isinstance(original_val, list):
+                                branch_item_validated_val = candidate_val
                         if b_unique_items[0]:
                             branch_unique_items = True
+                        if b_min_items[0] is not None:
+                            branch_min_items = (
+                                b_min_items[0] if branch_min_items is None else max(branch_min_items, b_min_items[0])
+                            )
+                        if b_max_items[0] is not None:
+                            branch_max_items = (
+                                b_max_items[0] if branch_max_items is None else min(branch_max_items, b_max_items[0])
+                            )
                         if isinstance(original_val, list):
                             if not branch_scalar_coerced:
                                 current = candidate_val
@@ -993,6 +1170,14 @@ def _validate_node(
                             branch_item_schemas.extend(b_item_schemas)
                         if b_unique_items[0]:
                             branch_unique_items = True
+                        if b_min_items[0] is not None:
+                            branch_min_items = (
+                                b_min_items[0] if branch_min_items is None else max(branch_min_items, b_min_items[0])
+                            )
+                        if b_max_items[0] is not None:
+                            branch_max_items = (
+                                b_max_items[0] if branch_max_items is None else min(branch_max_items, b_max_items[0])
+                            )
                         current, branch_scalar_coerced = _merge_scalar_candidate(
                             original_val, current, branch_scalar_coerced, candidate_val
                         )
@@ -1064,6 +1249,7 @@ def _validate_node(
                         path,
                     )
 
+            pre_coerce = current
             if not any(_matches_single_type(t, current) for t in expected_types) and coerce:
                 current = _try_coerce_value(expected_types, current)
 
@@ -1080,6 +1266,31 @@ def _validate_node(
                     }
                 )
                 return current
+
+            if (
+                all_of_branches
+                and not any_all_of_issue
+                and (current != pre_coerce or type(current) is not type(pre_coerce))
+                and not isinstance(pre_coerce, (Mapping, list, tuple, set, frozenset))
+                and not isinstance(current, (Mapping, list, tuple, set, frozenset))
+            ):
+                for branch in all_of_branches:
+                    recheck_issues: list[dict[str, Any]] = []
+                    _validate_node(
+                        branch,
+                        current,
+                        path=path,
+                        depth=depth,
+                        max_depth=max_depth,
+                        coerce=False,
+                        strip_unknown=strip_unknown,
+                        active_payload_ids=active_payload_ids,
+                        active_schema_ids=active_schema_ids,
+                        issues=recheck_issues,
+                        _branch_budget=_branch_budget,
+                    )
+                    if recheck_issues:
+                        issues.extend(recheck_issues)
 
         # 3. `const` & `enum` constraints (bool-safe equality)
         if "const" in schema and not _json_equals(current, schema["const"]):
@@ -1195,21 +1406,47 @@ def _validate_node(
         # 6. Array constraints
         if isinstance(current, list):
             min_items = schema.get("minItems")
-            if _is_valid_json_int(min_items) and len(current) < min_items:
+            effective_min_items = min_items if _is_valid_json_int(min_items) else None
+            if branch_min_items is not None:
+                effective_min_items = (
+                    branch_min_items
+                    if effective_min_items is None
+                    else max(effective_min_items, branch_min_items)
+                )
+            if _out_min_items is not None and effective_min_items is not None:
+                _out_min_items[0] = (
+                    effective_min_items
+                    if _out_min_items[0] is None
+                    else max(_out_min_items[0], effective_min_items)
+                )
+            if effective_min_items is not None and len(current) < effective_min_items:
                 issues.append(
                     {
                         "path": path,
                         "code": "MIN_ITEMS",
-                        "message": f"Array at {path} length ({len(current)}) is less than minItems ({min_items})",
+                        "message": f"Array at {path} length ({len(current)}) is less than minItems ({effective_min_items})",
                     }
                 )
             max_items = schema.get("maxItems")
-            if _is_valid_json_int(max_items) and len(current) > max_items:
+            effective_max_items = max_items if _is_valid_json_int(max_items) else None
+            if branch_max_items is not None:
+                effective_max_items = (
+                    branch_max_items
+                    if effective_max_items is None
+                    else min(effective_max_items, branch_max_items)
+                )
+            if _out_max_items is not None and effective_max_items is not None:
+                _out_max_items[0] = (
+                    effective_max_items
+                    if _out_max_items[0] is None
+                    else min(_out_max_items[0], effective_max_items)
+                )
+            if effective_max_items is not None and len(current) > effective_max_items:
                 issues.append(
                     {
                         "path": path,
                         "code": "MAX_ITEMS",
-                        "message": f"Array at {path} length ({len(current)}) exceeds maxItems ({max_items})",
+                        "message": f"Array at {path} length ({len(current)}) exceeds maxItems ({effective_max_items})",
                     }
                 )
 
@@ -1249,29 +1486,45 @@ def _validate_node(
                         )
                     )
             elif len(all_item_schemas) == 1:
-                single_item_schema = all_item_schemas[0]
-                for idx, item in enumerate(current):
-                    raw_item = (
-                        original_val[idx]
-                        if isinstance(original_val, (list, tuple)) and idx < len(original_val)
-                        else item
-                    )
-                    out_items.append(
-                        _validate_node(
-                            single_item_schema,
-                            raw_item,
-                            path=f"{path}[{idx}]",
-                            depth=depth + 1,
-                            max_depth=max_depth,
-                            coerce=coerce,
-                            strip_unknown=strip_unknown,
-                            active_payload_ids=active_payload_ids,
-                            active_schema_ids=active_schema_ids,
-                            issues=issues,
-                            _preserve_outer_keys=_preserve_outer_keys,
-                            _branch_budget=_branch_budget,
+                if (
+                    isinstance(original_val, list)
+                    and not isinstance(item_schema, Mapping)
+                    and branch_item_validated_val is not None
+                    and not any_all_of_issue
+                    and (
+                        _preserve_outer_keys
+                        or not strip_unknown
+                        or not any(
+                            isinstance(el, (Mapping, list, tuple, set, frozenset))
+                            for el in branch_item_validated_val
                         )
                     )
+                ):
+                    out_items = list(branch_item_validated_val)
+                else:
+                    single_item_schema = all_item_schemas[0]
+                    for idx, item in enumerate(current):
+                        raw_item = (
+                            original_val[idx]
+                            if isinstance(original_val, (list, tuple)) and idx < len(original_val)
+                            else item
+                        )
+                        out_items.append(
+                            _validate_node(
+                                single_item_schema,
+                                raw_item,
+                                path=f"{path}[{idx}]",
+                                depth=depth + 1,
+                                max_depth=max_depth,
+                                coerce=coerce,
+                                strip_unknown=strip_unknown,
+                                active_payload_ids=active_payload_ids,
+                                active_schema_ids=active_schema_ids,
+                                issues=issues,
+                                _preserve_outer_keys=_preserve_outer_keys,
+                                _branch_budget=_branch_budget,
+                            )
+                        )
             else:
                 for idx, item in enumerate(current):
                     out_items.append(
@@ -1628,6 +1881,18 @@ def _validate_node(
                 if isinstance(schema.get("items"), Mapping):
                     _out_item_schemas.append(schema["items"])
                 _out_item_schemas.extend(branch_item_schemas)
+            local_min = schema.get("minItems")
+            eff_min = local_min if _is_valid_json_int(local_min) else None
+            if branch_min_items is not None:
+                eff_min = branch_min_items if eff_min is None else max(eff_min, branch_min_items)
+            if _out_min_items is not None and eff_min is not None:
+                _out_min_items[0] = eff_min if _out_min_items[0] is None else max(_out_min_items[0], eff_min)
+            local_max = schema.get("maxItems")
+            eff_max = local_max if _is_valid_json_int(local_max) else None
+            if branch_max_items is not None:
+                eff_max = branch_max_items if eff_max is None else min(eff_max, branch_max_items)
+            if _out_max_items is not None and eff_max is not None:
+                _out_max_items[0] = eff_max if _out_max_items[0] is None else min(_out_max_items[0], eff_max)
             if payload_id is not None:
                 active_payload_ids.discard(payload_id)
                 payload_id = None

@@ -1585,3 +1585,64 @@ def test_schema_r06_exact_combinator_substitution_regressions() -> None:
     res_budget = validate_json_schema(adversarial, 1)
     assert res_budget["ok"] is False
     assert res_budget["error"]["code"] == "SCHEMA_BRANCH_LIMIT"
+
+
+def test_r07_schema_parent_coercion_budget_tuple_bounds_and_nested_exact_int() -> None:
+    # R07 P1-01 (Carbon + Astra): parent coercion rechecks branchless allOf scalar constraints
+    res_p1_01 = validate_json_schema(
+        {"type": "integer", "anyOf": [{"maximum": 9007199254740992}]},
+        "9007199254740993",
+        coerce=True,
+    )
+    assert res_p1_01["ok"] is False, res_p1_01
+    assert "MAXIMUM" in _collect_issue_codes(res_p1_01["error"]["details"]["issues"])
+
+    # R07 P1-02 (Astra): single allOf items branch avoids redundant re-validation under budget
+    res_p1_02 = validate_json_schema(
+        {"allOf": [{"items": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}]},
+        [1] * 65,
+    )
+    assert res_p1_02["ok"] is True, res_p1_02
+    assert len(res_p1_02["data"]) == 65
+
+    # R07 P1-03 (Astra): tuple coercion preserves branch-local minItems/maxItems
+    res_p1_03_min = validate_json_schema(
+        {"type": "array", "anyOf": [{"items": {"type": "integer"}, "minItems": 2, "uniqueItems": True}, {}]},
+        ("1",),
+        coerce=True,
+    )
+    assert res_p1_03_min["ok"] is True, res_p1_03_min
+    assert res_p1_03_min["data"] == ["1"]
+
+    res_p1_03_max = validate_json_schema(
+        {"type": "array", "anyOf": [{"items": {"type": "integer"}, "maxItems": 1}, {}]},
+        ("1", "2"),
+        coerce=True,
+    )
+    assert res_p1_03_max["ok"] is True, res_p1_03_max
+    assert res_p1_03_max["data"] == ["1", "2"]
+
+    # R07 P1-04 (Astra): nested property & array item exact-integer retry preserves precision
+    res_p1_04_obj = validate_json_schema(
+        {
+            "properties": {"x": {"type": "integer"}},
+            "anyOf": [{"properties": {"x": {"type": "number", "minimum": 9007199254740993}}}],
+        },
+        {"x": "9007199254740993"},
+        coerce=True,
+    )
+    assert res_p1_04_obj["ok"] is True, res_p1_04_obj
+    assert res_p1_04_obj["data"] == {"x": 9007199254740993}
+    assert type(res_p1_04_obj["data"]["x"]) is int
+
+    res_p1_04_arr = validate_json_schema(
+        {
+            "items": {"type": "integer"},
+            "anyOf": [{"items": {"type": "number", "minimum": 9007199254740993}}],
+        },
+        ["9007199254740993"],
+        coerce=True,
+    )
+    assert res_p1_04_arr["ok"] is True, res_p1_04_arr
+    assert res_p1_04_arr["data"] == [9007199254740993]
+    assert type(res_p1_04_arr["data"][0]) is int
