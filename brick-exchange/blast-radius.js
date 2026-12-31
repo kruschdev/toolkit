@@ -123,18 +123,118 @@ function stripCommentsPreservingStrings(source) {
         }
         if (ch === '/' && next === '/') {
             while (i < len && source[i] !== '\n') {
+                out += ' ';
                 i += 1;
             }
             continue;
         }
         if (ch === '/' && next === '*') {
+            out += '  ';
             i += 2;
             while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-                if (source[i] === '\n') out += '\n';
+                out += source[i] === '\n' ? '\n' : ' ';
                 i += 1;
             }
-            i += 2;
+            if (i < len) {
+                out += '  ';
+                i += 2;
+            }
             continue;
+        }
+        out += ch;
+        i += 1;
+    }
+    return out;
+}
+
+/**
+ * Mask string and template literal text bodies with spaces (preserving quotes, newlines,
+ * and template `${...}` interpolation code) so declaration regexes never match inside literals.
+ *
+ * @param {string} source
+ * @returns {string}
+ */
+function maskStringAndTemplateBodies(source) {
+    let out = '';
+    let i = 0;
+    const len = source.length;
+    const templateBraceStack = [];
+
+    const scanTemplateBody = () => {
+        while (i < len) {
+            const c = source[i];
+            if (c === '\\' && i + 1 < len) {
+                const nextChar = source[i + 1];
+                out += nextChar === '\n' ? ' \n' : '  ';
+                i += 2;
+                continue;
+            }
+            if (c === '$' && source[i + 1] === '{') {
+                out += '${';
+                i += 2;
+                templateBraceStack.push(0);
+                return;
+            }
+            if (c === '`') {
+                out += '`';
+                i += 1;
+                return;
+            }
+            out += c === '\n' ? '\n' : ' ';
+            i += 1;
+        }
+    };
+
+    while (i < len) {
+        const ch = source[i];
+        if (ch === "'" || ch === '"') {
+            const quote = ch;
+            out += ch;
+            i += 1;
+            while (i < len) {
+                const c = source[i];
+                if (c === '\\' && i + 1 < len) {
+                    const nextChar = source[i + 1];
+                    out += nextChar === '\n' ? ' \n' : '  ';
+                    i += 2;
+                    continue;
+                }
+                if (c === quote) {
+                    out += c;
+                    i += 1;
+                    break;
+                }
+                out += c === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            continue;
+        }
+        if (ch === '`') {
+            out += '`';
+            i += 1;
+            scanTemplateBody();
+            continue;
+        }
+        if (templateBraceStack.length > 0) {
+            if (ch === '{') {
+                templateBraceStack[templateBraceStack.length - 1] += 1;
+                out += '{';
+                i += 1;
+                continue;
+            }
+            if (ch === '}') {
+                if (templateBraceStack[templateBraceStack.length - 1] > 0) {
+                    templateBraceStack[templateBraceStack.length - 1] -= 1;
+                    out += '}';
+                    i += 1;
+                    continue;
+                }
+                templateBraceStack.pop();
+                out += '}';
+                i += 1;
+                scanTemplateBody();
+                continue;
+            }
         }
         out += ch;
         i += 1;
@@ -179,6 +279,7 @@ function parseFileSymbolsAndImports(source, relPath) {
     }
 
     const cleaned = stripCommentsPreservingStrings(source);
+    const codeOnly = maskStringAndTemplateBodies(cleaned);
 
     // Optional Tree-sitter CST symbol enrichment when runtime is warm
     if (isTreeSitterReady()) {
@@ -202,13 +303,13 @@ function parseFileSymbolsAndImports(source, relPath) {
     const namedReExports = [];
     const localExportAliases = new Map();
 
-    if (/\bexport\s+default\b/.test(cleaned) || /\bmodule\.exports\s*=/.test(cleaned)) {
+    if (/\bexport\s+default\b/.test(codeOnly) || /\bmodule\.exports\s*=/.test(codeOnly)) {
         hasDefaultExport = true;
         exportsSet.add('default');
     }
 
-    const defaultNamedFn = /\bexport\s+default\s+(?:async\s+)?function\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(cleaned);
-    const defaultNamedCls = /\bexport\s+default\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(cleaned);
+    const defaultNamedFn = /\bexport\s+default\s+(?:async\s+)?function(?:\s*\*\s*|\s+)([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(codeOnly);
+    const defaultNamedCls = /\bexport\s+default\s+class\s+([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(codeOnly);
     if (defaultNamedFn) {
         localExportAliases.set('default', defaultNamedFn[1]);
     } else if (defaultNamedCls && defaultNamedCls[1] !== 'extends') {
@@ -591,7 +692,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
         }
     }
 
-    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string>, unresolved: Set<string> }>} */
+    /** @type {Map<string, { bindings: Map<string, Set<string>>, ambiguous: Set<string>, unresolved: Set<string>, unresolvedDefault: boolean }>} */
     const resolvedState = new Map();
     /** @type {Set<string>} */
     const unresolvedCyclicBindings = new Set();
@@ -620,7 +721,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                     bindings.set(sym, new Set([`${filePath}::${canonicalLocal}`]));
                 }
             }
-            resolvedState.set(filePath, { bindings, ambiguous, unresolved });
+            resolvedState.set(filePath, { bindings, ambiguous, unresolved, unresolvedDefault: false });
         }
 
         let changed = true;
@@ -650,7 +751,12 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                                 } else if (
                                     !sccSet.has(entry.targetFile) &&
                                     !sub.unresolved.has(entry.localName) &&
-                                    !unresolvedCyclicBindings.has(`${entry.targetFile}::${entry.localName}`)
+                                    !unresolvedCyclicBindings.has(`${entry.targetFile}::${entry.localName}`) &&
+                                    !(
+                                        entry.localName === 'default' &&
+                                        (sub.unresolvedDefault ||
+                                            (!sub.bindings.has('default') && starReExportsByFile.has(entry.targetFile)))
+                                    )
                                 ) {
                                     origins.add(`${entry.targetFile}::${entry.localName}`);
                                 }
@@ -724,6 +830,16 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                             changed = true;
                         }
                     }
+                    if (
+                        sub.unresolvedDefault &&
+                        !directSet.has('default') &&
+                        !st.bindings.has('default') &&
+                        !st.ambiguous.has('default') &&
+                        !st.unresolvedDefault
+                    ) {
+                        st.unresolvedDefault = true;
+                        changed = true;
+                    }
                     for (const unresSym of sub.unresolved) {
                         if (
                             unresSym === 'default' ||
@@ -752,6 +868,7 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             for (const sym of namedReExportMap.keys()) {
                 if (!st.ambiguous.has(sym) && !st.bindings.has(sym) && !st.unresolved.has(sym)) {
                     st.unresolved.add(sym);
+                    if (sym === 'default') st.unresolvedDefault = true;
                     unresolvedCyclicBindings.add(`${filePath}::${sym}`);
                     unresolvedChanged = true;
                 }
@@ -765,6 +882,16 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                 for (const starTarget of starReExportsByFile.get(filePath) || []) {
                     const sub = resolvedState.get(starTarget);
                     if (!sub) continue;
+                    if (
+                        sub.unresolvedDefault &&
+                        !directSet.has('default') &&
+                        !st.bindings.has('default') &&
+                        !st.ambiguous.has('default') &&
+                        !st.unresolvedDefault
+                    ) {
+                        st.unresolvedDefault = true;
+                        unresolvedChanged = true;
+                    }
                     for (const unresSym of sub.unresolved) {
                         if (
                             unresSym === 'default' ||

@@ -1654,3 +1654,279 @@ test('R05 #4-#7 catalog: pendingPropAccess, update-op braces, statement blocks, 
         );
     }
 });
+
+// ============================================================================
+// R06 Lens 4 Regression Tests
+// ============================================================================
+
+test('R06 #1-#2 blast-radius: default declaration masking (comments, strings, templates), generator*x, and Unicode identifiers', () => {
+    withTempDir((dir) => {
+        // Generator without space after `*`
+        fs.writeFileSync(
+            path.join(dir, 'gen.js'),
+            'export default function*x(){}\nexport { x as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'gen-b1.js'), "export { default as out } from './gen.js';\n");
+        fs.writeFileSync(path.join(dir, 'gen-b2.js'), "export { alias as out } from './gen.js';\n");
+        fs.writeFileSync(path.join(dir, 'gen-barrel.js'), "export * from './gen-b1.js';\nexport * from './gen-b2.js';\n");
+
+        // Comment between `function` and name must become spaces to preserve token boundary
+        fs.writeFileSync(
+            path.join(dir, 'cmt.js'),
+            'export default function/*c*/y(){}\nexport { y as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'cmt-b1.js'), "export { default as out } from './cmt.js';\n");
+        fs.writeFileSync(path.join(dir, 'cmt-b2.js'), "export { alias as out } from './cmt.js';\n");
+        fs.writeFileSync(path.join(dir, 'cmt-barrel.js'), "export * from './cmt-b1.js';\nexport * from './cmt-b2.js';\n");
+
+        // Unicode identifiers for function and class default exports
+        fs.writeFileSync(
+            path.join(dir, 'uni-fn.js'),
+            'export default function café(){}\nexport { café as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'uni-fn-b1.js'), "export { default as out } from './uni-fn.js';\n");
+        fs.writeFileSync(path.join(dir, 'uni-fn-b2.js'), "export { alias as out } from './uni-fn.js';\n");
+        fs.writeFileSync(path.join(dir, 'uni-fn-barrel.js'), "export * from './uni-fn-b1.js';\nexport * from './uni-fn-b2.js';\n");
+
+        fs.writeFileSync(
+            path.join(dir, 'uni-cls.js'),
+            'export default class Café {}\nexport { Café as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'uni-cls-b1.js'), "export { default as out } from './uni-cls.js';\n");
+        fs.writeFileSync(path.join(dir, 'uni-cls-b2.js'), "export { alias as out } from './uni-cls.js';\n");
+        fs.writeFileSync(path.join(dir, 'uni-cls-barrel.js'), "export * from './uni-cls-b1.js';\nexport * from './uni-cls-b2.js';\n");
+
+        // String and template literals containing decoy `export default function other() {}`
+        fs.writeFileSync(
+            path.join(dir, 'str-decoy.js'),
+            'const example="export default function other() {}";\nexport default function x(){}\nexport { x as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'str-b1.js'), "export { default as out } from './str-decoy.js';\n");
+        fs.writeFileSync(path.join(dir, 'str-b2.js'), "export { alias as out } from './str-decoy.js';\n");
+        fs.writeFileSync(path.join(dir, 'str-barrel.js'), "export * from './str-b1.js';\nexport * from './str-b2.js';\n");
+
+        fs.writeFileSync(
+            path.join(dir, 'tpl-decoy.js'),
+            'const example=`export default function other() {}`;\nexport default function x(){}\nexport { x as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'tpl-b1.js'), "export { default as out } from './tpl-decoy.js';\n");
+        fs.writeFileSync(path.join(dir, 'tpl-b2.js'), "export { alias as out } from './tpl-decoy.js';\n");
+        fs.writeFileSync(path.join(dir, 'tpl-barrel.js'), "export * from './tpl-b1.js';\nexport * from './tpl-b2.js';\n");
+
+        fs.writeFileSync(
+            path.join(dir, 'nested-tpl.js'),
+            'const s = `a ${`export default function fake() {}`} b`;\nexport default class Real {}\nexport { Real as alias };\n'
+        );
+        fs.writeFileSync(path.join(dir, 'nt-b1.js'), "export { default as out } from './nested-tpl.js';\n");
+        fs.writeFileSync(path.join(dir, 'nt-b2.js'), "export { alias as out } from './nested-tpl.js';\n");
+        fs.writeFileSync(path.join(dir, 'nt-barrel.js'), "export * from './nt-b1.js';\nexport * from './nt-b2.js';\n");
+
+        // Anonymous subclass with comment before `extends` must not alias `default` to `extends`
+        fs.writeFileSync(path.join(dir, 'base.js'), 'export class Base {}\nexport const extendsVal = 1;\n');
+        fs.writeFileSync(
+            path.join(dir, 'anon-cmt.js'),
+            "import { Base } from './base.js';\nexport default class/*c*/extends Base {}\n"
+        );
+
+        const graph = extractRepoAstGraph(dir);
+        for (const barrel of [
+            'gen-barrel.js',
+            'cmt-barrel.js',
+            'uni-fn-barrel.js',
+            'uni-cls-barrel.js',
+            'str-barrel.js',
+            'tpl-barrel.js',
+            'nt-barrel.js'
+        ]) {
+            assert.deepEqual(graph.symbolsByFile[barrel].exports, ['out'], `${barrel} should export out`);
+            assert.equal(graph.symbolsByFile[barrel].ambiguousExports, undefined, `${barrel} should not be ambiguous`);
+        }
+        assert.equal(graph.symbolsByFile['anon-cmt.js'].hasDefaultExport, true);
+        assert.ok(graph.symbolsByFile['anon-cmt.js'].exports.includes('default'));
+    });
+});
+
+test('R06 #3 blast-radius: default-cycle provenance suppressed through star intermediaries', () => {
+    withTempDir((dir) => {
+        fs.writeFileSync(path.join(dir, 'a.js'), "export { default } from './b.js';\n");
+        fs.writeFileSync(path.join(dir, 'b.js'), "export { default } from './a.js';\n");
+        fs.writeFileSync(path.join(dir, 'c.js'), "export * from './a.js';\n");
+        fs.writeFileSync(path.join(dir, 'c2.js'), "export * from './c.js';\n");
+        fs.writeFileSync(path.join(dir, 'd.js'), "export { default } from './c2.js';\n");
+        fs.writeFileSync(path.join(dir, 'e.js'), "export { default } from './d.js';\n");
+
+        // Positive control: star barrel that also declares its own real default export
+        fs.writeFileSync(path.join(dir, 'c-real.js'), "export * from './a.js';\nexport default function real() {}\n");
+        fs.writeFileSync(path.join(dir, 'd-real.js'), "export { default } from './c-real.js';\n");
+
+        const graph = extractRepoAstGraph(dir);
+        for (const f of ['a.js', 'b.js', 'c.js', 'c2.js', 'd.js', 'e.js']) {
+            assert.deepEqual(graph.symbolsByFile[f].exports, [], `${f} should not synthesize default`);
+            assert.equal(graph.symbolsByFile[f].hasDefaultExport, false, `${f}.hasDefaultExport should be false`);
+            assert.equal(graph.symbolsByFile[f].ambiguousExports, undefined, `${f} should not be ambiguous`);
+        }
+        assert.deepEqual(graph.symbolsByFile['d-real.js'].exports, ['default']);
+        assert.equal(graph.symbolsByFile['d-real.js'].hasDefaultExport, true);
+    });
+});
+
+test('R06 #4-#9 catalog: decimal ternary, expr prefixes, spread, template interpolation, nested fn/class stack, and restricted newlines', () => {
+    const cases = [
+        // #4 Decimal ternary vs optional chaining
+        {
+            name: 'decimal ternary ?.5:{} division',
+            code: "const z = flag?.5:{} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'decimal ternary ?.05:function(){} division',
+            code: "const z = flag?.05:function(){} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'decimal ternary ?.5:class{} division',
+            code: "const z = flag?.5:class{} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        // #5 + Carbon P1-2 Missing expression prefixes
+        {
+            name: 'division before object literal division',
+            code: "const z = 1 / {} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'case object literal division',
+            code: "switch (x) { case {} / require('@krusch/toolkit/pg').count: break; }\n",
+            expectPg: true
+        },
+        {
+            name: 'case newline object literal division',
+            code: "switch (x) { case\n{} / require('@krusch/toolkit/pg').count: break; }\n",
+            expectPg: true
+        },
+        {
+            name: 'new function expression division',
+            code: "const n = new function() { return 12; } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'new class expression division',
+            code: "const n = new class { valueOf() { return 12; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'new newline function expression division',
+            code: "const n = new\nfunction() { return 12; } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        // #6 Spread `...`
+        {
+            name: 'spread function expression division',
+            code: "const z = { ...function(){} / require('@krusch/toolkit/pg').count };\n",
+            expectPg: true
+        },
+        {
+            name: 'spread object literal division',
+            code: "const z = { ...{} / require('@krusch/toolkit/pg').count };\n",
+            expectPg: true
+        },
+        {
+            name: 'spread class expression division',
+            code: "const z = { ...class{} / require('@krusch/toolkit/pg').count };\n",
+            expectPg: true
+        },
+        {
+            name: 'spread async function expression division',
+            code: "const z = { ...async function(){} / require('@krusch/toolkit/pg').count };\n",
+            expectPg: true
+        },
+        // #7 Template interpolation expression context
+        {
+            name: 'template interpolation object division',
+            code: "const z = `x${{} / require('@krusch/toolkit/pg').count}`;\n",
+            expectPg: true
+        },
+        {
+            name: 'template interpolation function division',
+            code: "const z = `x${function(){} / require('@krusch/toolkit/pg').count}`;\n",
+            expectPg: true
+        },
+        {
+            name: 'template interpolation class division',
+            code: "const z = `x${class{} / require('@krusch/toolkit/pg').count}`;\n",
+            expectPg: true
+        },
+        {
+            name: 'template interpolation async function division',
+            code: "const z = `x${async function(){} / require('@krusch/toolkit/pg').count}`;\n",
+            expectPg: true
+        },
+        // #8 + Carbon P1-1 Nested function/class expression stack
+        {
+            name: 'nested function expression in default param',
+            code: "const z = function(a=function(){}){} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'nested class expression in extends ternary',
+            code: "const n = class extends (a ? class {} : Base) { static valueOf() { return 12; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'triple nested function/class expression',
+            code: "const z = function(a = function(b = class {}){}) {} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        {
+            name: 'class expression with computed extends class',
+            code: "const n = class Outer extends Bar[class {}] { static valueOf() { return 12; } } / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        },
+        // #9 Line terminators invalidating async/return/yield expression context
+        {
+            name: 'async newline function declaration then regex with backtick',
+            code: "const a = async\nfunction f(){}\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'return newline empty block then regex with backtick',
+            code: "if (ok) return\n{}\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'async multiline comment function declaration then regex with backtick',
+            code: "const a = async /* multi\nline */ function f(){}\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'return multiline comment block then regex with backtick',
+            code: "if (ok) return /* multi\nline */ {}\n/`/.test(s);\nrequire('@krusch/toolkit/pg');\n",
+            expectPg: true
+        },
+        {
+            name: 'yield newline block then regex with backtick',
+            code: "function* g() { yield\n{}\n/`/.test(s);\nrequire('@krusch/toolkit/pg'); }\n",
+            expectPg: true
+        },
+        {
+            name: 'return newline function declaration then regex with backtick',
+            code: "function f() { return\nfunction inner(){}\n/`/.test(s);\nrequire('@krusch/toolkit/pg'); }\n",
+            expectPg: true
+        },
+        // Positive control: same-line comment preserves async function expression
+        {
+            name: 'async single-line comment function expression division',
+            code: "const a = async /* same line */ function(){} / require('@krusch/toolkit/pg').count;\n",
+            expectPg: true
+        }
+    ];
+
+    for (const tc of cases) {
+        const res = scoreLegoBrickCoverage([{ filePath: 'src/case.js', code: tc.code }]);
+        assert.equal(
+            res.data.sealedBrickIds.includes('pg'),
+            tc.expectPg,
+            `${tc.name}: expected pg=${tc.expectPg}, got ${JSON.stringify(res.data.sealedBrickIds)}`
+        );
+    }
+});

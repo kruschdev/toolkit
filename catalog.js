@@ -2811,9 +2811,16 @@ const JS_REGEX_PREFIX_KEYWORDS = new Set([
 ]);
 
 const JS_EXPR_BRACE_PREFIX_KEYWORDS = new Set([
-    'return', 'throw', 'typeof', 'void', 'delete',
+    'return', 'throw', 'case', 'typeof', 'void', 'delete',
     'in', 'of', 'instanceof', 'yield', 'await'
 ]);
+
+const JS_EXPR_WORD_PREFIX_KEYWORDS = new Set([
+    ...JS_EXPR_BRACE_PREFIX_KEYWORDS,
+    'new'
+]);
+
+const JS_RESTRICTED_NEWLINE_KEYWORDS = new Set(['return', 'throw', 'yield']);
 
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
@@ -2829,15 +2836,17 @@ function createJsSlashTracker() {
     let lastWasArrow = false;
     let lastWasUpdateOp = false;
     let lastWasRegex = false;
+    let lastWasSpread = false;
+    let lastWasTemplateExprStart = false;
+    let sawLineTerminator = false;
     let lastCloseWasControlParen = false;
     let lastCloseWasBlockBrace = false;
     let lastColonWasExpr = false;
     let questionAdjacent = false;
     let ternaryDepth = 0;
     let pendingAsyncExpr = false;
-    /** @type {'function' | 'class' | null} */
-    let pendingFnOrClassExpr = null;
-    let pendingFnOrClassBaseDepth = 0;
+    /** @type {Array<{ kind: 'function' | 'class', baseDepth: number }>} */
+    const pendingFnOrClassStack = [];
     /** @type {Array<{ isControl: boolean, savedTernary: number }>} */
     const parenStack = [];
     /** @type {number[]} */
@@ -2847,8 +2856,19 @@ function createJsSlashTracker() {
 
     const currentDepth = () => parenStack.length + bracketTernaryStack.length + braceStack.length;
 
+    const pruneStalePendingFnOrClass = () => {
+        const depth = currentDepth();
+        while (
+            pendingFnOrClassStack.length > 0 &&
+            pendingFnOrClassStack[pendingFnOrClassStack.length - 1].baseDepth > depth
+        ) {
+            pendingFnOrClassStack.pop();
+        }
+    };
+
     const isExprStartBeforeWord = () => {
         if (lastWasUpdateOp) return false;
+        if (lastWasSpread || lastWasTemplateExprStart) return true;
         if (lastSigChar === '') return false;
         if (lastSigChar === ':') return lastColonWasExpr;
         if (lastSigChar === ')') return false;
@@ -2859,7 +2879,8 @@ function createJsSlashTracker() {
         return (
             /[a-zA-Z_$]/.test(lastSigChar) &&
             !lastWordWasProp &&
-            JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)
+            !(sawLineTerminator && JS_RESTRICTED_NEWLINE_KEYWORDS.has(lastWord)) &&
+            JS_EXPR_WORD_PREFIX_KEYWORDS.has(lastWord)
         );
     };
 
@@ -2878,17 +2899,15 @@ function createJsSlashTracker() {
                 if (word === 'async') {
                     pendingAsyncExpr = startsExpr;
                 } else if (word === 'function') {
-                    const isExpr = startsExpr || pendingAsyncExpr;
+                    const isExpr = startsExpr || (pendingAsyncExpr && !sawLineTerminator);
                     pendingAsyncExpr = false;
                     if (isExpr) {
-                        pendingFnOrClassExpr = 'function';
-                        pendingFnOrClassBaseDepth = currentDepth();
+                        pendingFnOrClassStack.push({ kind: 'function', baseDepth: currentDepth() });
                     }
                 } else if (word === 'class') {
                     pendingAsyncExpr = false;
                     if (startsExpr) {
-                        pendingFnOrClassExpr = 'class';
-                        pendingFnOrClassBaseDepth = currentDepth();
+                        pendingFnOrClassStack.push({ kind: 'class', baseDepth: currentDepth() });
                     }
                 } else {
                     pendingAsyncExpr = false;
@@ -2907,6 +2926,9 @@ function createJsSlashTracker() {
         lastWasArrow = false;
         lastWasUpdateOp = false;
         lastWasRegex = false;
+        lastWasSpread = false;
+        lastWasTemplateExprStart = false;
+        sawLineTerminator = false;
         lastCloseWasControlParen = false;
         lastCloseWasBlockBrace = false;
         lastColonWasExpr = false;
@@ -2916,9 +2938,16 @@ function createJsSlashTracker() {
 
     return {
         flushWord,
+        markLineTerminator() {
+            flushWord();
+            questionAdjacent = false;
+            sawLineTerminator = true;
+            pendingAsyncExpr = false;
+        },
         canStartRegex() {
             flushWord();
             if (lastWasUpdateOp) return false;
+            if (lastWasSpread || lastWasTemplateExprStart) return true;
             if (lastSigChar === '') return true;
             if (lastSigChar === ')') return lastCloseWasControlParen;
             if (lastSigChar === '}') return lastCloseWasBlockBrace;
@@ -2941,6 +2970,13 @@ function createJsSlashTracker() {
         markTemplateStart() {
             pendingPropAccess = false;
             resetNonValue('{');
+            lastWasTemplateExprStart = true;
+        },
+        markSpread() {
+            flushWord();
+            pendingPropAccess = false;
+            resetNonValue('.');
+            lastWasSpread = true;
         },
         markUpdateOp(sigChar) {
             flushWord();
@@ -2954,18 +2990,21 @@ function createJsSlashTracker() {
             resetNonValue('>');
             lastWasArrow = true;
         },
-        pushChar(ch) {
+        pushChar(ch, nextCh = '') {
             if (/[a-zA-Z0-9_$]/.test(ch)) {
                 if (!wordBuf) {
                     currentWordWasProp = pendingPropAccess;
                     pendingPropAccess = false;
                     currentWordStartsExpr = !currentWordWasProp && isExprStartBeforeWord();
+                    sawLineTerminator = false;
                 }
                 wordBuf += ch;
                 lastSigChar = ch;
                 lastWasArrow = false;
                 lastWasUpdateOp = false;
                 lastWasRegex = false;
+                lastWasSpread = false;
+                lastWasTemplateExprStart = false;
                 lastCloseWasControlParen = false;
                 lastCloseWasBlockBrace = false;
                 lastColonWasExpr = false;
@@ -2975,11 +3014,16 @@ function createJsSlashTracker() {
             flushWord();
             if (/\s/.test(ch)) {
                 questionAdjacent = false;
+                if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') {
+                    sawLineTerminator = true;
+                    pendingAsyncExpr = false;
+                }
                 return;
             }
             const wasQuestionAdjacent = questionAdjacent;
-            pendingPropAccess = ch === '.';
-            if (ch === '.' && wasQuestionAdjacent) {
+            const isDecimalTernaryDot = ch === '.' && /[0-9]/.test(nextCh);
+            pendingPropAccess = ch === '.' && !isDecimalTernaryDot;
+            if (ch === '.' && wasQuestionAdjacent && !isDecimalTernaryDot) {
                 if (ternaryDepth > 0) ternaryDepth -= 1;
                 questionAdjacent = false;
                 lastSigChar = '.';
@@ -3004,8 +3048,11 @@ function createJsSlashTracker() {
                 } else if (braceStack.length > 0 && braceStack[braceStack.length - 1].isObject) {
                     colonIsExpr = true;
                 }
-                if (pendingFnOrClassExpr && currentDepth() === pendingFnOrClassBaseDepth) {
-                    pendingFnOrClassExpr = null;
+                if (
+                    pendingFnOrClassStack.length > 0 &&
+                    pendingFnOrClassStack[pendingFnOrClassStack.length - 1].baseDepth === currentDepth()
+                ) {
+                    pendingFnOrClassStack.pop();
                 }
                 resetNonValue(':');
                 lastColonWasExpr = colonIsExpr;
@@ -3024,6 +3071,7 @@ function createJsSlashTracker() {
             if (ch === ')') {
                 const popped = parenStack.length > 0 ? parenStack.pop() : null;
                 ternaryDepth = popped ? popped.savedTernary : 0;
+                pruneStalePendingFnOrClass();
                 resetNonValue(')');
                 lastCloseWasControlParen = popped ? popped.isControl : false;
                 return;
@@ -3036,26 +3084,33 @@ function createJsSlashTracker() {
             }
             if (ch === ']') {
                 ternaryDepth = bracketTernaryStack.length > 0 ? bracketTernaryStack.pop() : 0;
+                pruneStalePendingFnOrClass();
                 resetNonValue(']');
                 return;
             }
             if (ch === '{') {
                 let isBlock;
                 let isObject = false;
-                if (pendingFnOrClassExpr && currentDepth() === pendingFnOrClassBaseDepth) {
+                const topPending = pendingFnOrClassStack[pendingFnOrClassStack.length - 1];
+                if (topPending && topPending.baseDepth === currentDepth()) {
                     isBlock = false;
-                    pendingFnOrClassExpr = null;
+                    pendingFnOrClassStack.pop();
                 } else {
                     const isExprBrace =
                         !lastWasArrow &&
                         !lastWasUpdateOp &&
-                        lastSigChar !== '' &&
-                        (lastSigChar === ':'
-                            ? lastColonWasExpr
-                            : '(,[=?&|+-*~^%<>!'.includes(lastSigChar) ||
-                              (/[a-zA-Z_$]/.test(lastSigChar) &&
-                                  !lastWordWasProp &&
-                                  JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)));
+                        (lastWasSpread ||
+                            lastWasTemplateExprStart ||
+                            (lastSigChar !== '' &&
+                                (lastSigChar === ':'
+                                    ? lastColonWasExpr
+                                    : lastSigChar === '/'
+                                        ? !lastWasRegex
+                                        : '(,[=?&|+-*~^%<>!'.includes(lastSigChar) ||
+                                          (/[a-zA-Z_$]/.test(lastSigChar) &&
+                                              !lastWordWasProp &&
+                                              !(sawLineTerminator && JS_RESTRICTED_NEWLINE_KEYWORDS.has(lastWord)) &&
+                                              JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)))));
                     isBlock = !isExprBrace;
                     isObject = isExprBrace;
                 }
@@ -3067,16 +3122,17 @@ function createJsSlashTracker() {
             if (ch === '}') {
                 const popped = braceStack.length > 0 ? braceStack.pop() : null;
                 ternaryDepth = popped ? popped.savedTernary : 0;
+                pruneStalePendingFnOrClass();
                 resetNonValue('}');
                 lastCloseWasBlockBrace = popped ? popped.isBlock : true;
                 return;
             }
             if (
-                pendingFnOrClassExpr &&
-                currentDepth() === pendingFnOrClassBaseDepth &&
+                pendingFnOrClassStack.length > 0 &&
+                pendingFnOrClassStack[pendingFnOrClassStack.length - 1].baseDepth === currentDepth() &&
                 (ch === ';' || ch === ',')
             ) {
-                pendingFnOrClassExpr = null;
+                pendingFnOrClassStack.pop();
             }
             resetNonValue(ch);
         }
@@ -3168,10 +3224,20 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         if (!isPython && ch === '/' && next === '*') {
             tracker.flushWord();
             i += 2;
+            let commentHasNewline = false;
             while (i < len && !(text[i] === '*' && text[i + 1] === '/')) {
-                if (text[i] === '\n') out += '\n';
+                if (
+                    text[i] === '\n' ||
+                    text[i] === '\r' ||
+                    text[i] === '\u2028' ||
+                    text[i] === '\u2029'
+                ) {
+                    commentHasNewline = true;
+                    out += text[i];
+                }
                 i += 1;
             }
+            if (commentHasNewline) tracker.markLineTerminator();
             if (i < len) i += 2;
             continue;
         }
@@ -3179,7 +3245,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
         if (!isPython && ch === '/' && next === '/') {
             tracker.flushWord();
             i += 2;
-            while (i < len && text[i] !== '\n') i += 1;
+            while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1;
             continue;
         }
 
@@ -3216,6 +3282,13 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
                 i += 1;
             }
             tracker.markLiteral(delim);
+            continue;
+        }
+
+        if (!isPython && ch === '.' && next === '.' && next2 === '.') {
+            tracker.markSpread();
+            out += '...';
+            i += 3;
             continue;
         }
 
@@ -3302,7 +3375,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
             }
         }
 
-        tracker.pushChar(ch);
+        tracker.pushChar(ch, next);
         out += ch;
         i += 1;
     }
@@ -4193,6 +4266,12 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             tracker.markLiteral(d);
             continue;
         }
+        if (!isPython && ch === '.' && cleaned[i + 1] === '.' && cleaned[i + 2] === '.') {
+            tracker.markSpread();
+            out += '...';
+            i += 3;
+            continue;
+        }
         if (!isPython && ((ch === '+' && cleaned[i + 1] === '+') || (ch === '-' && cleaned[i + 1] === '-'))) {
             tracker.markUpdateOp(ch);
             out += ch + cleaned[i + 1];
@@ -4286,7 +4365,7 @@ function stripStringBodiesForYamlAudit(cleaned, isPython, preserveModuleSpec = n
             i = hasClosing ? j + 1 : j;
             continue;
         }
-        tracker.pushChar(ch);
+        tracker.pushChar(ch, cleaned[i + 1] || '');
         out += ch;
         i += 1;
     }
