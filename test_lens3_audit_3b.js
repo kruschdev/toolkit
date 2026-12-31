@@ -1141,4 +1141,24 @@ test('R08 P1-01..03 vld-scaling: self-truncation preserves earlier data elements
     assert.equal(res3.passHistory[0].stateSignature, '{"j":{"n":1},"g":{"n":1}}');
     assert.equal(res3.passHistory[1].stateSignature, '{"j":{"n":2},"g":{"n":2}}');
     assert.equal(res3.diagnostics.fixedPointReached, false);
+
+    // R09 Astra P1-01: accessor-backed toJSON getter is evaluated only once
+    class Reading extends Map {
+        #pending = 0;
+        setReading(n) { this.#pending = n; }
+        get toJSON() {
+            const n = this.#pending;
+            this.#pending = 0;
+            return () => n;
+        }
+    }
+    const r = new Reading();
+    const engine4 = createVldScalingEngine();
+    const res4 = await engine4.executeVldPipeline(
+        { r },
+        [(s, meta) => { s.r.setReading(meta.passNumber); return s; }],
+        { pattern: VLD_PATTERNS.CYCLE, vldFactor: 2 }
+    );
+    assert.equal(res4.passHistory[0].stateSignature, '{"r":1}');
+    assert.equal(res4.passHistory[1].stateSignature, '{"r":2}');
 });

@@ -825,23 +825,33 @@ export function createVldScalingEngine(config = {}) {
 
             const buildSignatureView = (value, seen, propCache, arrayLengths, viewCache = new WeakMap(), skipToJson = false) => {
                 if (value === null || typeof value !== 'object') return value;
-                if (!skipToJson && typeof value.toJSON === 'function') {
-                    const proto = Object.getPrototypeOf(value);
-                    if (
-                        proto === Date.prototype ||
-                        (typeof URL !== 'undefined' && proto === URL.prototype) ||
-                        (typeof Buffer !== 'undefined' && Buffer.isBuffer(value) && proto === Buffer.prototype)
-                    ) {
-                        return seen.has(value) ? seen.get(value) : value;
-                    }
-                    // Preserve original receiver so custom toJSON() methods can access private fields (#v),
-                    // route returned arrays/objects through buildSignatureView, and pass skipToJson=true
-                    // so returning `this` or another toJSON-bearing object serializes its own properties.
-                    return {
-                        toJSON(key) {
-                            return buildSignatureView(value.toJSON(key), seen, propCache, arrayLengths, viewCache, true);
+                if (!skipToJson) {
+                    const toJSON = value.toJSON;
+                    if (typeof toJSON === 'function') {
+                        const proto = Object.getPrototypeOf(value);
+                        if (
+                            proto === Date.prototype ||
+                            (typeof URL !== 'undefined' && proto === URL.prototype) ||
+                            (typeof Buffer !== 'undefined' && Buffer.isBuffer(value) && proto === Buffer.prototype)
+                        ) {
+                            return seen.has(value) ? seen.get(value) : value;
                         }
-                    };
+                        // Preserve original receiver so custom toJSON() methods can access private fields (#v),
+                        // capture accessor-backed toJSON once via Reflect.apply, and pass skipToJson=true
+                        // so returning `this` or another toJSON-bearing object serializes its own properties.
+                        return {
+                            toJSON(key) {
+                                return buildSignatureView(
+                                    Reflect.apply(toJSON, value, [key]),
+                                    seen,
+                                    propCache,
+                                    arrayLengths,
+                                    viewCache,
+                                    true
+                                );
+                            }
+                        };
+                    }
                 }
                 if (viewCache.has(value)) return viewCache.get(value);
                 if (
