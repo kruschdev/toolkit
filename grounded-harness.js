@@ -4355,7 +4355,6 @@ export function createGroundedHarnessLoop(options = {}) {
             : null;
         const clearAmbiguousGroupsForSig = (queueKey) => {
             ambiguousCompletedByGroup.delete(queueKey);
-            retiredDigestsWhilePending.delete(queueKey);
         };
         const markDigestRetired = (queueKey, digestKey) => {
             if (!queueKey || !digestKey) return;
@@ -4403,6 +4402,10 @@ export function createGroundedHarnessLoop(options = {}) {
                     for (const id of ids) grp.candidateIds.delete(id);
                 }
             };
+            // Dulmage-Mendelsohn exact tight-set retirement: compute a maximum bipartite matching
+            // between expanded completion slots L and candidate execution IDs R, then find all
+            // right vertices reachable from unmatched right vertices via alternating paths.
+            // Any right vertex NOT reachable must be matched in every maximum matching and is retired.
             let changed = true;
             while (changed) {
                 changed = false;
@@ -4413,36 +4416,93 @@ export function createGroundedHarnessLoop(options = {}) {
                         changed = true;
                     }
                 }
+                if (groups.length === 0) break;
+
+                const rightSet = new Set();
+                for (const group of groups) {
+                    for (const id of group.candidateIds) rightSet.add(id);
+                }
+                const rightCount = rightSet.size;
+                if (rightCount === 0) {
+                    groups.length = 0;
+                    break;
+                }
+
+                const leftSlots = [];
                 for (let i = 0; i < groups.length; i += 1) {
-                    const target = groups[i];
-                    if (!target || target.candidateIds.size === 0) continue;
-                    let coveredCompleted = 0;
-                    const coveredIndices = [];
-                    for (let j = 0; j < groups.length; j += 1) {
-                        const grp = groups[j];
-                        if (!grp || grp.candidateIds.size === 0 || grp.completedCount <= 0) continue;
-                        if (isSubsetOf(grp.candidateIds, target.candidateIds)) {
-                            coveredCompleted += grp.completedCount;
-                            coveredIndices.push(j);
+                    const group = groups[i];
+                    const candidates = Array.from(group.candidateIds);
+                    const slotCount = Math.min(group.completedCount, rightCount);
+                    for (let s = 0; s < slotCount; s += 1) {
+                        leftSlots.push({ groupIdx: i, candidates });
+                    }
+                }
+                const matchL = new Array(leftSlots.length).fill(null);
+                const matchR = new Map();
+                const tryAugment = (li, visitedR) => {
+                    for (const r of leftSlots[li].candidates) {
+                        if (visitedR.has(r)) continue;
+                        visitedR.add(r);
+                        if (!matchR.has(r) || tryAugment(matchR.get(r), visitedR)) {
+                            matchR.set(r, li);
+                            matchL[li] = r;
+                            return true;
                         }
                     }
-                    if (coveredCompleted >= target.candidateIds.size) {
-                        const newlyRetired = new Set();
-                        for (const id of target.candidateIds) {
-                            if (!retiredIds.has(id)) {
-                                retiredIds.add(id);
-                                newlyRetired.add(id);
-                            }
+                    return false;
+                };
+                for (let li = 0; li < leftSlots.length; li += 1) {
+                    tryAugment(li, new Set());
+                }
+
+                const slotsByRight = new Map();
+                for (let li = 0; li < leftSlots.length; li += 1) {
+                    for (const r of leftSlots[li].candidates) {
+                        let list = slotsByRight.get(r);
+                        if (!list) {
+                            list = [];
+                            slotsByRight.set(r, list);
                         }
-                        for (let k = coveredIndices.length - 1; k >= 0; k -= 1) {
-                            const removed = groups[coveredIndices[k]];
-                            if (removed?.digestKey) retiredDigestKeys.add(removed.digestKey);
-                            groups.splice(coveredIndices[k], 1);
-                        }
-                        removeIdsFromGroups(newlyRetired);
-                        changed = true;
-                        break;
+                        list.push(li);
                     }
+                }
+
+                const reachableR = new Set();
+                const bfsQueue = [];
+                for (const r of rightSet) {
+                    if (!matchR.has(r)) {
+                        reachableR.add(r);
+                        bfsQueue.push(r);
+                    }
+                }
+                for (let head = 0; head < bfsQueue.length; head += 1) {
+                    const r = bfsQueue[head];
+                    const adjSlots = slotsByRight.get(r);
+                    if (!adjSlots) continue;
+                    for (const li of adjSlots) {
+                        const matchedR = matchL[li];
+                        if (matchedR !== null && !reachableR.has(matchedR)) {
+                            reachableR.add(matchedR);
+                            bfsQueue.push(matchedR);
+                        }
+                    }
+                }
+
+                const forcedRetired = new Set();
+                for (const r of rightSet) {
+                    if (!reachableR.has(r)) forcedRetired.add(r);
+                }
+                if (forcedRetired.size > 0) {
+                    for (const id of forcedRetired) retiredIds.add(id);
+                    for (let i = groups.length - 1; i >= 0; i -= 1) {
+                        const grp = groups[i];
+                        if (isSubsetOf(grp.candidateIds, forcedRetired)) {
+                            if (grp.digestKey) retiredDigestKeys.add(grp.digestKey);
+                            groups.splice(i, 1);
+                        }
+                    }
+                    removeIdsFromGroups(forcedRetired);
+                    changed = true;
                 }
             }
             if (retiredIds.size > 0) {
@@ -4457,15 +4517,15 @@ export function createGroundedHarnessLoop(options = {}) {
                     if (q[i]?.executionId && retiredIds.has(q[i].executionId)) q.splice(i, 1);
                 }
             }
-            if (q.length === 0) {
-                pendingCalls.delete(queueKey);
-                clearAmbiguousGroupsForSig(queueKey);
-                return true;
-            }
             for (const digestKey of retiredDigestKeys) {
                 if (!q.some((entry) => entry?.currentDigest === digestKey)) {
                     markDigestRetired(queueKey, digestKey);
                 }
+            }
+            if (q.length === 0) {
+                pendingCalls.delete(queueKey);
+                clearAmbiguousGroupsForSig(queueKey);
+                return true;
             }
             if (groups.length === 0) {
                 ambiguousCompletedByGroup.delete(queueKey);
@@ -4540,9 +4600,8 @@ export function createGroundedHarnessLoop(options = {}) {
                 removeEntryFromAmbiguousGroups(queueKey, explicitExecId);
                 const queueEmptied = retireAmbiguousQueueIfExhausted(queueKey, q);
                 if (
-                    !queueEmptied &&
                     pendingMeta.currentDigest &&
-                    !q.some((entry) => entry?.currentDigest === pendingMeta.currentDigest)
+                    (queueEmptied || !q.some((entry) => entry?.currentDigest === pendingMeta.currentDigest))
                 ) {
                     markDigestRetired(queueKey, pendingMeta.currentDigest);
                 }
@@ -4561,6 +4620,7 @@ export function createGroundedHarnessLoop(options = {}) {
                 }
                 pendingMeta = q.shift();
                 if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
+                if (pendingMeta?.currentDigest) markDigestRetired(sig, pendingMeta.currentDigest);
                 pendingCalls.delete(sig);
                 clearAmbiguousGroupsForSig(sig);
             } else if (Array.isArray(q) && q.length > 1) {
@@ -4584,9 +4644,8 @@ export function createGroundedHarnessLoop(options = {}) {
                     }
                     const queueEmptied = retireAmbiguousQueueIfExhausted(sig, q);
                     if (
-                        !queueEmptied &&
                         cleanExplicitOutcomeDigest &&
-                        !q.some((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest)
+                        (queueEmptied || !q.some((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest))
                     ) {
                         markDigestRetired(sig, cleanExplicitOutcomeDigest);
                     }

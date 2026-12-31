@@ -653,7 +653,19 @@ export function createVldScalingEngine(config = {}) {
                 if (Array.isArray(node)) {
                     const origLength = node.length;
                     if (!arrayLengths.has(node)) arrayLengths.set(node, origLength);
-                    const cachedMap = propCache?.get(node);
+                    let cachedMap = propCache?.get(node);
+                    // Snapshot own data elements before evaluating any getter that may truncate length.
+                    for (let i = 0; i < origLength; i += 1) {
+                        if (cachedMap && cachedMap.has(i)) continue;
+                        const desc = Object.getOwnPropertyDescriptor(node, i);
+                        if (desc && 'value' in desc) {
+                            if (!cachedMap) {
+                                cachedMap = new Map();
+                                propCache.set(node, cachedMap);
+                            }
+                            cachedMap.set(i, desc.value);
+                        }
+                    }
                     for (let i = 0; i < origLength; i += 1) {
                         if (cachedMap && cachedMap.has(i)) {
                             preRegisterUrls(cachedMap.get(i), seen, visited, propCache, arrayLengths);
@@ -661,9 +673,7 @@ export function createVldScalingEngine(config = {}) {
                         }
                         const desc = Object.getOwnPropertyDescriptor(node, i);
                         if (!desc) continue;
-                        if ('value' in desc) {
-                            preRegisterUrls(desc.value, seen, visited, propCache, arrayLengths);
-                        } else if ('get' in desc && typeof desc.get === 'function') {
+                        if ('get' in desc && typeof desc.get === 'function') {
                             preRegisterUrls(readCachedOwnProp(node, i, propCache), seen, visited, propCache, arrayLengths);
                         }
                     }
@@ -813,8 +823,26 @@ export function createVldScalingEngine(config = {}) {
                 return objCopy;
             };
 
-            const buildSignatureView = (value, seen, propCache, arrayLengths, viewCache = new WeakMap()) => {
+            const buildSignatureView = (value, seen, propCache, arrayLengths, viewCache = new WeakMap(), skipToJson = false) => {
                 if (value === null || typeof value !== 'object') return value;
+                if (!skipToJson && typeof value.toJSON === 'function') {
+                    const proto = Object.getPrototypeOf(value);
+                    if (
+                        proto === Date.prototype ||
+                        (typeof URL !== 'undefined' && proto === URL.prototype) ||
+                        (typeof Buffer !== 'undefined' && Buffer.isBuffer(value) && proto === Buffer.prototype)
+                    ) {
+                        return seen.has(value) ? seen.get(value) : value;
+                    }
+                    // Preserve original receiver so custom toJSON() methods can access private fields (#v),
+                    // route returned arrays/objects through buildSignatureView, and pass skipToJson=true
+                    // so returning `this` or another toJSON-bearing object serializes its own properties.
+                    return {
+                        toJSON(key) {
+                            return buildSignatureView(value.toJSON(key), seen, propCache, arrayLengths, viewCache, true);
+                        }
+                    };
+                }
                 if (viewCache.has(value)) return viewCache.get(value);
                 if (
                     (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) ||
@@ -827,25 +855,16 @@ export function createVldScalingEngine(config = {}) {
                     (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) ||
                     value instanceof String ||
                     value instanceof Number ||
-                    value instanceof Boolean ||
-                    value instanceof Map ||
-                    value instanceof Set
+                    value instanceof Boolean
                 ) {
+                    return seen.has(value) ? seen.get(value) : value;
+                }
+                if ((value instanceof Map || value instanceof Set) && Reflect.ownKeys(value).length === 0) {
                     return seen.has(value) ? seen.get(value) : value;
                 }
                 const objTag = Object.prototype.toString.call(value);
                 if (objTag === '[object BigInt]' || objTag === '[object Symbol]') {
                     return seen.has(value) ? seen.get(value) : value;
-                }
-                if (typeof value.toJSON === 'function') {
-                    // Preserve original receiver so custom toJSON() methods can access private fields (#v),
-                    // while routing any returned arrays/objects back through buildSignatureView so cached
-                    // indexed array getters are never evaluated twice.
-                    return {
-                        toJSON(key) {
-                            return buildSignatureView(value.toJSON(key), seen, propCache, arrayLengths, viewCache);
-                        }
-                    };
                 }
                 if (Array.isArray(value)) {
                     const origLength = arrayLengths?.has(value) ? arrayLengths.get(value) : value.length;

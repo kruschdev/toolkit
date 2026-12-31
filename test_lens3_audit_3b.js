@@ -1064,3 +1064,81 @@ test('R07 P0-03 & P1-01 vld-scaling: default signature preserves private-field t
     assert.equal(nestedGetterCalls, 1);
     assert.equal(wrapRes.passHistory[0].stateSignature, '{"w":{"s":"s","items":["cached-via-tojson"]},"og":{"val":7}}');
 });
+
+test('R08 P1-01..03 vld-scaling: self-truncation preserves earlier data elements, self-returning/chained toJSON, and Map subclasses', async () => {
+    // P1-01: ['head', truncatingGetter] retains 'head' and 'last' with 1 getter eval
+    let tailCalls = 0;
+    const arr = ['head'];
+    Object.defineProperty(arr, 1, {
+        configurable: true,
+        enumerable: true,
+        get() {
+            tailCalls += 1;
+            this.length = 0;
+            return 'last';
+        }
+    });
+    const engine1 = createVldScalingEngine();
+    const res1 = await engine1.executeVldPipeline(
+        { arr },
+        [(s) => s],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            scoreFn: (_s, pass) => (pass === 1 ? 1.0 : (pass === 2 ? 0.5 : 0.1)),
+            regressionTolerance: 0.05
+        }
+    );
+    assert.equal(tailCalls, 1);
+    assert.equal(res1.passHistory[0].stateSignature, '{"arr":["head","last"]}');
+    assert.deepEqual(res1.finalState.arr, ['head', 'last']);
+
+    // P1-02: self-returning toJSON() and chained toJSON() preserve own properties and prevent false convergence
+    const engine2 = createVldScalingEngine();
+    const res2 = await engine2.executeVldPipeline(
+        { item: { n: 0, toJSON() { return this; } } },
+        [(s) => { s.item.n += 1; return s; }],
+        { pattern: VLD_PATTERNS.CYCLE, vldFactor: 4 }
+    );
+    assert.equal(res2.passHistory[0].stateSignature, '{"item":{"n":1}}');
+    assert.equal(res2.passHistory[1].stateSignature, '{"item":{"n":2}}');
+    assert.equal(res2.diagnostics.fixedPointReached, false);
+
+    const b = { v: 2, toJSON() { return { v: 999 }; } };
+    const a = { toJSON() { return b; } };
+    const nested = { inner: b };
+    const engine2b = createVldScalingEngine();
+    const res2b = await engine2b.executeVldPipeline(
+        { a, nested },
+        [(s) => s],
+        { pattern: VLD_PATTERNS.SEQUENCE, vldFactor: 1 }
+    );
+    assert.equal(res2b.passHistory[0].stateSignature, '{"a":{"v":2},"nested":{"inner":{"v":999}}}');
+
+    // P1-03: Map subclasses with private-field toJSON() and own private-field getters
+    class SecretMapJson extends Map {
+        #n = 0;
+        bump() { this.#n += 1; }
+        toJSON() { return { n: this.#n }; }
+    }
+    class SecretMapGetter extends Map {
+        #n = 0;
+        constructor() {
+            super();
+            Object.defineProperty(this, 'n', {
+                enumerable: true,
+                get: () => this.#n
+            });
+        }
+        bump() { this.#n += 1; }
+    }
+    const engine3 = createVldScalingEngine();
+    const res3 = await engine3.executeVldPipeline(
+        { j: new SecretMapJson(), g: new SecretMapGetter() },
+        [(s) => { s.j.bump(); s.g.bump(); return s; }],
+        { pattern: VLD_PATTERNS.CYCLE, vldFactor: 4 }
+    );
+    assert.equal(res3.passHistory[0].stateSignature, '{"j":{"n":1},"g":{"n":1}}');
+    assert.equal(res3.passHistory[1].stateSignature, '{"j":{"n":2},"g":{"n":2}}');
+    assert.equal(res3.diagnostics.fixedPointReached, false);
+});

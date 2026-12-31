@@ -2284,3 +2284,77 @@ test('R07 P0-02 grounded-harness: whole-queue retirement preserves retired diges
     assert.equal(outC.data.status, 'FAILED');
     assert.equal(outC.data.latestVerificationPassed, false);
 });
+
+test('R08 P0-01 grounded-harness: overlapping non-subset groups {A,B,C} and {B,C,D} retire exact union', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const rA = loop.interceptToolCall('read_file', { path: 'dm.js' }, { isMutating: false, currentDigest: 'D1' });
+    loop.interceptToolCall('read_file', { path: 'dm.js' }, { isMutating: false, currentDigest: 'D2' });
+    loop.interceptToolCall('read_file', { path: 'dm.js' }, { isMutating: false, currentDigest: 'D2' });
+    const sig = rA.data.callSignature;
+
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false });
+
+    loop.interceptToolCall('read_file', { path: 'dm.js' }, { isMutating: false, currentDigest: 'D2' });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D2' });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D2' });
+
+    const failR = loop.interceptToolCall('read_file', { path: 'fail.js' }, { isMutating: false, currentDigest: 'F' });
+    loop.recordToolOutcome(failR.data.callSignature, {
+        executionId: failR.data.executionId,
+        ok: false,
+        isMutating: false,
+        verificationPassed: false
+    });
+
+    const replayA = loop.recordToolOutcome(sig, {
+        executionId: rA.data.executionId,
+        ok: true,
+        isMutating: false,
+        verificationPassed: true
+    });
+    assert.equal(replayA.data.status, 'STALE_EXECUTION_IGNORED');
+    assert.equal(replayA.data.rejected, true);
+    assert.equal(replayA.data.latestVerificationPassed, false);
+});
+
+test('R08 P0-02 grounded-harness: full queue drain retains retired digests against replay after fresh digestless call', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const rA = loop.interceptToolCall('read_file', { path: 'drain.js' }, { isMutating: false, currentDigest: 'D1' });
+    loop.interceptToolCall('read_file', { path: 'drain.js' }, { isMutating: false, currentDigest: 'D2' });
+    const sig = rA.data.callSignature;
+
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false });
+
+    const failR = loop.interceptToolCall('read_file', { path: 'fail.js' }, { isMutating: false, currentDigest: 'F' });
+    loop.recordToolOutcome(failR.data.callSignature, {
+        executionId: failR.data.executionId,
+        ok: false,
+        isMutating: false,
+        verificationPassed: false
+    });
+
+    const rC = loop.interceptToolCall('read_file', { path: 'drain.js' }, { isMutating: false });
+    for (const staleDigest of ['D1', 'D2']) {
+        const replay = loop.recordToolOutcome(sig, {
+            ok: true,
+            isMutating: false,
+            currentDigest: staleDigest,
+            verificationPassed: true
+        });
+        assert.equal(replay.data.status, 'STALE_EXECUTION_IGNORED', `stale ${staleDigest}`);
+        assert.equal(replay.data.rejected, true, `stale ${staleDigest}`);
+    }
+
+    const outC = loop.recordToolOutcome(sig, {
+        executionId: rC.data.executionId,
+        ok: false,
+        isMutating: false,
+        verificationPassed: false
+    });
+    assert.equal(outC.data.status, 'FAILED');
+    assert.equal(outC.data.latestVerificationPassed, false);
+});
