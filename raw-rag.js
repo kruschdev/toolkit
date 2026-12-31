@@ -875,8 +875,18 @@ function cloneRerankerValue(value, seen = new WeakMap()) {
         }
         return copy;
     }
+    if (Buffer.isBuffer(value)) {
+        return Buffer.from(value);
+    }
+    if (value instanceof ArrayBuffer) {
+        return value.slice(0);
+    }
     if (ArrayBuffer.isView(value)) {
-        return typeof value.slice === 'function' ? value.slice() : value;
+        const copiedBuf = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+        if (value instanceof DataView) {
+            return new DataView(copiedBuf);
+        }
+        return new value.constructor(copiedBuf);
     }
     const copy = {};
     seen.set(value, copy);

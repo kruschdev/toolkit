@@ -297,10 +297,32 @@ export function createTierCircuitBreaker(options = {}) {
     let nextGeneration = 0;
     const evictedWatermarks = new Map();
     const maxEvictedWatermarks = Math.max(64, safeMaxTiers * 16);
+    const activeIssued = new Map();
+    const maxActiveIssued = Math.max(4096, safeMaxTiers * 64);
     let evictionFloor = 0;
 
     const getEvictionWatermark = (key) => (
         evictedWatermarks.has(key) ? evictedWatermarks.get(key) : evictionFloor
+    );
+
+    const getOrIssueUntrackedGeneration = (key) => {
+        if (activeIssued.has(key)) {
+            const issued = activeIssued.get(key);
+            activeIssued.delete(key);
+            activeIssued.set(key, issued);
+            return issued;
+        }
+        const issued = getEvictionWatermark(key);
+        activeIssued.set(key, issued);
+        while (activeIssued.size > maxActiveIssued) {
+            const oldestKey = activeIssued.keys().next().value;
+            activeIssued.delete(oldestKey);
+        }
+        return issued;
+    };
+
+    const getExpectedUntrackedGeneration = (key) => (
+        activeIssued.has(key) ? activeIssued.get(key) : getEvictionWatermark(key)
     );
 
     const recordEvictedWatermark = (victimKey, watermark) => {
@@ -340,6 +362,7 @@ export function createTierCircuitBreaker(options = {}) {
             if (victimKey !== undefined) {
                 const evicted = states.get(victimKey);
                 states.delete(victimKey);
+                activeIssued.delete(victimKey);
                 if (evicted && typeof evicted.generation === 'number' && evicted.generation > nextGeneration) {
                     nextGeneration = evicted.generation;
                 }
@@ -438,7 +461,7 @@ export function createTierCircuitBreaker(options = {}) {
                 allowed: true,
                 state: 'CLOSED',
                 probe: false,
-                generation: entry ? entry.generation : getEvictionWatermark(key),
+                generation: entry ? entry.generation : getOrIssueUntrackedGeneration(key),
             };
         }
 
@@ -487,13 +510,14 @@ export function createTierCircuitBreaker(options = {}) {
                 // Stale success from an older circuit generation must not close a newer OPEN/HALF_OPEN state
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== getEvictionWatermark(key)) {
+            if (!existing && expectedGeneration !== getExpectedUntrackedGeneration(key)) {
                 return getState(key);
             }
         }
         if (!ensureCapacityForKey(key)) {
             return getState(key);
         }
+        activeIssued.delete(key);
         states.set(key, {
             state: 'CLOSED',
             failures: 0,
@@ -514,14 +538,15 @@ export function createTierCircuitBreaker(options = {}) {
                 // Ignore stale failures from any older circuit generation (including after recovery to CLOSED)
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== getEvictionWatermark(key)) {
+            if (!existing && expectedGeneration !== getExpectedUntrackedGeneration(key)) {
                 return getState(key);
             }
         }
-        const priorWatermark = getEvictionWatermark(key);
+        const priorWatermark = getExpectedUntrackedGeneration(key);
         if (!ensureCapacityForKey(key)) {
             return getState(key);
         }
+        activeIssued.delete(key);
 
         const base = existing || {
             state: 'CLOSED',
@@ -588,13 +613,15 @@ export function createTierCircuitBreaker(options = {}) {
     const reset = (tierId) => {
         const key = normalizeTierKey(tierId);
         if (!key) return false;
+        activeIssued.delete(key);
         return states.delete(key);
     };
 
     const clear = () => {
+        evictionFloor = ++nextGeneration;
         states.clear();
         evictedWatermarks.clear();
-        evictionFloor = 0;
+        activeIssued.clear();
     };
 
     const size = () => states.size;

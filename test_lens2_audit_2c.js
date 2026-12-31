@@ -855,5 +855,70 @@ describe('Lens 2 Batch 2C Regressions', () => {
             assert.ok(!afterErase.selectedWindows[0].turnIds.includes('erased_turn'));
             assert.ok(!afterErase.selectedWindows[0].turnIndices.includes(2));
         });
+
+        it('R05 raw-rag: cloneRerankerValue detaches Buffer, DataView, ArrayBuffer, and offset TypedArray backing memory', async () => {
+            const origBuf = Buffer.from([1, 2, 3, 4]);
+            const backing = new ArrayBuffer(8);
+            const fullView = new Uint8Array(backing);
+            fullView.set([10, 20, 30, 40, 50, 60, 70, 80]);
+            const origDataView = new DataView(backing, 2, 4); // [30, 40, 50, 60]
+            const origSlice = new Uint8Array(backing, 2, 4); // [30, 40, 50, 60]
+            const origArrayBuf = new Uint8Array([9, 8, 7, 6]).buffer;
+
+            const index = createRawRagIndex({ offline: true, windowTokens: 128, overlapTokens: 16 });
+            await index.addTurns([{ turnId: 't1', phase: 1, content: 'BINARY_DETACH_TEST token.' }]);
+
+            const res = await index.retrieve('BINARY_DETACH_TEST', {
+                rerankerFn: async (_q, cand) => {
+                    cand.meta = {
+                        buf: origBuf,
+                        dv: origDataView,
+                        slice: origSlice,
+                        ab: origArrayBuf
+                    };
+                    return 0.9;
+                }
+            });
+            assert.ok(res.selectedWindows.length >= 1);
+
+            const { rerankCandidateWindows } = await import('./raw-rag.js');
+            const ranked = await rerankCandidateWindows(
+                'BINARY_DETACH_TEST',
+                [{
+                    windowId: 'w1',
+                    text: 'BINARY_DETACH_TEST',
+                    denseScore: 0.5,
+                    meta: {
+                        buf: origBuf,
+                        dv: origDataView,
+                        slice: origSlice,
+                        ab: origArrayBuf
+                    }
+                }],
+                {
+                    rerankerFn: async (_q, cand) => {
+                        assert.equal(Buffer.isBuffer(cand.meta.buf), true);
+                        cand.meta.buf[0] = 99;
+                        cand.meta.dv.setUint8(0, 88);
+                        cand.meta.slice[1] = 77;
+                        new Uint8Array(cand.meta.ab)[0] = 66;
+                        return 1.0;
+                    }
+                }
+            );
+
+            assert.equal(origBuf[0], 1);
+            assert.equal(origDataView.getUint8(0), 30);
+            assert.equal(origSlice[1], 40);
+            assert.equal(new Uint8Array(origArrayBuf)[0], 9);
+
+            assert.equal(Buffer.isBuffer(ranked[0].meta.buf), true);
+            assert.equal(ranked[0].meta.buf[0], 1);
+            assert.equal(ranked[0].meta.dv.getUint8(0), 30);
+            assert.equal(ranked[0].meta.dv.byteLength, 4);
+            assert.equal(ranked[0].meta.slice[1], 40);
+            assert.equal(ranked[0].meta.slice.byteLength, 4);
+            assert.equal(new Uint8Array(ranked[0].meta.ab)[0], 9);
+        });
     });
 });

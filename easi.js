@@ -1394,11 +1394,12 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
     const normChunks = chunks.map((c) => normalizeEditorWhitespace(c));
     const probes = normChunks.map((nc) => nc.slice(-probeLength));
 
-    const computeMatchedSpan = (normChunk, matchEnd, probeLen) => {
+    const computeMatchedSpan = (normChunk, matchEnd, probeLen, minStart = 0) => {
         if (normChunk.length <= probeLen) {
             return { start: matchEnd - probeLen, end: matchEnd, matchLen: probeLen };
         }
-        const tailSlice = normalizedTail.slice(0, matchEnd);
+        const safeMinStart = Math.max(0, Math.min(minStart, matchEnd - probeLen));
+        const tailSlice = normalizedTail.slice(safeMinStart, matchEnd);
         const minLen = Math.min(normChunk.length, tailSlice.length);
         let shared = 0;
         while (shared < minLen && normChunk[normChunk.length - 1 - shared] === tailSlice[tailSlice.length - 1 - shared]) {
@@ -1406,6 +1407,26 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
         }
         const matchLen = Math.max(probeLen, shared);
         return { start: matchEnd - matchLen, end: matchEnd, matchLen };
+    };
+
+    const unionSpanLength = (spans) => {
+        if (spans.length === 0) return 0;
+        const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+        let total = 0;
+        let curStart = sorted[0].start;
+        let curEnd = sorted[0].end;
+        for (let i = 1; i < sorted.length; i += 1) {
+            const s = sorted[i];
+            if (s.start <= curEnd) {
+                if (s.end > curEnd) curEnd = s.end;
+            } else {
+                total += Math.max(0, curEnd - curStart);
+                curStart = s.start;
+                curEnd = s.end;
+            }
+        }
+        total += Math.max(0, curEnd - curStart);
+        return total;
     };
 
     const spansOverlap = (a, b) => a.start < b.end && a.end > b.start;
@@ -1422,10 +1443,9 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
             searchFrom = firstPos + 1;
 
             const firstEnd = firstPos + firstProbe.length;
-            const firstSpan = computeMatchedSpan(normChunks[start], firstEnd, firstProbe.length);
+            const firstSpan = computeMatchedSpan(normChunks[start], firstEnd, firstProbe.length, 0);
             const runSpans = [{ start: firstSpan.start, end: firstSpan.end }];
             let allFullMatch = firstSpan.matchLen === normChunks[start].length;
-            let totalMatchLen = firstSpan.matchLen;
             let count = 1;
             let cursor = firstEnd;
             let endIndex = start + 1;
@@ -1436,17 +1456,17 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
                 const pos = normalizedTail.indexOf(p, cursor);
                 if (pos === -1) break;
                 const matchEnd = pos + p.length;
-                const span = computeMatchedSpan(normChunks[idx], matchEnd, p.length);
+                const span = computeMatchedSpan(normChunks[idx], matchEnd, p.length, cursor);
                 runSpans.push({ start: span.start, end: span.end });
                 if (span.matchLen !== normChunks[idx].length) {
                     allFullMatch = false;
                 }
-                totalMatchLen += span.matchLen;
                 count += 1;
                 cursor = matchEnd;
                 endIndex = idx + 1;
             }
 
+            const totalMatchLen = unionSpanLength(runSpans);
             const matchLen = count === 1 ? firstSpan.matchLen : firstProbe.length;
             candidates.push({
                 start,
@@ -1465,8 +1485,8 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
     // by a weaker overlapping singleton match.
     candidates.sort((a, b) => {
         if (b.totalMatchLen !== a.totalMatchLen) return b.totalMatchLen - a.totalMatchLen;
-        if (b.count !== a.count) return b.count - a.count;
         if (a.allFullMatch !== b.allFullMatch) return a.allFullMatch ? -1 : 1;
+        if (b.count !== a.count) return b.count - a.count;
         return a.start - b.start;
     });
 

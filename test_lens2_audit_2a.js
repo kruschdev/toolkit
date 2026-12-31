@@ -1298,3 +1298,9 @@ test('R04 easi: detectResumableChunkIndex preserves stronger consecutive run ove
     ];
     assert.equal(detectResumableChunkIndex(`${sharedSuffix} Middle.`, chunks), 2);
 });
+
+test('R05 easi: detectResumableChunkIndex does not let overlapping evidence inflate run strength', () => {
+    const sharedSuffix = 'Shared tail paragraph that exceeds the fifty-five character probe window easily.';
+    const whole = `First. ${sharedSuffix}`;
+    assert.equal(detectResumableChunkIndex(whole, [whole, 'First.', `Other. ${whole}`]), 1);
+});

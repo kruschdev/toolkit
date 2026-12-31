@@ -59,6 +59,10 @@ export interface ChatOptions {
     [key: string]: unknown;
 }
 
+export type KnownChatOptions = {
+    [K in keyof ChatOptions as string extends K ? never : number extends K ? never : symbol extends K ? never : K]: ChatOptions[K];
+};
+
 export type LlmConfig = Partial<LLMConfig> & Record<string, any>;
 export type LlmChatOptions = ChatOptions;
 
@@ -129,21 +133,21 @@ export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options: ChatOptions & { returnFullResponse: true }
+    options: KnownChatOptions & { returnFullResponse: true }
 ): Promise<ChatFullResponse & { parsed: TResult }>;
 
 export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options?: ChatOptions & { returnFullResponse?: false }
+    options?: KnownChatOptions & { returnFullResponse?: false }
 ): Promise<TResult>;
 
 export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options?: ChatOptions
+    options?: KnownChatOptions
 ): Promise<TResult | (ChatFullResponse & { parsed: TResult })>;
 
 export declare function resolveGeminiToolConfig(

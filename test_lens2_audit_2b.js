@@ -1057,3 +1057,184 @@ test('R04 cascade.js: evicting unrelated tier A does not discard valid concurren
     assert.equal(afterStaleA.failures, 0);
     assert.equal(breaker.getState('B').state, 'OPEN');
 });
+
+test('R05 llm.js: mixed-ID parallel tool response assignment uses 3 ordered passes and inherits slot name', async () => {
+    const runParts = async (messages) => {
+        let capturedPayload = null;
+        await chat('sys', 'ignored', {
+            provider: 'gemini',
+            model: 'gemini-3.8-flash',
+            apiKey: 'test-key',
+            messages
+        }, {
+            bypassCascade: true,
+            fetchImpl: async (_url, init) => {
+                capturedPayload = JSON.parse(init.body);
+                return makeJsonResponse({
+                    candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }]
+                });
+            }
+        });
+        return capturedPayload.contents[2].parts.map((p) => p.functionResponse);
+    };
+
+    // Trigger 1: same-name in-order swap with unmatched ID before matched ID before no-ID
+    const t1 = await runParts([
+        { role: 'user', content: 'run' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'lookup', arguments: '{"i":0}' } },
+                { id: 'call_b', type: 'function', function: { name: 'lookup', arguments: '{"i":1}' } },
+                { type: 'function', function: { name: 'lookup', arguments: '{"i":2}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'unmatched_0', name: 'lookup', content: '{"r":"SLOT_0"}' },
+        { role: 'tool', tool_call_id: 'call_b', name: 'lookup', content: '{"r":"SLOT_1"}' },
+        { role: 'tool', name: 'lookup', content: '{"r":"SLOT_2"}' }
+    ]);
+    assert.deepEqual(t1, [
+        { name: 'lookup', response: { r: 'SLOT_0' } },
+        { name: 'lookup', response: { r: 'SLOT_1' } },
+        { name: 'lookup', response: { r: 'SLOT_2' } }
+    ]);
+
+    // Trigger 2: 3-call Austin/Boston/Denver with omitted names inheriting slot name
+    const t2 = await runParts([
+        { role: 'user', content: 'weather' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'lookup', arguments: '{"c":"Austin"}' } },
+                { type: 'function', function: { name: 'lookup', arguments: '{"c":"Boston"}' } },
+                { id: 'b', type: 'function', function: { name: 'lookup', arguments: '{"c":"Denver"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'unmatched_a', content: '{"city":"Austin"}' },
+        { role: 'tool', content: '{"city":"Boston"}' },
+        { role: 'tool', tool_call_id: 'b', content: '{"city":"Denver"}' }
+    ]);
+    assert.deepEqual(t2, [
+        { name: 'lookup', response: { city: 'Austin' } },
+        { name: 'lookup', response: { city: 'Boston' } },
+        { name: 'lookup', response: { city: 'Denver' } }
+    ]);
+
+    // Trigger 3: unnamed no-ID must not steal explicitly-named no-ID slot
+    const t3 = await runParts([
+        { role: 'user', content: 'multi' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'A', arguments: '{}' } },
+                { id: 'call_x', type: 'function', function: { name: 'C', arguments: '{}' } },
+                { type: 'function', function: { name: 'B', arguments: '{}' } }
+            ]
+        },
+        { role: 'tool', content: '{"r":"FOR_B"}' },
+        { role: 'tool', name: 'A', content: '{"r":"FOR_A"}' },
+        { role: 'tool', tool_call_id: 'call_x', name: 'C', content: '{"r":"FOR_C"}' }
+    ]);
+    assert.deepEqual(t3, [
+        { name: 'A', response: { r: 'FOR_A' } },
+        { name: 'C', response: { r: 'FOR_C' } },
+        { name: 'B', response: { r: 'FOR_B' } }
+    ]);
+
+    // Trigger 4: unnamed no-ID must not steal explicitly-named unmatched-ID slot
+    const t4 = await runParts([
+        { role: 'user', content: 'multi' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'A', arguments: '{}' } },
+                { type: 'function', function: { name: 'B', arguments: '{}' } },
+                { id: 'call_c', type: 'function', function: { name: 'C', arguments: '{}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'unmatched_a', name: 'A', content: '{"r":"FOR_A"}' },
+        { role: 'tool', content: '{"r":"FOR_B"}' },
+        { role: 'tool', tool_call_id: 'call_c', name: 'C', content: '{"r":"FOR_C"}' }
+    ]);
+    assert.deepEqual(t4, [
+        { name: 'A', response: { r: 'FOR_A' } },
+        { name: 'B', response: { r: 'FOR_B' } },
+        { name: 'C', response: { r: 'FOR_C' } }
+    ]);
+
+    // Astra P1 #2: reversed mixed-ID where Austin omits both ID and name inherits lookup_weather
+    const t5 = await runParts([
+        { role: 'user', content: 'weather' },
+        {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+                { type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Austin"}' } },
+                { id: 'call_b', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Denver"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'call_b', name: 'lookup_weather', content: '{"resultFrom":"Denver"}' },
+        { role: 'tool', content: '{"resultFrom":"Austin"}' }
+    ]);
+    assert.deepEqual(t5, [
+        { name: 'lookup_weather', response: { resultFrom: 'Austin' } },
+        { name: 'lookup_weather', response: { resultFrom: 'Denver' } }
+    ]);
+});
+
+test('R05 cascade.js: preserves concurrent untracked attempts across 65 unrelated evictions', () => {
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 2,
+        cooldownMs: 500,
+        maxTiers: 1
+    });
+
+    const b1 = breaker.canAttempt('B');
+    const b2 = breaker.canAttempt('B');
+    assert.equal(b1.generation, b2.generation);
+
+    for (let i = 0; i < 65; i += 1) {
+        const tierId = `UNRELATED_${i}`;
+        const att = breaker.canAttempt(tierId);
+        breaker.recordFailure(tierId, `fail-${i}`, att.generation);
+    }
+
+    const afterB1 = breaker.recordFailure('B', 'b-fail-1', b1.generation);
+    assert.equal(afterB1.state, 'CLOSED');
+    assert.equal(afterB1.failures, 1);
+
+    const afterB2 = breaker.recordFailure('B', 'b-fail-2', b2.generation);
+    assert.equal(afterB2.state, 'OPEN');
+    assert.equal(afterB2.failures, 2);
+});
+
+test('R05 cascade.js: clear() advances generation epoch so stale pre-clear generations stay rejected', () => {
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 1,
+        cooldownMs: 500,
+        maxTiers: 1
+    });
+
+    const aAttempt = breaker.canAttempt('A');
+    assert.equal(aAttempt.generation, 0);
+    breaker.recordFailure('A', 'a-fail', aAttempt.generation);
+    // Evict A via B
+    breaker.recordFailure('B', 'b-fail');
+    assert.equal(breaker.getState('B').state, 'OPEN');
+
+    breaker.clear();
+    const afterStale = breaker.recordFailure('A', 'stale-gen-0', aAttempt.generation);
+    assert.equal(afterStale.state, 'CLOSED');
+    assert.equal(afterStale.failures, 0);
+
+    // Fresh attempt after clear() uses the new epoch and can open A
+    const aFresh = breaker.canAttempt('A');
+    assert.ok(aFresh.generation > aAttempt.generation);
+    const afterFresh = breaker.recordFailure('A', 'fresh-fail', aFresh.generation);
+    assert.equal(afterFresh.state, 'OPEN');
+    assert.equal(afterFresh.failures, 1);
+});

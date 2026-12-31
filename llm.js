@@ -638,10 +638,18 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
             if (pendingToolResponses.length === 0) return;
             if (lastToolCalls.length > 0) {
                 const usedSlots = new Set();
+                const assignSlot = (item, slotIdx) => {
+                    item.order = slotIdx;
+                    usedSlots.add(slotIdx);
+                    if (!item.hasExplicitName && !item.hasMappedName) {
+                        item.name = lastToolCalls[slotIdx].name;
+                        item.part.functionResponse.name = lastToolCalls[slotIdx].name;
+                    }
+                };
+                // Pass 1: exact tool_call_id matches in lastToolCallOrder.
                 for (const item of pendingToolResponses) {
                     if (item.callId !== null && lastToolCallOrder.has(item.callId)) {
-                        item.order = lastToolCallOrder.get(item.callId);
-                        usedSlots.add(item.order);
+                        assignSlot(item, lastToolCallOrder.get(item.callId));
                     }
                 }
                 const findUnusedIdlessSlot = (item, requireNameMatch) => {
@@ -652,23 +660,20 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                     }
                     return -1;
                 };
-                // First assign responses without an ID to unused ID-less call slots (prefer matching name).
+                // Pass 2: all explicit-name matches against unused ID-less slots in input seq order.
                 for (const item of pendingToolResponses) {
-                    if (item.order !== Number.MAX_SAFE_INTEGER || item.callId !== null) continue;
-                    let slotIdx = item.hasExplicitName ? findUnusedIdlessSlot(item, true) : -1;
-                    if (slotIdx === -1) slotIdx = findUnusedIdlessSlot(item, false);
+                    if (item.order !== Number.MAX_SAFE_INTEGER || !item.hasExplicitName) continue;
+                    const slotIdx = findUnusedIdlessSlot(item, true);
                     if (slotIdx !== -1) {
-                        item.order = slotIdx;
-                        usedSlots.add(slotIdx);
+                        assignSlot(item, slotIdx);
                     }
                 }
-                // Then assign unmatched ID responses to remaining unused ID-less call slots (prefer matching name).
+                // Pass 3: all remaining unmatched unnamed responses into remaining unused ID-less slots in input seq order.
                 for (const item of pendingToolResponses) {
-                    if (item.order !== Number.MAX_SAFE_INTEGER || item.callId === null) continue;
-                    const slotIdx = findUnusedIdlessSlot(item, item.hasExplicitName);
+                    if (item.order !== Number.MAX_SAFE_INTEGER || item.hasExplicitName) continue;
+                    const slotIdx = findUnusedIdlessSlot(item, false);
                     if (slotIdx !== -1) {
-                        item.order = slotIdx;
-                        usedSlots.add(slotIdx);
+                        assignSlot(item, slotIdx);
                     }
                 }
             }
@@ -732,7 +737,8 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                 const callId = m.tool_call_id != null && m.tool_call_id !== '' ? String(m.tool_call_id) : null;
                 const mappedName = callId !== null ? toolCallNamesById.get(callId) : undefined;
                 const hasExplicitName = typeof m.name === 'string' && m.name.trim().length > 0;
-                const fnName = hasExplicitName ? m.name.trim() : (mappedName || 'tool');
+                const hasMappedName = typeof mappedName === 'string' && mappedName.trim().length > 0;
+                const fnName = hasExplicitName ? m.name.trim() : (hasMappedName ? mappedName : 'tool');
                 let responseObj;
                 if (m.content && typeof m.content === 'object' && !Array.isArray(m.content)) {
                     responseObj = m.content;
@@ -760,6 +766,7 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                     callId,
                     name: fnName,
                     hasExplicitName,
+                    hasMappedName,
                     part: fnPart
                 });
             } else {
