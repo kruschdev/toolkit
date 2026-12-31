@@ -295,7 +295,28 @@ export function createTierCircuitBreaker(options = {}) {
     const clock = typeof nowFn === 'function' ? nowFn : Date.now;
     const states = new Map();
     let nextGeneration = 0;
-    let evictionWatermark = 0;
+    const evictedWatermarks = new Map();
+    const maxEvictedWatermarks = Math.max(64, safeMaxTiers * 16);
+    let evictionFloor = 0;
+
+    const getEvictionWatermark = (key) => (
+        evictedWatermarks.has(key) ? evictedWatermarks.get(key) : evictionFloor
+    );
+
+    const recordEvictedWatermark = (victimKey, watermark) => {
+        if (evictedWatermarks.has(victimKey)) {
+            evictedWatermarks.delete(victimKey);
+        }
+        evictedWatermarks.set(victimKey, watermark);
+        while (evictedWatermarks.size > maxEvictedWatermarks) {
+            const oldestKey = evictedWatermarks.keys().next().value;
+            const oldestWatermark = evictedWatermarks.get(oldestKey);
+            evictedWatermarks.delete(oldestKey);
+            if (typeof oldestWatermark === 'number' && oldestWatermark > evictionFloor) {
+                evictionFloor = oldestWatermark;
+            }
+        }
+    };
 
     const ensureCapacityForKey = (key) => {
         if (states.has(key)) return true;
@@ -322,7 +343,7 @@ export function createTierCircuitBreaker(options = {}) {
                 if (evicted && typeof evicted.generation === 'number' && evicted.generation > nextGeneration) {
                     nextGeneration = evicted.generation;
                 }
-                evictionWatermark = ++nextGeneration;
+                recordEvictedWatermark(victimKey, ++nextGeneration);
             } else {
                 return false;
             }
@@ -417,7 +438,7 @@ export function createTierCircuitBreaker(options = {}) {
                 allowed: true,
                 state: 'CLOSED',
                 probe: false,
-                generation: entry ? entry.generation : evictionWatermark,
+                generation: entry ? entry.generation : getEvictionWatermark(key),
             };
         }
 
@@ -454,7 +475,7 @@ export function createTierCircuitBreaker(options = {}) {
             return { allowed: true, state: 'HALF_OPEN', probe: true, generation: entry.generation };
         }
 
-        return { allowed: true, state: 'CLOSED', probe: false, generation: entry.generation ?? evictionWatermark };
+        return { allowed: true, state: 'CLOSED', probe: false, generation: entry.generation ?? getEvictionWatermark(key) };
     };
 
     const recordSuccess = (tierId, expectedGeneration = undefined) => {
@@ -466,7 +487,7 @@ export function createTierCircuitBreaker(options = {}) {
                 // Stale success from an older circuit generation must not close a newer OPEN/HALF_OPEN state
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== evictionWatermark) {
+            if (!existing && expectedGeneration !== getEvictionWatermark(key)) {
                 return getState(key);
             }
         }
@@ -493,10 +514,11 @@ export function createTierCircuitBreaker(options = {}) {
                 // Ignore stale failures from any older circuit generation (including after recovery to CLOSED)
                 return getState(key);
             }
-            if (!existing && expectedGeneration !== evictionWatermark) {
+            if (!existing && expectedGeneration !== getEvictionWatermark(key)) {
                 return getState(key);
             }
         }
+        const priorWatermark = getEvictionWatermark(key);
         if (!ensureCapacityForKey(key)) {
             return getState(key);
         }
@@ -507,7 +529,7 @@ export function createTierCircuitBreaker(options = {}) {
             openedAt: null,
             lastError: null,
             halfOpenInFlight: false,
-            generation: evictionWatermark,
+            generation: priorWatermark,
         };
 
         const nextFailures = base.failures + 1;
@@ -571,6 +593,8 @@ export function createTierCircuitBreaker(options = {}) {
 
     const clear = () => {
         states.clear();
+        evictedWatermarks.clear();
+        evictionFloor = 0;
     };
 
     const size = () => states.size;

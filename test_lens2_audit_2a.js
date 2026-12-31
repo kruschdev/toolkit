@@ -1288,3 +1288,13 @@ test('R03 easi: detectResumableChunkIndex ranks full exact matches ahead of weak
     assert.equal(detectResumableChunkIndex(`First. ${sharedSuffix}`, chunks), 1);
     assert.equal(detectResumableChunkIndex(chunks.join(' '), chunks), 3);
 });
+
+test('R04 easi: detectResumableChunkIndex preserves stronger consecutive run over overlapping singleton match', () => {
+    const sharedSuffix = 'Shared tail paragraph that exceeds the fifty-five character probe window easily.';
+    const chunks = [
+        `First. ${sharedSuffix}`,
+        'Middle.',
+        `Last. ${sharedSuffix}`
+    ];
+    assert.equal(detectResumableChunkIndex(`${sharedSuffix} Middle.`, chunks), 2);
+});

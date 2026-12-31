@@ -801,5 +801,59 @@ describe('Lens 2 Batch 2C Regressions', () => {
             assert.ok(boundaryWin.endToken > boundaryWin.startToken + boundaryWin.tokenCount);
             assert.doesNotMatch(res.contextText, /blocked middle secret/);
         });
+
+        it('R04 raw-rag: same-call rerankerFn mutation cannot leak maxPhase-blocked or erased turns', async () => {
+            const index = createRawRagIndex({
+                offline: true,
+                isolatePhases: false,
+                windowTokens: 256,
+                overlapTokens: 32
+            });
+            await index.addTurns([
+                { turnId: 'p1', phase: 1, content: 'SAFE_ALPHA phase one content.' },
+                { turnId: 'p2', phase: 2, content: 'BLOCKED_PHASE_TWO_SECRET' }
+            ]);
+
+            const res = await index.retrieve('SAFE_ALPHA', {
+                maxPhase: 1,
+                turnExpansion: true,
+                rerankerFn: async (_q, cand) => {
+                    cand.turnIndices.push(1);
+                    cand.turnIds.push('p2');
+                    cand.text += ' INJECTED_TEXT';
+                    return 0.9;
+                }
+            });
+
+            assert.match(res.contextText, /SAFE_ALPHA/);
+            assert.doesNotMatch(res.contextText, /BLOCKED_PHASE_TWO_SECRET/);
+            assert.doesNotMatch(res.contextText, /INJECTED_TEXT/);
+            assert.ok(res.selectedWindows.length >= 1);
+            assert.ok(!res.selectedWindows[0].turnIds.includes('p2'));
+            assert.ok(!res.selectedWindows[0].turnIndices.includes(1));
+
+            // Also verify compliance-erased turns cannot be leaked by same-call rerankerFn mutation
+            await index.applyWriteProposal({
+                action: 'ADD',
+                id: 'erased_turn',
+                phase: 1,
+                text: 'ERASED_COMPLIANCE_SECRET'
+            });
+            await index.applyWriteProposal(
+                { action: 'DELETE', targetId: 'erased_turn' },
+                { explicitComplianceErase: true }
+            );
+            const afterErase = await index.retrieve('SAFE_ALPHA', {
+                turnExpansion: true,
+                rerankerFn: async (_q, cand) => {
+                    cand.turnIndices.push(2);
+                    cand.turnIds.push('erased_turn');
+                    return 0.95;
+                }
+            });
+            assert.doesNotMatch(afterErase.contextText, /ERASED_COMPLIANCE_SECRET/);
+            assert.ok(!afterErase.selectedWindows[0].turnIds.includes('erased_turn'));
+            assert.ok(!afterErase.selectedWindows[0].turnIndices.includes(2));
+        });
     });
 });

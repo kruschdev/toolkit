@@ -631,10 +631,47 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
     const contents = [];
     if (Array.isArray(config.messages)) {
         const toolCallNamesById = new Map();
+        let lastToolCalls = [];
         let lastToolCallOrder = new Map();
         let pendingToolResponses = [];
         const flushPendingToolResponses = () => {
             if (pendingToolResponses.length === 0) return;
+            if (lastToolCalls.length > 0) {
+                const usedSlots = new Set();
+                for (const item of pendingToolResponses) {
+                    if (item.callId !== null && lastToolCallOrder.has(item.callId)) {
+                        item.order = lastToolCallOrder.get(item.callId);
+                        usedSlots.add(item.order);
+                    }
+                }
+                const findUnusedIdlessSlot = (item, requireNameMatch) => {
+                    for (const slot of lastToolCalls) {
+                        if (slot.id !== null || usedSlots.has(slot.index)) continue;
+                        if (requireNameMatch && slot.name !== item.name) continue;
+                        return slot.index;
+                    }
+                    return -1;
+                };
+                // First assign responses without an ID to unused ID-less call slots (prefer matching name).
+                for (const item of pendingToolResponses) {
+                    if (item.order !== Number.MAX_SAFE_INTEGER || item.callId !== null) continue;
+                    let slotIdx = item.hasExplicitName ? findUnusedIdlessSlot(item, true) : -1;
+                    if (slotIdx === -1) slotIdx = findUnusedIdlessSlot(item, false);
+                    if (slotIdx !== -1) {
+                        item.order = slotIdx;
+                        usedSlots.add(slotIdx);
+                    }
+                }
+                // Then assign unmatched ID responses to remaining unused ID-less call slots (prefer matching name).
+                for (const item of pendingToolResponses) {
+                    if (item.order !== Number.MAX_SAFE_INTEGER || item.callId === null) continue;
+                    const slotIdx = findUnusedIdlessSlot(item, item.hasExplicitName);
+                    if (slotIdx !== -1) {
+                        item.order = slotIdx;
+                        usedSlots.add(slotIdx);
+                    }
+                }
+            }
             pendingToolResponses.sort((a, b) => {
                 if (a.order !== b.order) return a.order - b.order;
                 return a.seq - b.seq;
@@ -646,6 +683,7 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
             if (!m || m.role === 'system') continue;
             if (m.role === 'assistant') {
                 flushPendingToolResponses();
+                lastToolCalls = [];
                 lastToolCallOrder = new Map();
                 const parts = [];
                 if (typeof m.content === 'string' && m.content.length > 0) {
@@ -655,11 +693,13 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                     for (const tc of m.tool_calls) {
                         const fnName = tc?.function?.name ?? tc?.name;
                         if (typeof fnName !== 'string' || !fnName.trim()) continue;
-                        if (tc?.id != null && tc.id !== '') {
-                            const callId = String(tc.id);
+                        const callIndex = lastToolCalls.length;
+                        const callId = tc?.id != null && tc.id !== '' ? String(tc.id) : null;
+                        lastToolCalls.push({ index: callIndex, id: callId, name: fnName });
+                        if (callId !== null) {
                             toolCallNamesById.set(callId, fnName);
                             if (!lastToolCallOrder.has(callId)) {
-                                lastToolCallOrder.set(callId, lastToolCallOrder.size);
+                                lastToolCallOrder.set(callId, callIndex);
                             }
                         }
                         let parsedArgs = {};
@@ -691,7 +731,8 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
             } else if (m.role === 'tool') {
                 const callId = m.tool_call_id != null && m.tool_call_id !== '' ? String(m.tool_call_id) : null;
                 const mappedName = callId !== null ? toolCallNamesById.get(callId) : undefined;
-                const fnName = (typeof m.name === 'string' && m.name.trim()) ? m.name.trim() : (mappedName || 'tool');
+                const hasExplicitName = typeof m.name === 'string' && m.name.trim().length > 0;
+                const fnName = hasExplicitName ? m.name.trim() : (mappedName || 'tool');
                 let responseObj;
                 if (m.content && typeof m.content === 'object' && !Array.isArray(m.content)) {
                     responseObj = m.content;
@@ -713,10 +754,14 @@ export function buildGeminiPayload(systemPrompt, userMessage, config, options = 
                         response: responseObj
                     }
                 };
-                const order = callId !== null && lastToolCallOrder.has(callId)
-                    ? lastToolCallOrder.get(callId)
-                    : Number.MAX_SAFE_INTEGER;
-                pendingToolResponses.push({ order, seq: pendingToolResponses.length, part: fnPart });
+                pendingToolResponses.push({
+                    order: Number.MAX_SAFE_INTEGER,
+                    seq: pendingToolResponses.length,
+                    callId,
+                    name: fnName,
+                    hasExplicitName,
+                    part: fnPart
+                });
             } else {
                 flushPendingToolResponses();
                 contents.push({

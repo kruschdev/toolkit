@@ -136,14 +136,14 @@ export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options?: Omit<ChatOptions, 'returnFullResponse'> & { returnFullResponse?: false }
+    options?: ChatOptions & { returnFullResponse?: false }
 ): Promise<TResult>;
 
 export declare function chatJson<TResult = Record<string, any>>(
     systemPrompt: string,
     userMessage: string,
     config: LLMConfig,
-    options: ChatOptions
+    options?: ChatOptions
 ): Promise<TResult | (ChatFullResponse & { parsed: TResult })>;
 
 export declare function resolveGeminiToolConfig(

@@ -970,3 +970,90 @@ test('R03 cascade.js: delayed generation-0 failure cannot reopen recovered tier 
     assert.ok(aFresh.generation > aInitial.generation);
     assert.equal(breaker.recordFailure('A', 'real-down', aFresh.generation).state, 'OPEN');
 });
+
+test('R04 llm.js: preserves mixed-ID parallel Gemini tool response order without swapping results', async () => {
+    const runMessages = async (messages) => {
+        let capturedPayload = null;
+        await chat('sys', 'ignored', {
+            provider: 'gemini',
+            model: 'gemini-3.8-flash',
+            apiKey: 'test-key',
+            messages
+        }, {
+            bypassCascade: true,
+            fetchImpl: async (_url, init) => {
+                capturedPayload = JSON.parse(init.body);
+                return makeJsonResponse({
+                    candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }]
+                });
+            }
+        });
+        return capturedPayload.contents[2].parts.map((p) => p.functionResponse.response);
+    };
+
+    const mixedCalls = [
+        { type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Austin"}' } },
+        { id: 'call_b', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Denver"}' } }
+    ];
+
+    // Correctly ordered: A (no ID) then B (id: call_b) must stay [A, B]
+    const inOrderNoId = await runMessages([
+        { role: 'user', content: 'weather' },
+        { role: 'assistant', content: null, tool_calls: mixedCalls },
+        { role: 'tool', name: 'lookup_weather', content: '{"resultFrom":"A"}' },
+        { role: 'tool', tool_call_id: 'call_b', name: 'lookup_weather', content: '{"resultFrom":"B"}' }
+    ]);
+    assert.deepEqual(inOrderNoId, [{ resultFrom: 'A' }, { resultFrom: 'B' }]);
+
+    // Correctly ordered: A (unmatched tool_call_id) then B (id: call_b) must stay [A, B]
+    const inOrderUnmatchedId = await runMessages([
+        { role: 'user', content: 'weather' },
+        { role: 'assistant', content: null, tool_calls: mixedCalls },
+        { role: 'tool', tool_call_id: 'unmatched_a', name: 'lookup_weather', content: '{"resultFrom":"A"}' },
+        { role: 'tool', tool_call_id: 'call_b', name: 'lookup_weather', content: '{"resultFrom":"B"}' }
+    ]);
+    assert.deepEqual(inOrderUnmatchedId, [{ resultFrom: 'A' }, { resultFrom: 'B' }]);
+
+    // Reversed mixed-ID: B (call_b) before A (no ID) aligns back to [A, B]
+    const reversedMixed = await runMessages([
+        { role: 'user', content: 'weather' },
+        { role: 'assistant', content: null, tool_calls: mixedCalls },
+        { role: 'tool', tool_call_id: 'call_b', name: 'lookup_weather', content: '{"resultFrom":"B"}' },
+        { role: 'tool', content: '{"resultFrom":"A"}' }
+    ]);
+    assert.deepEqual(reversedMixed, [{ resultFrom: 'A' }, { resultFrom: 'B' }]);
+});
+
+test('R04 cascade.js: evicting unrelated tier A does not discard valid concurrent failures for tier B', () => {
+    const breaker = createTierCircuitBreaker({
+        failureThreshold: 2,
+        cooldownMs: 500,
+        maxTiers: 1
+    });
+
+    // Seed tier A (occupies the single slot)
+    const aAttempt = breaker.canAttempt('A');
+    assert.equal(breaker.recordFailure('A', 'a-fail-1', aAttempt.generation).state, 'CLOSED');
+    assert.equal(breaker.size(), 1);
+
+    // Two concurrent attempts for untracked tier B both capture generation 0
+    const b1 = breaker.canAttempt('B');
+    const b2 = breaker.canAttempt('B');
+    assert.equal(b1.generation, 0);
+    assert.equal(b2.generation, 0);
+
+    // First failure for B evicts A; second valid concurrent failure for B must still count and open B
+    const afterB1 = breaker.recordFailure('B', 'b-fail-1', b1.generation);
+    assert.equal(afterB1.state, 'CLOSED');
+    assert.equal(afterB1.failures, 1);
+
+    const afterB2 = breaker.recordFailure('B', 'b-fail-2', b2.generation);
+    assert.equal(afterB2.state, 'OPEN');
+    assert.equal(afterB2.failures, 2);
+
+    // Stale pre-eviction failure for evicted tier A must still be rejected
+    const afterStaleA = breaker.recordFailure('A', 'stale-a', aAttempt.generation);
+    assert.equal(afterStaleA.state, 'CLOSED');
+    assert.equal(afterStaleA.failures, 0);
+    assert.equal(breaker.getState('B').state, 'OPEN');
+});

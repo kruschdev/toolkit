@@ -1460,12 +1460,13 @@ export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
         }
     }
 
-    // Rank candidates before committing coveredSpans so weaker earlier partial matches
-    // cannot suppress a stronger full exact match at a later chunk index.
+    // Rank candidates before committing coveredSpans so stronger total matched evidence
+    // (including full exact matches and longer consecutive ordered runs) cannot be blocked
+    // by a weaker overlapping singleton match.
     candidates.sort((a, b) => {
-        if (a.allFullMatch !== b.allFullMatch) return a.allFullMatch ? -1 : 1;
         if (b.totalMatchLen !== a.totalMatchLen) return b.totalMatchLen - a.totalMatchLen;
         if (b.count !== a.count) return b.count - a.count;
+        if (a.allFullMatch !== b.allFullMatch) return a.allFullMatch ? -1 : 1;
         return a.start - b.start;
     });
 

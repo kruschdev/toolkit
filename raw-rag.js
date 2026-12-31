@@ -851,6 +851,41 @@ async function scoreViaLogprobEndpoint(query, passage, options = {}) {
  * @param {object} [options={}]
  * @returns {Promise<Array<object>>}
  */
+function cloneRerankerValue(value, seen = new WeakMap()) {
+    if (value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return seen.get(value);
+    if (value instanceof Date) return new Date(value.getTime());
+    if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (const item of value) copy.push(cloneRerankerValue(item, seen));
+        return copy;
+    }
+    if (value instanceof Set) {
+        const copy = new Set();
+        seen.set(value, copy);
+        for (const item of value) copy.add(cloneRerankerValue(item, seen));
+        return copy;
+    }
+    if (value instanceof Map) {
+        const copy = new Map();
+        seen.set(value, copy);
+        for (const [k, v] of value.entries()) {
+            copy.set(cloneRerankerValue(k, seen), cloneRerankerValue(v, seen));
+        }
+        return copy;
+    }
+    if (ArrayBuffer.isView(value)) {
+        return typeof value.slice === 'function' ? value.slice() : value;
+    }
+    const copy = {};
+    seen.set(value, copy);
+    for (const [k, v] of Object.entries(value)) {
+        copy[k] = cloneRerankerValue(v, seen);
+    }
+    return copy;
+}
+
 export async function rerankCandidateWindows(query, candidates = [], options = {}) {
     if (!Array.isArray(candidates) || candidates.length === 0) return [];
 
@@ -870,13 +905,14 @@ export async function rerankCandidateWindows(query, candidates = [], options = {
 
     const scored = await Promise.all(
         candidates.map(async (candidate) => {
-            const denseScore = Number(candidate.denseScore ?? candidate.score ?? 0);
+            const safeCandidate = cloneRerankerValue(candidate);
+            const denseScore = Number(safeCandidate.denseScore ?? safeCandidate.score ?? 0);
 
             if (hasCustomReranker) {
-                const rawOut = await options.rerankerFn(query, candidate);
+                const rawOut = await options.rerankerFn(query, cloneRerankerValue(safeCandidate));
                 if (typeof rawOut === 'number' && Number.isFinite(rawOut)) {
                     return {
-                        ...candidate,
+                        ...safeCandidate,
                         denseScore,
                         rerankScore: Number((rawOut + denseScore * 1e-4).toFixed(6)),
                         rerankMode: 'custom_fn'
@@ -886,7 +922,7 @@ export async function rerankCandidateWindows(query, candidates = [], options = {
                     const calibrated = calibrateChoiceLogprobs(rawOut.topLogprobs, ['YES', 'NO']);
                     const probYes = calibrated.matchedLogprobs ? calibrated.probabilities.YES : 0.5;
                     return {
-                        ...candidate,
+                        ...safeCandidate,
                         denseScore,
                         rerankScore: Number((probYes + denseScore * 1e-4).toFixed(6)),
                         rerankMode: 'logprobs'
@@ -894,7 +930,7 @@ export async function rerankCandidateWindows(query, candidates = [], options = {
                 }
                 if (rawOut && typeof rawOut.score === 'number') {
                     return {
-                        ...candidate,
+                        ...safeCandidate,
                         denseScore,
                         rerankScore: Number((rawOut.score + denseScore * 1e-4).toFixed(6)),
                         rerankMode: 'custom_fn'
@@ -904,10 +940,10 @@ export async function rerankCandidateWindows(query, candidates = [], options = {
 
             if (useLiveEndpoint) {
                 try {
-                    const live = await scoreViaLogprobEndpoint(query, candidate.text, options);
+                    const live = await scoreViaLogprobEndpoint(query, safeCandidate.text, options);
                     if (live) {
                         return {
-                            ...candidate,
+                            ...safeCandidate,
                             denseScore,
                             rerankScore: Number((live.score + denseScore * 1e-4).toFixed(6)),
                             rerankMode: live.mode
@@ -918,11 +954,11 @@ export async function rerankCandidateWindows(query, candidates = [], options = {
                 }
             }
 
-            const detScore = scoreDeterministicCrossEncoder(query, candidate.text, denseScore, {
+            const detScore = scoreDeterministicCrossEncoder(query, safeCandidate.text, denseScore, {
                 domain: options.domain
             });
             return {
-                ...candidate,
+                ...safeCandidate,
                 denseScore,
                 rerankScore: detScore,
                 rerankMode: 'deterministic_cross_encoder'
