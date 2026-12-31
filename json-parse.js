@@ -53,9 +53,7 @@ function findClosingThinkTag(source, fromIdx) {
             }
         }
         if (ch === '"' && startsWithCaseInsensitive(source, i + 1, '</think>"')) {
-            if (quotedCloseFallback === -1) {
-                quotedCloseFallback = i + 1;
-            }
+            quotedCloseFallback = i + 1;
             i += 9;
             continue;
         }

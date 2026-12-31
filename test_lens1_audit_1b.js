@@ -336,6 +336,15 @@ test('R06 parseAIJson preserves reopened inline-fence JSON strings and skips exa
     const trailingJsonCloseThink = '<think>{"draft":1} say "hi"</think>"Final answer" {"a":"x","b":"</think>"}';
     assert.deepEqual(parseAIJson(trailingJsonCloseThink, { allowPartial: false }), { a: 'x', b: '</think>' });
     assert.deepEqual(parseAIJson(trailingJsonCloseThink, { allowPartial: true }), { a: 'x', b: '</think>' });
+
+    // R08 Carbon P1: Multi-quoted "</think>" fallback must select the last non-JSON candidate
+    const multiQuotedCloseThink = '<think>Use "</think>" to close. {"draft":1} say "hi"</think>"Final" {"a":1}';
+    assert.deepEqual(parseAIJson(multiQuotedCloseThink, { allowPartial: false }), { a: 1 });
+    assert.deepEqual(parseAIJson(multiQuotedCloseThink, { allowPartial: true }), { a: 1 });
+
+    const multiQuotedTrailingJson = '<think>Use "</think>" to close. {"draft":1} say "hi"</think>"Final answer" {"a":"x","b":"</think>"}';
+    assert.deepEqual(parseAIJson(multiQuotedTrailingJson, { allowPartial: false }), { a: 'x', b: '</think>' });
+    assert.deepEqual(parseAIJson(multiQuotedTrailingJson, { allowPartial: true }), { a: 'x', b: '</think>' });
 });
 
 // ============================================================================
