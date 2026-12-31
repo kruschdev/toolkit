@@ -255,6 +255,8 @@ export class HydraDbClient {
       queryParams = undefined,
       headers = {},
       rawResponseEnvelope = false,
+      timeoutMs = undefined,
+      deadline = undefined,
     } = {}
   ) {
     if (!this.apiKey) {
@@ -274,8 +276,16 @@ export class HydraDbClient {
 
     let attempt = 0;
     while (true) {
+      const baseTimeout = timeoutMs !== undefined ? timeoutMs : this.timeoutMs;
+      const remainingForAttempt = deadline !== undefined ? deadline - Date.now() : baseTimeout;
+      if (deadline !== undefined && remainingForAttempt <= 0) {
+        const timeoutErr = new Error(`HydraDB request timed out before attempt (${endpoint})`);
+        timeoutErr.code = 'HYDRADB_TIMEOUT';
+        throw timeoutErr;
+      }
+      const effectiveTimeoutMs = Math.max(1, Math.min(baseTimeout, remainingForAttempt));
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
       try {
         const reqHeaders = {
@@ -320,9 +330,14 @@ export class HydraDbClient {
           const canRetry =
             attempt < this.maxRetries &&
             RETRYABLE_HYDRADB_STATUS_CODES.includes(res.status);
-          if (canRetry) {
+          const delayMs = this.retryDelayMs * 2 ** attempt;
+          const hasRetryBudget = deadline === undefined || Date.now() + delayMs < deadline;
+          if (canRetry && hasRetryBudget) {
             attempt += 1;
-            await sleep(this.retryDelayMs * 2 ** (attempt - 1));
+            const sleepMs = deadline !== undefined
+              ? Math.max(0, Math.min(delayMs, deadline - Date.now()))
+              : delayMs;
+            await sleep(sleepMs);
             continue;
           }
 
@@ -401,13 +416,19 @@ export class HydraDbClient {
    * Get tenant database provisioning status.
    * GET /databases/status?database=...
    */
-  async getDatabaseStatus({ database = this.database } = {}) {
+  async getDatabaseStatus({
+    database = this.database,
+    timeoutMs = undefined,
+    deadline = undefined,
+  } = {}) {
     if (!database || typeof database !== 'string') {
       throw new Error('HydraDbClient.getDatabaseStatus: database name is required');
     }
     return this._request('/databases/status', {
       method: 'GET',
       queryParams: { database },
+      timeoutMs,
+      deadline,
     });
   }
 
@@ -420,8 +441,25 @@ export class HydraDbClient {
     timeoutMs = 30_000,
   } = {}) {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() <= deadline) {
-      const status = await this.getDatabaseStatus({ database });
+    while (Date.now() < deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      let status;
+      try {
+        status = await this.getDatabaseStatus({
+          database,
+          timeoutMs: Math.min(this.timeoutMs, remainingMs),
+          deadline,
+        });
+      } catch (err) {
+        if (err?.code === 'HYDRADB_TIMEOUT' || (err?.name === 'AbortError' && Date.now() >= deadline - 10) || Date.now() >= deadline) {
+          break;
+        }
+        throw err;
+      }
+      if (Date.now() > deadline) {
+        break;
+      }
       const ready =
         status?.infra?.ready_for_ingestion === true ||
         status?.infra?.readyForIngestion === true ||
@@ -430,10 +468,11 @@ export class HydraDbClient {
       if (ready) {
         return status;
       }
-      if (Date.now() + pollIntervalMs > deadline) {
+      const sleepRemaining = deadline - Date.now();
+      if (sleepRemaining <= 0 || pollIntervalMs > sleepRemaining) {
         break;
       }
-      await sleep(pollIntervalMs);
+      await sleep(Math.min(pollIntervalMs, sleepRemaining));
     }
     const err = new Error(
       `HydraDbClient.waitForDatabaseReady: database "${database}" not ready within ${timeoutMs}ms`
@@ -639,6 +678,8 @@ export class HydraDbClient {
     ids,
     database = this.database,
     collection = this.collection,
+    timeoutMs = undefined,
+    deadline = undefined,
   } = {}) {
     const idList = Array.isArray(ids)
       ? ids.map(String).filter(Boolean)
@@ -656,6 +697,8 @@ export class HydraDbClient {
         ...(collection ? { collection } : {}),
         ids: idList.join(','),
       },
+      timeoutMs,
+      deadline,
     });
 
     const items = Array.isArray(data?.items)
@@ -680,6 +723,7 @@ export class HydraDbClient {
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       return {
         ...data,
+        items,
         scopeMissDetected: scopeMissIds.length > 0,
         scopeMissIds,
       };
@@ -704,14 +748,42 @@ export class HydraDbClient {
     timeoutMs = 30_000,
     requireCompleted = false,
   } = {}) {
+    const requestedIds = Array.isArray(ids)
+      ? [...new Set(ids.map((id) => String(id).trim()).filter(Boolean))]
+      : typeof ids === 'string' && ids.trim()
+        ? [...new Set(ids.split(',').map((s) => s.trim()).filter(Boolean))]
+        : [];
+    if (requestedIds.length === 0) {
+      throw new Error('HydraDbClient.waitForIndexing: ids must be a non-empty array or string');
+    }
+
     const searchableStates = requireCompleted
       ? new Set(['completed'])
       : new Set(['graph_creation', 'completed']);
     const terminalErrorStates = new Set(['errored', 'failed']);
 
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() <= deadline) {
-      const statusReport = await this.getContextStatus({ ids, database, collection });
+    while (Date.now() < deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      let statusReport;
+      try {
+        statusReport = await this.getContextStatus({
+          ids: requestedIds,
+          database,
+          collection,
+          timeoutMs: Math.min(this.timeoutMs, remainingMs),
+          deadline,
+        });
+      } catch (err) {
+        if (err?.code === 'HYDRADB_TIMEOUT' || (err?.name === 'AbortError' && Date.now() >= deadline - 10) || Date.now() >= deadline) {
+          break;
+        }
+        throw err;
+      }
+      if (Date.now() > deadline) {
+        break;
+      }
       if (statusReport.scopeMissDetected) {
         const err = new Error(
           `HydraDbClient.waitForIndexing: FILE_NOT_FOUND scope mismatch for IDs [${statusReport.scopeMissIds.join(', ')}] in database="${database}" collection="${collection}"`
@@ -721,7 +793,11 @@ export class HydraDbClient {
         throw err;
       }
 
-      const items = Array.isArray(statusReport.items) ? statusReport.items : [];
+      const items = Array.isArray(statusReport.items)
+        ? statusReport.items
+        : Array.isArray(statusReport.statuses)
+          ? statusReport.statuses
+          : [];
       const failed = items.filter((item) =>
         terminalErrorStates.has(String(item?.status || '').toLowerCase())
       );
@@ -734,19 +810,31 @@ export class HydraDbClient {
         throw err;
       }
 
-      if (
+      const statusById = new Map();
+      for (const item of items) {
+        const itemId = item?.id ?? item?.source_id;
+        if (itemId !== undefined && itemId !== null && String(itemId).trim()) {
+          statusById.set(String(itemId).trim(), String(item?.status || '').toLowerCase());
+        }
+      }
+      const allRequestedReady = requestedIds.every((id) =>
+        searchableStates.has(statusById.get(id) || '')
+      );
+      const allItemsReady =
         items.length > 0 &&
         items.every((item) =>
           searchableStates.has(String(item?.status || '').toLowerCase())
-        )
-      ) {
+        );
+
+      if (allRequestedReady && allItemsReady) {
         return statusReport;
       }
 
-      if (Date.now() + pollIntervalMs > deadline) {
+      const sleepRemaining = deadline - Date.now();
+      if (sleepRemaining <= 0 || pollIntervalMs > sleepRemaining) {
         break;
       }
-      await sleep(pollIntervalMs);
+      await sleep(Math.min(pollIntervalMs, sleepRemaining));
     }
 
     const err = new Error(

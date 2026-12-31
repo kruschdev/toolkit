@@ -716,6 +716,42 @@ export async function transcribeWhisperAudio(audioBytes, options = {}) {
  * @param {string} [options.tool='audio.tts'] - Originating tool identifier
  * @returns {Promise<{ ok: true, tool: string, summary: string, data: { audioBytes: Uint8Array, mimeType: string, byteLength: number } } | { ok: false, tool: string, summary: string, error: { code: string, message: string, details?: unknown } }>}
  */
+function hasAudioMagicBytes(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 4) return false;
+    // RIFF....WAVE
+    if (
+        bytes.byteLength >= 12 &&
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45
+    ) {
+        return true;
+    }
+    // OggS
+    if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+        return true;
+    }
+    // fLaC
+    if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+        return true;
+    }
+    // ID3 (MP3)
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+        return true;
+    }
+    // MPEG audio / ADTS AAC frame sync (0xFF followed by top 3 bits 111)
+    if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) {
+        return true;
+    }
+    // ISO BMFF (M4A/AAC/MP4 audio): bytes 4..7 === 'ftyp'
+    if (
+        bytes.byteLength >= 12 &&
+        bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+    ) {
+        return true;
+    }
+    return false;
+}
+
 export async function synthesizeSpeechAudio(text, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const {
@@ -730,6 +766,7 @@ export async function synthesizeSpeechAudio(text, options = {}) {
         timeoutMs = DEFAULT_AUDIO_TIMEOUT_MS,
         signal = null,
         fetchImpl = globalThis.fetch,
+        allowOctetStream = false,
         tool: rawTool = 'audio.tts',
     } = opts;
     const tool = String(rawTool || 'audio.tts');
@@ -838,13 +875,10 @@ export async function synthesizeSpeechAudio(text, options = {}) {
             .split(';')[0]
             .trim()
             .toLowerCase();
-        if (
-            rawRespMime &&
-            (rawRespMime.startsWith('text/') ||
-                rawRespMime.includes('json') ||
-                rawRespMime.includes('html') ||
-                rawRespMime.includes('xml'))
-        ) {
+        const isAllowedAudioMime =
+            rawRespMime.startsWith('audio/') || rawRespMime === 'application/ogg';
+        const isOctetStream = rawRespMime === 'application/octet-stream';
+        if (rawRespMime && !isAllowedAudioMime && !isOctetStream) {
             try {
                 await res.body?.cancel?.();
             } catch {
@@ -949,8 +983,17 @@ export async function synthesizeSpeechAudio(text, options = {}) {
             );
         }
 
+        if (isOctetStream && !allowOctetStream && fmt !== 'pcm' && !hasAudioMagicBytes(outBytes)) {
+            return errorEnvelope(
+                'AUDIO_UPSTREAM_ERROR',
+                'TTS upstream returned application/octet-stream without recognizable audio magic bytes',
+                { status: res.status, contentType: rawRespMime },
+                tool
+            );
+        }
+
         const respMime =
-            rawRespMime && rawRespMime !== 'application/octet-stream'
+            rawRespMime && !isOctetStream
                 ? rawRespMime
                 : ALLOWED_TTS_FORMATS[fmt];
 

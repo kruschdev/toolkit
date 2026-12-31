@@ -43,13 +43,17 @@ function extractSafeChoiceResult(ans, allowedChoices) {
     ) {
         return null;
     }
+    const hasRawChosenProb =
+        Object.hasOwn(ans.probabilities, ans.choice) &&
+        typeof ans.probabilities[ans.choice] === 'number' &&
+        Number.isFinite(ans.probabilities[ans.choice]);
     const probabilities = Object.fromEntries(
         allowedChoices.map((c) => {
             const raw = Object.hasOwn(ans.probabilities, c) ? ans.probabilities[c] : 0;
             return [c, Number(toFiniteProb(raw, 0).toFixed(4))];
         })
     );
-    const chosenProb = Object.hasOwn(probabilities, ans.choice)
+    const chosenProb = hasRawChosenProb
         ? probabilities[ans.choice]
         : toFiniteProb(ans.confidence, 0);
     return {
@@ -83,12 +87,70 @@ function detectImageMimeType(bytes) {
  * @param {string|Uint8Array|{ data: string|Uint8Array, mimeType?: string }} item
  * @returns {string}
  */
+function extractSafeMultimodalChoice(ans, criteria) {
+    const allowedChoices = Array.isArray(criteria)
+        ? criteria.map(String)
+        : (criteria && typeof criteria === 'object' ? Object.keys(criteria) : []);
+    const rawChoice = typeof ans?.choice === 'string' && allowedChoices.includes(ans.choice)
+        ? ans.choice
+        : null;
+    const rawProbs = ans?.probabilities && typeof ans.probabilities === 'object' && !Array.isArray(ans.probabilities)
+        ? ans.probabilities
+        : {};
+    const probabilities = {};
+    for (const key of allowedChoices) {
+        if (Object.hasOwn(rawProbs, key) && typeof rawProbs[key] === 'number' && Number.isFinite(rawProbs[key])) {
+            probabilities[key] = toFiniteProb(rawProbs[key], 0);
+        }
+    }
+    const rawConf = rawChoice !== null && Object.hasOwn(probabilities, rawChoice)
+        ? probabilities[rawChoice]
+        : (rawChoice !== null ? ans?.confidence : 0);
+    return {
+        choice: rawChoice,
+        probabilities,
+        confidence: rawChoice !== null ? toFiniteProb(rawConf, 0) : 0
+    };
+}
+
+function detectImageMimeTypeFromBase64(b64) {
+    try {
+        const prefix = b64.slice(0, 16);
+        const bytes = Buffer.from(prefix, 'base64');
+        if (bytes.length > 0) {
+            return detectImageMimeType(bytes);
+        }
+    } catch {
+        // Fall through to default
+    }
+    return 'image/png';
+}
+
+function omitUndefined(obj) {
+    const out = {};
+    if (!obj || typeof obj !== 'object') return out;
+    for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined) out[k] = v;
+    }
+    return out;
+}
+
+function cloneDecisionResult(res) {
+    if (!res || typeof res !== 'object') return res;
+    return {
+        ...res,
+        ...(res.probabilities && typeof res.probabilities === 'object' && !Array.isArray(res.probabilities)
+            ? { probabilities: { ...res.probabilities } }
+            : {})
+    };
+}
+
 export function toSystemOneImageDataUrl(item) {
     if (typeof item === 'string') {
         const trimmed = item.trim();
         if (!trimmed) throw new Error('Image string must not be empty');
         if (trimmed.startsWith('data:image/')) return trimmed;
-        return `data:image/png;base64,${trimmed}`;
+        return `data:${detectImageMimeTypeFromBase64(trimmed)};base64,${trimmed}`;
     }
     if (item instanceof Uint8Array || Buffer.isBuffer(item)) {
         if (item.byteLength === 0) throw new Error('Image buffer must not be empty');
@@ -101,7 +163,7 @@ export function toSystemOneImageDataUrl(item) {
             const trimmed = item.data.trim();
             if (!trimmed) throw new Error('Image string must not be empty');
             if (trimmed.startsWith('data:image/')) return trimmed;
-            return `data:${mime || 'image/png'};base64,${trimmed}`;
+            return `data:${mime || detectImageMimeTypeFromBase64(trimmed)};base64,${trimmed}`;
         }
         if (item.data instanceof Uint8Array || Buffer.isBuffer(item.data)) {
             if (item.data.byteLength === 0) throw new Error('Image buffer must not be empty');
@@ -221,6 +283,65 @@ export async function classifyArchitecturalSheet({
     if (!image) {
         throw new Error('classifyArchitecturalSheet() requires an image');
     }
+    const questions = {
+        view_type: {
+            type: 'choice',
+            instructions: 'What primary architectural view or projection does this image show?',
+            criteria: {
+                floor_plan: '2D top-down orthographic floor plan showing rooms, walls, doors, and dimensions',
+                exterior_elevation: '2D flat orthographic exterior building elevation views (Front/Rear/Left/Right or North/South/East/West)',
+                cross_section: '2D vertical building cross-section cut showing floor levels, roof framing, and wall heights',
+                roof_plan: '2D top-down roof plan showing ridges, valleys, hips, and roof pitch slopes',
+                site_plan: '2D site/lot plan showing property lines, setbacks, grading, driveway, or landscaping',
+                isometric_3d_render: '3D perspective, isometric, or cutaway shaded architectural model render',
+                detail_or_callout: 'Enlarged construction assembly detail (foundation footing, stair section, flashing, framing joint)',
+                schedule_or_cover: 'Cover sheet, general code notes, legend, or tabular door/window/finish schedule'
+            }
+        },
+        elevation_angle: {
+            type: 'choice',
+            instructions: 'If this image shows exterior elevation(s) or a 3D exterior view, which facade angle is depicted?',
+            criteria: {
+                north_or_front: 'Single front or North facade view (main entry / street-facing)',
+                south_or_rear: 'Single rear or South backyard facade view',
+                east_or_right: 'Single right-side or East facade view',
+                west_or_left: 'Single left-side or West facade view',
+                multi_elevation_sheet: 'Sheet containing multiple stacked or side-by-side elevation angles (e.g. North, South, East, West)',
+                oblique_3d_corner: '3D oblique corner/isometric angle showing two facades and roof simultaneously',
+                not_an_elevation: 'Top-down plan, interior section, schedule, or cover sheet with no exterior facade view'
+            }
+        },
+        discipline: {
+            type: 'choice',
+            instructions: 'Which AEC trade discipline does this drawing or render primarily belong to?',
+            criteria: {
+                architectural: 'Architectural layout, elevations, sections, renderings, or door/window schedules (A-sheets)',
+                structural: 'Foundation slab/footings, framing plans, beams, shear walls, or structural details (S-sheets)',
+                electrical: 'Lighting, receptacles, circuits, panel schedules, or conduit routing (E-sheets)',
+                plumbing: 'Supply/DWV piping, fixtures, water heater, or riser diagrams (P-sheets)',
+                mechanical_hvac: 'HVAC ductwork, equipment, vents, or thermal zones (M-sheets)',
+                civil_site: 'Grading, storm drainage, utilities, or site survey (C-sheets)'
+            }
+        },
+        orientation: {
+            type: 'choice',
+            instructions: 'How is the image oriented relative to normal upright reading position?',
+            criteria: {
+                upright_0: 'Upright and readable without rotation (0 degrees)',
+                rotated_90_cw: 'Sideways, rotated 90 degrees clockwise',
+                upside_down_180: 'Upside down (180 degrees)',
+                rotated_270_cw: 'Sideways, rotated 90 degrees counter-clockwise (270 degrees clockwise)'
+            }
+        },
+        is_2d_blueprint: {
+            type: 'noul',
+            instructions: 'Is this a flat 2D orthographic CAD/blueprint line drawing rather than a 3D shaded render or photograph?'
+        },
+        has_visual_defect: {
+            type: 'noul',
+            instructions: 'Are there obvious visual defects such as severe geometry clipping, floating building parts, corrupted/illegible scan lines, or missing roof/walls?'
+        }
+    };
     const res = await systemOne({
         state,
         images: [image],
@@ -228,86 +349,25 @@ export async function classifyArchitecturalSheet({
         endpoint,
         timeoutMs,
         fetchImpl,
-        questions: {
-            view_type: {
-                type: 'choice',
-                instructions: 'What primary architectural view or projection does this image show?',
-                criteria: {
-                    floor_plan: '2D top-down orthographic floor plan showing rooms, walls, doors, and dimensions',
-                    exterior_elevation: '2D flat orthographic exterior building elevation views (Front/Rear/Left/Right or North/South/East/West)',
-                    cross_section: '2D vertical building cross-section cut showing floor levels, roof framing, and wall heights',
-                    roof_plan: '2D top-down roof plan showing ridges, valleys, hips, and roof pitch slopes',
-                    site_plan: '2D site/lot plan showing property lines, setbacks, grading, driveway, or landscaping',
-                    isometric_3d_render: '3D perspective, isometric, or cutaway shaded architectural model render',
-                    detail_or_callout: 'Enlarged construction assembly detail (foundation footing, stair section, flashing, framing joint)',
-                    schedule_or_cover: 'Cover sheet, general code notes, legend, or tabular door/window/finish schedule'
-                }
-            },
-            elevation_angle: {
-                type: 'choice',
-                instructions: 'If this image shows exterior elevation(s) or a 3D exterior view, which facade angle is depicted?',
-                criteria: {
-                    north_or_front: 'Single front or North facade view (main entry / street-facing)',
-                    south_or_rear: 'Single rear or South backyard facade view',
-                    east_or_right: 'Single right-side or East facade view',
-                    west_or_left: 'Single left-side or West facade view',
-                    multi_elevation_sheet: 'Sheet containing multiple stacked or side-by-side elevation angles (e.g. North, South, East, West)',
-                    oblique_3d_corner: '3D oblique corner/isometric angle showing two facades and roof simultaneously',
-                    not_an_elevation: 'Top-down plan, interior section, schedule, or cover sheet with no exterior facade view'
-                }
-            },
-            discipline: {
-                type: 'choice',
-                instructions: 'Which AEC trade discipline does this drawing or render primarily belong to?',
-                criteria: {
-                    architectural: 'Architectural layout, elevations, sections, renderings, or door/window schedules (A-sheets)',
-                    structural: 'Foundation slab/footings, framing plans, beams, shear walls, or structural details (S-sheets)',
-                    electrical: 'Lighting, receptacles, circuits, panel schedules, or conduit routing (E-sheets)',
-                    plumbing: 'Supply/DWV piping, fixtures, water heater, or riser diagrams (P-sheets)',
-                    mechanical_hvac: 'HVAC ductwork, equipment, vents, or thermal zones (M-sheets)',
-                    civil_site: 'Grading, storm drainage, utilities, or site survey (C-sheets)'
-                }
-            },
-            orientation: {
-                type: 'choice',
-                instructions: 'How is the image oriented relative to normal upright reading position?',
-                criteria: {
-                    upright_0: 'Upright and readable without rotation (0 degrees)',
-                    rotated_90_cw: 'Sideways, rotated 90 degrees clockwise',
-                    upside_down_180: 'Upside down (180 degrees)',
-                    rotated_270_cw: 'Sideways, rotated 90 degrees counter-clockwise (270 degrees clockwise)'
-                }
-            },
-            is_2d_blueprint: {
-                type: 'noul',
-                instructions: 'Is this a flat 2D orthographic CAD/blueprint line drawing rather than a 3D shaded render or photograph?'
-            },
-            has_visual_defect: {
-                type: 'noul',
-                instructions: 'Are there obvious visual defects such as severe geometry clipping, floating building parts, corrupted/illegible scan lines, or missing roof/walls?'
-            }
-        }
+        questions
     });
 
     const a = res.answers;
-    const viewChoice = typeof a.view_type?.choice === 'string' ? a.view_type.choice : null;
-    const viewProbs = a.view_type?.probabilities && typeof a.view_type.probabilities === 'object' && !Array.isArray(a.view_type.probabilities)
-        ? a.view_type.probabilities
-        : {};
-    const rawViewConf = viewChoice && Object.hasOwn(viewProbs, viewChoice)
-        ? viewProbs[viewChoice]
-        : a.view_type?.confidence;
+    const view = extractSafeMultimodalChoice(a.view_type, questions.view_type.criteria);
+    const elevation = extractSafeMultimodalChoice(a.elevation_angle, questions.elevation_angle.criteria);
+    const discipline = extractSafeMultimodalChoice(a.discipline, questions.discipline.criteria);
+    const orientation = extractSafeMultimodalChoice(a.orientation, questions.orientation.criteria);
     return {
         ok: true,
         model: res.model,
-        viewType: viewChoice,
-        viewProbabilities: viewProbs,
-        viewConfidence: toFiniteProb(rawViewConf, 0),
-        elevationAngle: typeof a.elevation_angle?.choice === 'string' ? a.elevation_angle.choice : null,
-        elevationProbabilities: a.elevation_angle?.probabilities && typeof a.elevation_angle.probabilities === 'object' && !Array.isArray(a.elevation_angle.probabilities) ? a.elevation_angle.probabilities : {},
-        discipline: typeof a.discipline?.choice === 'string' ? a.discipline.choice : null,
-        disciplineProbabilities: a.discipline?.probabilities && typeof a.discipline.probabilities === 'object' && !Array.isArray(a.discipline.probabilities) ? a.discipline.probabilities : {},
-        orientation: typeof a.orientation?.choice === 'string' ? a.orientation.choice : null,
+        viewType: view.choice,
+        viewProbabilities: view.probabilities,
+        viewConfidence: view.confidence,
+        elevationAngle: elevation.choice,
+        elevationProbabilities: elevation.probabilities,
+        discipline: discipline.choice,
+        disciplineProbabilities: discipline.probabilities,
+        orientation: orientation.choice,
         is2dBlueprintProb: toFiniteProb(a.is_2d_blueprint?.noul, 0),
         hasVisualDefectProb: toFiniteProb(a.has_visual_defect?.noul, 0),
         answers: res.answers,
@@ -343,6 +403,54 @@ export async function classifyJobsitePhoto({
     if (!image) {
         throw new Error('classifyJobsitePhoto() requires an image');
     }
+    const questions = {
+        trade: {
+            type: 'choice',
+            instructions: 'Which primary construction trade does this jobsite photo depict?',
+            criteria: {
+                electrical: 'Electrical panels, wiring, conduit, junction boxes, lighting rough-in, or receptacles',
+                plumbing: 'Supply/DWV drain pipes, valves, manifolds, water heaters, tubs, or plumbing rough-in',
+                framing_structural: 'Wood/steel wall studs, joists, rafters, trusses, beams, sheathing, or foundation rebar/concrete',
+                hvac_mechanical: 'Ductwork, air handlers, furnaces, heat pumps, condensers, vents, or refrigerant lines',
+                drywall_finishes: 'Drywall hanging/taping, paint, tile, cabinetry, flooring, trim, or interior finish carpentry',
+                exterior_site: 'Roofing, siding, windows/doors exterior envelope, grading, trenching, or hardscape',
+                general: 'General room overview, material staging, or multi-trade jobsite condition'
+            }
+        },
+        phase: {
+            type: 'choice',
+            instructions: 'Which construction phase is shown in this photo?',
+            criteria: {
+                pre_construction: 'Existing condition prior to demolition, or active demolition/site clearing',
+                foundation_slab: 'Excavation, footings, rebar, under-slab plumbing, or concrete slab pour',
+                rough_in: 'Open wall/ceiling framing with exposed rough-in electrical, plumbing, or HVAC',
+                insulation_drywall: 'Installed batt/spray-foam insulation, vapor barrier, or unfinished drywall boarding/mudding',
+                trim_finishes: 'Painted walls, finished flooring, fixtures, trim, cabinets, or final punch-list state'
+            }
+        },
+        capture_quality: {
+            type: 'choice',
+            instructions: 'Evaluate the visual clarity and framing quality of this capture.',
+            criteria: {
+                usable_sharp: 'Sharp, adequately lit, and clearly framed for inspection or estimating',
+                motion_blur: 'Severely blurred due to camera shake or motion',
+                underexposed_or_glare: 'Too dark, blown-out flash glare, or illegible contrast',
+                occluded_or_too_close: 'Blocked by fingers/obstacles or extreme close-up lacking spatial context'
+            }
+        },
+        is_blurry_or_unusable: {
+            type: 'noul',
+            instructions: 'Is this photo too blurry, dark, glared, or occluded to reliably inspect construction work?'
+        },
+        has_code_or_safety_hazard: {
+            type: 'noul',
+            instructions: 'Are there visible safety or building-code hazards (e.g., unguarded openings, exposed live wires, missing nail plates, over-notched joists, water intrusion, or improper support)?'
+        },
+        shows_exposed_mep: {
+            type: 'noul',
+            instructions: 'Are exposed behind-the-wall MEP utilities (pipes, wires, conduits, or ducts) directly visible inside open framing cavities?'
+        }
+    };
     const res = await systemOne({
         state,
         images: [image],
@@ -350,81 +458,24 @@ export async function classifyJobsitePhoto({
         endpoint,
         timeoutMs,
         fetchImpl,
-        questions: {
-            trade: {
-                type: 'choice',
-                instructions: 'Which primary construction trade does this jobsite photo depict?',
-                criteria: {
-                    electrical: 'Electrical panels, wiring, conduit, junction boxes, lighting rough-in, or receptacles',
-                    plumbing: 'Supply/DWV drain pipes, valves, manifolds, water heaters, tubs, or plumbing rough-in',
-                    framing_structural: 'Wood/steel wall studs, joists, rafters, trusses, beams, sheathing, or foundation rebar/concrete',
-                    hvac_mechanical: 'Ductwork, air handlers, furnaces, heat pumps, condensers, vents, or refrigerant lines',
-                    drywall_finishes: 'Drywall hanging/taping, paint, tile, cabinetry, flooring, trim, or interior finish carpentry',
-                    exterior_site: 'Roofing, siding, windows/doors exterior envelope, grading, trenching, or hardscape',
-                    general: 'General room overview, material staging, or multi-trade jobsite condition'
-                }
-            },
-            phase: {
-                type: 'choice',
-                instructions: 'Which construction phase is shown in this photo?',
-                criteria: {
-                    pre_construction: 'Existing condition prior to demolition, or active demolition/site clearing',
-                    foundation_slab: 'Excavation, footings, rebar, under-slab plumbing, or concrete slab pour',
-                    rough_in: 'Open wall/ceiling framing with exposed rough-in electrical, plumbing, or HVAC',
-                    insulation_drywall: 'Installed batt/spray-foam insulation, vapor barrier, or unfinished drywall boarding/mudding',
-                    trim_finishes: 'Painted walls, finished flooring, fixtures, trim, cabinets, or final punch-list state'
-                }
-            },
-            capture_quality: {
-                type: 'choice',
-                instructions: 'Evaluate the visual clarity and framing quality of this capture.',
-                criteria: {
-                    usable_sharp: 'Sharp, adequately lit, and clearly framed for inspection or estimating',
-                    motion_blur: 'Severely blurred due to camera shake or motion',
-                    underexposed_or_glare: 'Too dark, blown-out flash glare, or illegible contrast',
-                    occluded_or_too_close: 'Blocked by fingers/obstacles or extreme close-up lacking spatial context'
-                }
-            },
-            is_blurry_or_unusable: {
-                type: 'noul',
-                instructions: 'Is this photo too blurry, dark, glared, or occluded to reliably inspect construction work?'
-            },
-            has_code_or_safety_hazard: {
-                type: 'noul',
-                instructions: 'Are there visible safety or building-code hazards (e.g., unguarded openings, exposed live wires, missing nail plates, over-notched joists, water intrusion, or improper support)?'
-            },
-            shows_exposed_mep: {
-                type: 'noul',
-                instructions: 'Are exposed behind-the-wall MEP utilities (pipes, wires, conduits, or ducts) directly visible inside open framing cavities?'
-            }
-        }
+        questions
     });
 
     const a = res.answers;
-    const tradeChoice = typeof a.trade?.choice === 'string' ? a.trade.choice : null;
-    const tradeProbs = a.trade?.probabilities && typeof a.trade.probabilities === 'object' && !Array.isArray(a.trade.probabilities)
-        ? a.trade.probabilities
-        : {};
-    const rawTradeConf = tradeChoice && Object.hasOwn(tradeProbs, tradeChoice) ? tradeProbs[tradeChoice] : a.trade?.confidence;
-    const phaseChoice = typeof a.phase?.choice === 'string' ? a.phase.choice : null;
-    const phaseProbs = a.phase?.probabilities && typeof a.phase.probabilities === 'object' && !Array.isArray(a.phase.probabilities)
-        ? a.phase.probabilities
-        : {};
-    const qualityChoice = typeof a.capture_quality?.choice === 'string' ? a.capture_quality.choice : null;
-    const qualityProbs = a.capture_quality?.probabilities && typeof a.capture_quality.probabilities === 'object' && !Array.isArray(a.capture_quality.probabilities)
-        ? a.capture_quality.probabilities
-        : {};
+    const trade = extractSafeMultimodalChoice(a.trade, questions.trade.criteria);
+    const phase = extractSafeMultimodalChoice(a.phase, questions.phase.criteria);
+    const quality = extractSafeMultimodalChoice(a.capture_quality, questions.capture_quality.criteria);
 
     return {
         ok: true,
         model: res.model,
-        trade: tradeChoice,
-        tradeProbabilities: tradeProbs,
-        tradeConfidence: toFiniteProb(rawTradeConf, 0),
-        phase: phaseChoice,
-        phaseProbabilities: phaseProbs,
-        captureQuality: qualityChoice,
-        captureQualityProbabilities: qualityProbs,
+        trade: trade.choice,
+        tradeProbabilities: trade.probabilities,
+        tradeConfidence: trade.confidence,
+        phase: phase.choice,
+        phaseProbabilities: phase.probabilities,
+        captureQuality: quality.choice,
+        captureQualityProbabilities: quality.probabilities,
         isBlurryOrUnusableProb: toFiniteProb(a.is_blurry_or_unusable?.noul, 0),
         hasSafetyOrCodeHazardProb: toFiniteProb(a.has_code_or_safety_hazard?.noul, 0),
         showsExposedMepProb: toFiniteProb(a.shows_exposed_mep?.noul, 0),
@@ -458,6 +509,39 @@ export async function classifyBlueprintCrop({
     if (!image) {
         throw new Error('classifyBlueprintCrop() requires an image');
     }
+    const questions = {
+        crop_kind: {
+            type: 'choice',
+            instructions: 'What type of architectural drawing region or callout is shown in this crop?',
+            criteria: {
+                detail_callout: 'Enlarged construction assembly detail, section detail, footing/framing/flashing callout',
+                schedule_table: 'Tabular door, window, finish, fixture, panel, or structural schedule grid',
+                title_block: 'Sheet title block containing project name, architect stamp, revision dates, and sheet number (e.g. A1.01)',
+                north_arrow_or_scale: 'Graphic scale bar, architectural scale notation (e.g. 1/4" = 1\'-0"), or North arrow symbol',
+                room_plan_region: 'Cropped 2D floor-plan room/zone layout showing walls, door swings, fixtures, and room labels',
+                elevation_facade_region: 'Cropped 2D exterior or interior elevation view showing facade materials, windows, or cabinetry',
+                general_notes: 'Text-heavy code compliance notes, abbreviations legend, or specification paragraphs'
+            }
+        },
+        orientation: {
+            type: 'choice',
+            instructions: 'How is this crop oriented relative to normal upright reading position?',
+            criteria: {
+                upright_0: 'Upright and readable without rotation (0 degrees)',
+                rotated_90_cw: 'Sideways, rotated 90 degrees clockwise',
+                upside_down_180: 'Upside down (180 degrees)',
+                rotated_270_cw: 'Sideways, rotated 90 degrees counter-clockwise (270 degrees clockwise)'
+            }
+        },
+        has_scale_bar_or_text: {
+            type: 'noul',
+            instructions: 'Does this crop contain an explicit graphic scale bar or printed architectural scale ratio (such as 1/4" = 1\'-0" or 1:50)?'
+        },
+        has_dimension_strings: {
+            type: 'noul',
+            instructions: 'Does this crop contain explicit numeric architectural dimension callouts or tick-marked dimension lines?'
+        }
+    };
     const res = await systemOne({
         state,
         images: [image],
@@ -465,55 +549,20 @@ export async function classifyBlueprintCrop({
         endpoint,
         timeoutMs,
         fetchImpl,
-        questions: {
-            crop_kind: {
-                type: 'choice',
-                instructions: 'What type of architectural drawing region or callout is shown in this crop?',
-                criteria: {
-                    detail_callout: 'Enlarged construction assembly detail, section detail, footing/framing/flashing callout',
-                    schedule_table: 'Tabular door, window, finish, fixture, panel, or structural schedule grid',
-                    title_block: 'Sheet title block containing project name, architect stamp, revision dates, and sheet number (e.g. A1.01)',
-                    north_arrow_or_scale: 'Graphic scale bar, architectural scale notation (e.g. 1/4" = 1\'-0"), or North arrow symbol',
-                    room_plan_region: 'Cropped 2D floor-plan room/zone layout showing walls, door swings, fixtures, and room labels',
-                    elevation_facade_region: 'Cropped 2D exterior or interior elevation view showing facade materials, windows, or cabinetry',
-                    general_notes: 'Text-heavy code compliance notes, abbreviations legend, or specification paragraphs'
-                }
-            },
-            orientation: {
-                type: 'choice',
-                instructions: 'How is this crop oriented relative to normal upright reading position?',
-                criteria: {
-                    upright_0: 'Upright and readable without rotation (0 degrees)',
-                    rotated_90_cw: 'Sideways, rotated 90 degrees clockwise',
-                    upside_down_180: 'Upside down (180 degrees)',
-                    rotated_270_cw: 'Sideways, rotated 90 degrees counter-clockwise (270 degrees clockwise)'
-                }
-            },
-            has_scale_bar_or_text: {
-                type: 'noul',
-                instructions: 'Does this crop contain an explicit graphic scale bar or printed architectural scale ratio (such as 1/4" = 1\'-0" or 1:50)?'
-            },
-            has_dimension_strings: {
-                type: 'noul',
-                instructions: 'Does this crop contain explicit numeric architectural dimension callouts or tick-marked dimension lines?'
-            }
-        }
+        questions
     });
 
     const a = res.answers;
-    const cropChoice = typeof a.crop_kind?.choice === 'string' ? a.crop_kind.choice : null;
-    const cropProbs = a.crop_kind?.probabilities && typeof a.crop_kind.probabilities === 'object' && !Array.isArray(a.crop_kind.probabilities)
-        ? a.crop_kind.probabilities
-        : {};
-    const rawCropConf = cropChoice && Object.hasOwn(cropProbs, cropChoice) ? cropProbs[cropChoice] : a.crop_kind?.confidence;
+    const crop = extractSafeMultimodalChoice(a.crop_kind, questions.crop_kind.criteria);
+    const orientation = extractSafeMultimodalChoice(a.orientation, questions.orientation.criteria);
 
     return {
         ok: true,
         model: res.model,
-        cropKind: cropChoice,
-        cropProbabilities: cropProbs,
-        cropConfidence: toFiniteProb(rawCropConf, 0),
-        orientation: typeof a.orientation?.choice === 'string' ? a.orientation.choice : null,
+        cropKind: crop.choice,
+        cropProbabilities: crop.probabilities,
+        cropConfidence: crop.confidence,
+        orientation: orientation.choice,
         hasScaleBarOrTextProb: toFiniteProb(a.has_scale_bar_or_text?.noul, 0),
         hasDimensionStringsProb: toFiniteProb(a.has_dimension_strings?.noul, 0),
         answers: res.answers,
@@ -575,6 +624,8 @@ export function calibrateChoiceLogprobs(topLogprobs = [], choices = ['YES', 'NO'
             choice: validChoices[0],
             confidence: 0,
             probabilities,
+            margin: 0,
+            rawLogprobs: {},
             matchedLogprobs: false
         };
     }
@@ -598,10 +649,16 @@ export function calibrateChoiceLogprobs(topLogprobs = [], choices = ['YES', 'NO'
         }
     }
 
+    const sortedProbs = validChoices.map(c => probabilities[c]).sort((a, b) => b - a);
+    const margin = Number(Math.max(0, (sortedProbs[0] ?? 0) - (sortedProbs[1] ?? 0)).toFixed(4));
+    const rawLogprobs = Object.fromEntries(logprobMap.entries());
+
     return {
         choice: validChoices[bestIdx],
         confidence: Number(bestProb.toFixed(4)),
         probabilities,
+        margin,
+        rawLogprobs,
         matchedLogprobs: true
     };
 }
@@ -757,7 +814,8 @@ export async function decide({
     const systemPrompt = `Respond with ONLY one word from the allowed choices: ${validChoices.join(', ')}.`;
     const userPrompt = `Context: ${stateText}\nQuestion: ${question}\nChoices: ${validChoices.join(', ')}\nAnswer:`;
 
-    const baseUrl = String(resolvedEndpoint).split(',')[0].trim().replace(/\/+$/, '');
+    const firstEndpoint = String(resolvedEndpoint || '').split(',').map(s => s.trim()).find(Boolean) || 'http://127.0.0.1:11434';
+    const baseUrl = firstEndpoint.replace(/\/+$/, '') || 'http://127.0.0.1:11434';
     const url = baseUrl.endsWith('/v1/chat/completions')
         ? baseUrl
         : `${baseUrl}/v1/chat/completions`;
@@ -934,10 +992,15 @@ export function createSystem1Decider(defaultConfig = {}) {
     const cache = new Map();
 
     function makeKey(merged) {
+        const resolvedChoices = Array.isArray(merged.choices) && merged.choices.length >= 2
+            ? merged.choices.map(String)
+            : (Array.isArray(defaultConfig.choices) && defaultConfig.choices.length >= 2
+                ? defaultConfig.choices.map(String)
+                : ['YES', 'NO']);
         const raw = safeSerializeState({
             state: merged.state,
             question: merged.question,
-            choices: merged.choices || defaultConfig.choices || ['YES', 'NO'],
+            choices: resolvedChoices,
             provider: merged.provider || null,
             model: merged.model || null,
             endpoint: merged.endpoint || null
@@ -947,13 +1010,13 @@ export function createSystem1Decider(defaultConfig = {}) {
 
     return {
         async decide(params = {}) {
-            const merged = { ...defaultConfig, ...params };
+            const merged = { ...omitUndefined(defaultConfig), ...omitUndefined(params) };
             const key = makeKey(merged);
             if (maxCacheSize > 0 && cache.has(key)) {
                 const hit = cache.get(key);
                 cache.delete(key);
                 cache.set(key, hit);
-                return { ...hit, cached: true, latencyMs: 0 };
+                return { ...cloneDecisionResult(hit), cached: true, latencyMs: 0 };
             }
             const res = await decide(merged);
             if (maxCacheSize > 0) {
@@ -963,9 +1026,9 @@ export function createSystem1Decider(defaultConfig = {}) {
                     const oldestKey = cache.keys().next().value;
                     cache.delete(oldestKey);
                 }
-                cache.set(key, res);
+                cache.set(key, cloneDecisionResult(res));
             }
-            return { ...res, cached: false };
+            return { ...cloneDecisionResult(res), cached: false };
         },
         async decideBatch({ state, questions = [], ...opts } = {}) {
             if (!Array.isArray(questions) || questions.length === 0) return [];
@@ -973,7 +1036,11 @@ export function createSystem1Decider(defaultConfig = {}) {
                 questions.map(async q => {
                     const question = typeof q === 'string' ? q : q?.question;
                     const choices = (q && typeof q === 'object' && Array.isArray(q.choices)) ? q.choices : opts.choices;
-                    const res = await this.decide({ ...opts, state, question, choices });
+                    const callParams = { ...omitUndefined(opts), state, question };
+                    if (choices !== undefined) {
+                        callParams.choices = choices;
+                    }
+                    const res = await this.decide(callParams);
                     return { question, ...res };
                 })
             );

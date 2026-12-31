@@ -43,7 +43,7 @@ export function prunePreRetrieval(query, history = [], options = {}) {
     prunedQuery = prunedQuery.replace(/\s+/g, ' ').replace(/([?!.,;])\1+/g, '$1').trim();
 
     // Budget history turns
-    const prunedHistory = history.slice(-maxHistoryTurns);
+    const prunedHistory = maxHistoryTurns <= 0 ? [] : history.slice(-maxHistoryTurns);
     const historyOriginalTokens = history.reduce((sum, h) => sum + (h.content?.length || 0) / 4, 0);
     const historyPrunedTokens = prunedHistory.reduce((sum, h) => sum + (h.content?.length || 0) / 4, 0);
 
@@ -122,7 +122,7 @@ export function prunePostRetrieval(chunks = [], query = "", options = {}) {
         const candidateText = candidate.text;
         const candidateTokensEst = Math.ceil(candidateText.length / 4);
 
-        if (accumulatedTokens + candidateTokensEst > maxTokens && selected.length > 0) {
+        if (accumulatedTokens + candidateTokensEst > maxTokens) {
             continue; // Exceeds budget
         }
 
@@ -178,10 +178,13 @@ export function prunePreSynthesis(documents, options = {}) {
     ];
 
     for (let doc of docArray) {
-        if (!doc || typeof doc !== 'string') continue;
-        totalOriginalLength += doc.length;
+        const rawText = typeof doc === 'string'
+            ? doc
+            : (doc && typeof doc === 'object' ? (doc.text ?? doc.content ?? '') : '');
+        if (!rawText || typeof rawText !== 'string') continue;
+        totalOriginalLength += rawText.length;
 
-        let cleaned = doc;
+        let cleaned = rawText;
         if (stripBoilerplate) {
             for (const rx of boilerplateRegexes) {
                 cleaned = cleaned.replace(rx, '');
@@ -196,6 +199,8 @@ export function prunePreSynthesis(documents, options = {}) {
 
         const uniqueSentences = [];
         const seenNgrams = new Set();
+
+        if (maxSentencesPerDoc <= 0) continue;
 
         for (const sent of sentences) {
             const prefix = sent.slice(0, 40).toLowerCase();
@@ -218,6 +223,10 @@ export function prunePreSynthesis(documents, options = {}) {
     };
 }
 
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Knowledge Boundary-Aware Router: Evaluates whether external episodic/semantic memory is needed for a query.
  * Based on: "Memory Is Not Always Needed: Characterizing Conditional Memory in Scientific Reasoning" (arXiv: 2608.23982).
@@ -228,15 +237,18 @@ export function prunePreSynthesis(documents, options = {}) {
  * @param {object} [options={}] - Router options.
  * @param {Array<string>} [options.memoryTriggerKeywords] - Custom keywords that force memory activation.
  * @param {Array<string>} [options.selfContainedPatterns] - Regex patterns that bypass memory retrieval.
- * @returns {{ shouldActivate: boolean, activationStrength: 'NONE'|'LOW'|'MEDIUM'|'HIGH', rationale: string, domainCategory: string|null, tokensSavedEst: number }}
+ * @returns {{ shouldActivate: boolean, activate: boolean, activationStrength: 'NONE'|'LOW'|'MEDIUM'|'HIGH', rationale: string, reason: string, domainCategory: string|null, tokensSavedEst: number }}
  */
 export function shouldActivateMemory(query = "", options = {}) {
     const text = (query || "").trim().toLowerCase();
     if (!text) {
+        const rationale = "Empty query does not require memory activation.";
         return {
             shouldActivate: false,
+            activate: false,
             activationStrength: 'NONE',
-            rationale: "Empty query does not require memory activation.",
+            rationale,
+            reason: rationale,
             domainCategory: null,
             tokensSavedEst: 500
         };
@@ -256,11 +268,16 @@ export function shouldActivateMemory(query = "", options = {}) {
 
     for (const [category, keywords] of Object.entries(domainKeywords)) {
         for (const kw of keywords) {
-            if (text.includes(kw)) {
+            if (!kw) continue;
+            const rx = new RegExp(`\\b${escapeRegExp(kw)}\\b`, 'i');
+            if (rx.test(text)) {
+                const rationale = `Matched domain memory anchor "${kw}" in category [${category}].`;
                 return {
                     shouldActivate: true,
+                    activate: true,
                     activationStrength: 'HIGH',
-                    rationale: `Matched domain memory anchor "${kw}" in category [${category}].`,
+                    rationale,
+                    reason: rationale,
                     domainCategory: category,
                     tokensSavedEst: 0
                 };
@@ -288,10 +305,13 @@ export function shouldActivateMemory(query = "", options = {}) {
 
     for (const rx of selfContainedRegexes) {
         if (rx.test(text)) {
+            const rationale = "Task is mathematically or syntactically self-contained; memory retrieval bypassed to avoid cognitive interference.";
             return {
                 shouldActivate: false,
+                activate: false,
                 activationStrength: 'NONE',
-                rationale: "Task is mathematically or syntactically self-contained; memory retrieval bypassed to avoid cognitive interference.",
+                rationale,
+                reason: rationale,
                 domainCategory: null,
                 tokensSavedEst: 800 // Estimated tokens saved by skipping irrelevant episodic retrieval
             };
@@ -301,20 +321,26 @@ export function shouldActivateMemory(query = "", options = {}) {
     // 3. Questions asking for general world knowledge vs workspace state
     const isGeneralInquiry = /^(?:explain how|what is the concept of|define|how does|what is)\s+[a-z0-9\s_-]+$/i.test(text);
     if (isGeneralInquiry && !text.includes('workspace') && !text.includes('our') && !text.includes('we')) {
+        const rationale = "General conceptual inquiry; external workspace memory unlikely to add value.";
         return {
             shouldActivate: false,
+            activate: false,
             activationStrength: 'LOW',
-            rationale: "General conceptual inquiry; external workspace memory unlikely to add value.",
+            rationale,
+            reason: rationale,
             domainCategory: null,
             tokensSavedEst: 500
         };
     }
 
     // Default: Moderate activation for conversational context
+    const rationale = "Query contains potential multi-turn or project references; memory activated with standard pruning.";
     return {
         shouldActivate: true,
+        activate: true,
         activationStrength: 'MEDIUM',
-        rationale: "Query contains potential multi-turn or project references; memory activated with standard pruning.",
+        rationale,
+        reason: rationale,
         domainCategory: 'general',
         tokensSavedEst: 0
     };
@@ -351,7 +377,7 @@ export function createContextPruner(config = {}) {
          * Runs a full 3-stage prune on a pipeline with Knowledge Boundary conditional memory gating.
          */
         executePipeline: async ({ query, history, fetchChunksFn, options = {} }) => {
-            const pre = prunePreRetrieval(query, history, options.preRetrieval);
+            const pre = prunePreRetrieval(query, history, { ...config, ...config.preRetrieval, ...options.preRetrieval });
             
             // Knowledge Boundary Router Check (arXiv: 2608.23982)
             const memoryRouting = router.evaluate(pre.query, options.router);
@@ -364,8 +390,11 @@ export function createContextPruner(config = {}) {
                 memoryBypassedTokens = memoryRouting.tokensSavedEst;
             }
 
-            const post = prunePostRetrieval(rawChunks, pre.query, options.postRetrieval);
-            const synth = prunePreSynthesis(post.chunks.map(c => typeof c === 'string' ? c : (c.text || JSON.stringify(c))), options.preSynthesis);
+            const post = prunePostRetrieval(rawChunks, pre.query, { ...config, ...config.postRetrieval, ...options.postRetrieval });
+            const synth = prunePreSynthesis(
+                post.chunks.map(c => typeof c === 'string' ? c : (c?.text ?? c?.content ?? JSON.stringify(c))),
+                { ...config, ...config.preSynthesis, ...options.preSynthesis }
+            );
 
             return {
                 cleanQuery: pre.query,

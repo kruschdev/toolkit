@@ -61,6 +61,20 @@ function makeQueueError(code, message) {
     return err;
 }
 
+function parseEndpointList(raw) {
+    if (!raw) return [];
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw).split(',')) {
+        const trimmed = part.trim().replace(/\/+$/, '');
+        if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            out.push(trimmed);
+        }
+    }
+    return out;
+}
+
 export class PriorityQueue {
     /**
      * @param {number} [concurrency=3] - Max concurrent tasks
@@ -103,16 +117,14 @@ export class PriorityQueue {
         const confUrl = envOr('OLLAMA_URL');
         const nodes = envOr('OLLAMA_NODES');
         if (nodes) {
-            const parsed = String(nodes)
-                .split(',')
-                .map((n) => n.trim())
-                .filter(Boolean);
+            const parsed = parseEndpointList(nodes);
             if (parsed.length > 0) return parsed;
         }
         if (confUrl) {
-            const trimmedUrl = String(confUrl).trim();
-            if (trimmedUrl) {
-                return [trimmedUrl, ...DEFAULT_FLEET_OLLAMA_NODES.filter((n) => n !== trimmedUrl)];
+            const parsed = parseEndpointList(confUrl);
+            if (parsed.length > 0) {
+                const seen = new Set(parsed);
+                return [...parsed, ...DEFAULT_FLEET_OLLAMA_NODES.filter((n) => !seen.has(n))];
             }
         }
         return [...DEFAULT_FLEET_OLLAMA_NODES];
@@ -281,29 +293,38 @@ export class PriorityQueue {
             } else if (!Array.isArray(this.endpoints) || this.endpoints.length === 0) {
                 outcome = { ok: false, error: new Error('[OllamaQueue] No Ollama endpoints configured') };
             } else {
-                let attempts = 0;
-                const maxAttempts = this.endpoints.length;
-                let lastErr = null;
+                const endpointsSnapshot = await this._lock.acquire('pq', () => {
+                    const list = this.endpoints;
+                    const len = list.length;
+                    if (len === 0) return [];
+                    const startIdx = this.rrIndex % len;
+                    this.rrIndex = (startIdx + 1) % len;
+                    return list.map((_, offset) => list[(startIdx + offset) % len]);
+                });
 
-                while (attempts < maxAttempts && !outcome) {
-                    const endpoint = await this._lock.acquire('pq', () => this.getNextEndpoint());
-                    try {
-                        const result = await item.taskFn(endpoint);
-                        outcome = { ok: true, value: result };
-                    } catch (err) {
-                        const errMsg = err instanceof Error ? err.message : String(err);
-                        console.warn(`[OllamaQueue] Endpoint ${endpoint} failed: ${errMsg}. Retrying...`);
-                        lastErr = err;
-                        attempts++;
+                if (endpointsSnapshot.length === 0) {
+                    outcome = { ok: false, error: new Error('[OllamaQueue] No Ollama endpoints configured') };
+                } else {
+                    let lastErr = null;
+                    for (const endpoint of endpointsSnapshot) {
+                        try {
+                            const result = await item.taskFn(endpoint);
+                            outcome = { ok: true, value: result };
+                            break;
+                        } catch (err) {
+                            const errMsg = err instanceof Error ? err.message : String(err);
+                            console.warn(`[OllamaQueue] Endpoint ${endpoint} failed: ${errMsg}. Retrying...`);
+                            lastErr = err;
+                        }
                     }
-                }
 
-                if (!outcome) {
-                    const lastMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-                    outcome = {
-                        ok: false,
-                        error: new Error(`[OllamaQueue] All fleet nodes failed. Last error: ${lastMsg}`)
-                    };
+                    if (!outcome) {
+                        const lastMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+                        outcome = {
+                            ok: false,
+                            error: new Error(`[OllamaQueue] All fleet nodes failed. Last error: ${lastMsg}`)
+                        };
+                    }
                 }
             }
         } catch (unexpectedErr) {

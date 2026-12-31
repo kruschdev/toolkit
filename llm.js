@@ -117,6 +117,28 @@ export async function scoreThreeChairDifficulty(promptText = '', hints = {}) {
  *
  * @param {object} [routerOptions={}]
  */
+function isClassificationOnlyModel(modelName) {
+    if (typeof modelName !== 'string') return false;
+    const normalized = modelName.trim().toLowerCase();
+    return /(?:^|[/:])vllm-d3(?:[:\-/]|$)/.test(normalized);
+}
+
+function resolveGeminiApiUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return undefined;
+    const trimmed = rawUrl.trim().replace(/\/+$/, '');
+    if (!trimmed) return undefined;
+    return trimmed.replace(/^(https:\/\/generativelanguage\.googleapis\.com)$/i, '$1/v1beta');
+}
+
+function safeSerializeContextPart(value) {
+    if (typeof value === 'string') return value;
+    try {
+        return JSON.stringify(value) || '';
+    } catch {
+        return String(value ?? '');
+    }
+}
+
 export function createThreeChairCascadeRouter(routerOptions = {}) {
     const tiers = routerOptions.tiers || THREE_CHAIR_BANDIT_TIERS;
     const breaker = routerOptions.breaker !== undefined ? routerOptions.breaker : sharedThreeChairBreaker;
@@ -130,6 +152,7 @@ export function createThreeChairCascadeRouter(routerOptions = {}) {
         breaker,
         async routeAndExecute(systemPrompt, userMessage, config = {}, options = {}) {
             const messages = options.messages || config.messages;
+            const tools = options.tools ?? config.tools;
             const joinedUser = Array.isArray(messages)
                 ? messages
                       .filter((m) => m && m.role === 'user')
@@ -140,10 +163,15 @@ export function createThreeChairCascadeRouter(routerOptions = {}) {
                 complexityScore: options.complexityScore ?? config.complexityScore,
                 role: options.specialistRole ?? config.specialistRole,
             });
-            const estimatedTokens = Math.ceil(
-                (String(systemPrompt || '').length + joinedUser.length) / 3.8
-            );
-            const hasTools = Array.isArray(options.tools ?? config.tools) && (options.tools ?? config.tools).length > 0;
+            const contextParts = [
+                String(systemPrompt || ''),
+                Array.isArray(messages) ? safeSerializeContextPart(messages) : String(userMessage || ''),
+            ];
+            if (tools !== undefined && tools !== null) {
+                contextParts.push(safeSerializeContextPart(tools));
+            }
+            const estimatedTokens = Math.ceil(contextParts.join('\n').length / 3.8);
+            const hasTools = Array.isArray(tools) && tools.length > 0;
 
             const plan = selectCascadeTier({
                 complexityScore: options.useAnalysisModel ? Math.max(complexityScore, 0.8) : complexityScore,
@@ -168,43 +196,59 @@ export function createThreeChairCascadeRouter(routerOptions = {}) {
                     const apiUrl = baseEndpoint.endsWith('/v1/chat/completions')
                         ? baseEndpoint
                         : `${baseEndpoint}/v1/chat/completions`;
-                    const tierModel = tier.model || tier.defaultModel;
-                    const isInkling = /^inkling/i.test(tierModel);
+                    const tierModel = String(tier.model || tier.defaultModel || '').trim();
+                    const normalizedTierModel = tierModel.toLowerCase();
+                    if (isClassificationOnlyModel(normalizedTierModel)) {
+                        throw new Error(
+                            `Model "${tierModel}" is classification-only (/v1/systemone) and cannot be dispatched to generative chat`
+                        );
+                    }
+                    const isInkling = /^inkling/i.test(normalizedTierModel);
                     const defaultTierMax = isInkling ? 6144 : 4096;
                     const callMaxTokens =
                         options.maxTokens ??
                         config.maxTokens ??
                         defaultTierMax;
 
+                    let res;
+                    let routedEndpoint = baseEndpoint;
                     if (tier.provider === 'gemini') {
-                        return chatGemini(
+                        const geminiApiUrl = resolveGeminiApiUrl(config.geminiApiUrl || tier.endpointUrl || undefined);
+                        routedEndpoint = geminiApiUrl || GEMINI_BASE_URL;
+                        res = await chatGemini(
                             systemPrompt,
                             userMessage,
                             {
                                 ...config,
                                 provider: 'gemini',
                                 model: tierModel,
+                                apiUrl: geminiApiUrl,
                                 apiKey: config.apiKey || env?.GEMINI_API_KEY || env?.GOOGLE_API_KEY,
                                 maxTokens: resolveMaxOutputTokens(tierModel, config, options),
+                                ...(messages ? { messages } : {}),
+                                ...(tools !== undefined ? { tools } : {}),
+                            },
+                            { ...options, signal }
+                        );
+                    } else {
+                        const { apiKey: _configApiKey, apiUrl: _configApiUrl, ...safeTierConfig } = config;
+                        res = await chatOpenAICompat(
+                            systemPrompt,
+                            userMessage,
+                            {
+                                ...safeTierConfig,
+                                provider: 'ollama',
+                                model: tierModel,
+                                apiUrl,
+                                apiKey: tier.apiKey || config.ollamaApiKey || undefined,
+                                temperature: options.temperature ?? config.temperature ?? (isInkling ? 0.2 : 0.2),
+                                maxTokens: isInkling && callMaxTokens < 4096 && !options.strictMaxTokens ? 6144 : callMaxTokens,
+                                ...(messages ? { messages } : {}),
+                                ...(tools !== undefined ? { tools } : {}),
                             },
                             { ...options, signal }
                         );
                     }
-
-                    const res = await chatOpenAICompat(
-                        systemPrompt,
-                        userMessage,
-                        {
-                            ...config,
-                            provider: 'ollama',
-                            model: tierModel,
-                            apiUrl,
-                            temperature: options.temperature ?? config.temperature ?? (isInkling ? 0.2 : 0.2),
-                            maxTokens: isInkling && callMaxTokens < 4096 && !options.strictMaxTokens ? 6144 : callMaxTokens,
-                            tools: options.tools ?? config.tools,
-                        },
-                        { ...options, signal }
-                    );
 
                     if (typeof verifyResult === 'function') {
                         const gate = await verifyResult(res, { tier, attemptIndex, complexityScore, role });
@@ -216,7 +260,7 @@ export function createThreeChairCascadeRouter(routerOptions = {}) {
                         ...res,
                         routedTierId: tier.id,
                         routedModel: tierModel,
-                        routedEndpoint: baseEndpoint,
+                        routedEndpoint,
                         complexityScore,
                         specialistRole: role,
                     };
@@ -349,7 +393,8 @@ export async function chat(systemPrompt, userMessage, config, options = {}) {
         thinkingLevel: options.thinkingLevel ?? config.thinkingLevel,
         automaticContinuation: options.automaticContinuation ?? config.automaticContinuation ?? true,
         continuationToken: options.continuationToken ?? config.continuationToken,
-        messages: options.messages
+        messages: options.messages ?? config.messages,
+        ...(options.tools !== undefined ? { tools: options.tools } : {})
     };
 
     const span = startSpan('generation', resolvedConfig.model, options.traceContext);
@@ -524,11 +569,18 @@ export async function chat(systemPrompt, userMessage, config, options = {}) {
  * @returns {Promise<object>} Parsed JSON response
  */
 export async function chatJson(systemPrompt, userMessage, config, options = {}) {
-    const text = await chat(systemPrompt, userMessage, {
+    const response = await chat(systemPrompt, userMessage, {
         ...config,
         format: 'json'
     }, options);
-    return parseAIJson(text, { allowPartial: true });
+    if (options.returnFullResponse && response && typeof response === 'object' && typeof response.text === 'string') {
+        const parsed = parseAIJson(response.text, { allowPartial: true });
+        return {
+            ...response,
+            parsed,
+        };
+    }
+    return parseAIJson(response, { allowPartial: true });
 }
 
 // ── Gemini (REST API — proper system instruction support) ───────────────────
@@ -650,8 +702,9 @@ async function chatGemini(systemPrompt, userMessage, config, options = {}) {
     const timeoutMs = options.timeout || config.timeout || (gemini4 ? 1200000 : 120000);
     if (!apiKey) throw new Error('Gemini: apiKey is required');
 
-    const baseUrl = config.apiUrl || GEMINI_BASE_URL;
+    const baseUrl = (config.apiUrl || GEMINI_BASE_URL).replace(/\/+$/, '');
     const url = `${baseUrl}/models/${config.model}:generateContent?key=${apiKey}`;
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
 
     const automaticContinuation = (options.automaticContinuation ?? config.automaticContinuation) !== false;
     const maxHops = options.maxContinuationHops ?? config.maxContinuationHops ?? 32;
@@ -672,7 +725,7 @@ async function chatGemini(systemPrompt, userMessage, config, options = {}) {
         hops += 1;
         const payload = buildGeminiPayload(systemPrompt, userMessage, config, options, token);
 
-        const res = await fetch(url, {
+        const res = await fetchImpl(url, {
             method: 'POST',
             signal: buildRequestSignal(timeoutMs, options.signal),
             headers: {
@@ -744,13 +797,19 @@ async function chatOpenAICompat(systemPrompt, userMessage, config, options = {})
     if (!url) {
         throw new Error(`${config.provider}: apiUrl is required`);
     }
+    const normalizedModel = String(config.model || '').trim().toLowerCase();
+    if (isClassificationOnlyModel(normalizedModel)) {
+        throw new Error(
+            `${config.provider}: model "${String(config.model || '').trim()}" is classification-only (/v1/systemone) and cannot be dispatched to generative chat`
+        );
+    }
 
     const headers = { 'Content-Type': 'application/json' };
     if (config.apiKey) {
         headers['Authorization'] = `Bearer ${config.apiKey}`;
     }
 
-    const baseMessages = config.messages || [
+    const baseMessages = options.messages ?? config.messages ?? [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userMessage },
     ];
@@ -777,13 +836,14 @@ async function chatOpenAICompat(systemPrompt, userMessage, config, options = {})
         return m;
     });
 
+    const resolvedTools = options.tools !== undefined ? options.tools : config.tools;
     const requestPayload = {
         model: config.model,
         messages: processedMessages,
         stream: false,
         temperature: config.temperature,
         max_tokens: config.maxTokens,
-        ...(config.tools !== undefined ? { tools: config.tools } : {}),
+        ...(resolvedTools !== undefined ? { tools: resolvedTools } : {}),
         ...(config.provider === 'ollama' ? { keep_alive: -1 } : {}),
     };
     const responseFormat = config.responseSchema
@@ -826,11 +886,14 @@ async function chatOpenAICompat(systemPrompt, userMessage, config, options = {})
     }
 
     const data = await res.json();
-    const message = data.choices?.[0]?.message || data.message || {};
-    const text = message.content || '';
-    
-    if (!text && !message.tool_calls) {
-        console.log("[LLM DEBUG] Empty text and no tool_calls. Raw data:", JSON.stringify(data, null, 2));
+    const hasEmptyChoicesArray = Array.isArray(data?.choices) && data.choices.length === 0;
+    const message = data?.choices?.[0]?.message || data?.message || {};
+    const text = typeof message.content === 'string' ? message.content : '';
+    const hasText = text.trim().length > 0;
+    const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+
+    if (hasEmptyChoicesArray || (!hasText && !hasToolCalls)) {
+        throw new Error(`${config.provider} API returned empty response (no usable text or tool_calls)`);
     }
 
     return {

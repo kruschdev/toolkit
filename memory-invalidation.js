@@ -28,36 +28,45 @@ export function filterActiveMemories(memories = [], options = {}) {
     const strictLineage = options.strictLineage !== false;
     const dedupByEntity = !!options.dedupByEntity;
 
+    const normId = (id) => (id !== null && id !== undefined ? String(id) : null);
+
     // 1. Identify all IDs that have been explicitly superseded or invalidated
     const supersededIds = new Set();
     const invalidatedIds = new Set();
 
     for (const mem of memories) {
         if (mem.supersedesId != null) {
-            supersededIds.add(mem.supersedesId);
+            supersededIds.add(normId(mem.supersedesId));
         }
         if (mem.supersedes_id != null) {
-            supersededIds.add(mem.supersedes_id);
+            supersededIds.add(normId(mem.supersedes_id));
         }
         if (Array.isArray(mem.supersedesIds)) {
-            mem.supersedesIds.forEach(id => supersededIds.add(id));
+            mem.supersedesIds.forEach(id => {
+                const n = normId(id);
+                if (n !== null) supersededIds.add(n);
+            });
         }
         if (Array.isArray(mem.supersedes_ids)) {
-            mem.supersedes_ids.forEach(id => supersededIds.add(id));
+            mem.supersedes_ids.forEach(id => {
+                const n = normId(id);
+                if (n !== null) supersededIds.add(n);
+            });
         }
         if (mem.status === 'SUPERSEDED') {
-            supersededIds.add(mem.id);
+            supersededIds.add(normId(mem.id));
         }
         if (mem.status === 'INVALIDATED') {
-            invalidatedIds.add(mem.id);
+            invalidatedIds.add(normId(mem.id));
         }
     }
 
     // 2. Filter candidate pool
     let activeCandidates = memories.filter(mem => {
+        const memId = normId(mem.id);
         if (mem.status === 'INVALIDATED' || mem.status === 'SUPERSEDED') return false;
-        if (strictLineage && supersededIds.has(mem.id)) return false;
-        if (invalidatedIds.has(mem.id)) return false;
+        if (strictLineage && supersededIds.has(memId)) return false;
+        if (invalidatedIds.has(memId)) return false;
         return true;
     });
 
@@ -130,20 +139,26 @@ export function buildMemoryLineage(memories = [], memoryId) {
 
     // Traverse ancestors (who did this memory supersede?)
     const ancestors = [];
-    let currentAncestorId = target.supersedesId || target.supersedes_id;
-    while (currentAncestorId && idMap.has(String(currentAncestorId))) {
-        const anc = idMap.get(String(currentAncestorId));
+    const visitedAncestors = new Set([String(target.id)]);
+    let currentAncestorId = target.supersedesId ?? target.supersedes_id;
+    while (currentAncestorId != null && currentAncestorId !== '' && !visitedAncestors.has(String(currentAncestorId)) && idMap.has(String(currentAncestorId))) {
+        const key = String(currentAncestorId);
+        visitedAncestors.add(key);
+        const anc = idMap.get(key);
         ancestors.push(anc);
-        currentAncestorId = anc.supersedesId || anc.supersedes_id;
+        currentAncestorId = anc.supersedesId ?? anc.supersedes_id;
     }
 
     // Traverse descendants (who superseded this memory?)
     const descendants = [];
-    let currentDescendantId = target.supersededBy || target.superseded_by;
-    while (currentDescendantId && idMap.has(String(currentDescendantId))) {
-        const desc = idMap.get(String(currentDescendantId));
+    const visitedDescendants = new Set([String(target.id)]);
+    let currentDescendantId = target.supersededBy ?? target.superseded_by;
+    while (currentDescendantId != null && currentDescendantId !== '' && !visitedDescendants.has(String(currentDescendantId)) && idMap.has(String(currentDescendantId))) {
+        const key = String(currentDescendantId);
+        visitedDescendants.add(key);
+        const desc = idMap.get(key);
         descendants.push(desc);
-        currentDescendantId = desc.supersededBy || desc.superseded_by;
+        currentDescendantId = desc.supersededBy ?? desc.superseded_by;
     }
 
     return { target, ancestors, descendants };
@@ -156,10 +171,28 @@ export class MemoryInvalidationEngine {
     constructor(initialMemories = []) {
         this.memories = new Map();
         for (const mem of initialMemories) {
-            this.memories.set(String(mem.id), {
+            const id = String(mem.id !== undefined && mem.id !== null && mem.id !== ''
+                ? mem.id
+                : `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
+            const timestamp = mem.timestamp || mem.created_at || new Date().toISOString();
+            const rawSupersedesId = mem.supersedesId !== null && mem.supersedesId !== undefined && mem.supersedesId !== ''
+                ? String(mem.supersedesId)
+                : null;
+            this.memories.set(id, {
+                entity: null,
+                key: null,
+                content: "",
+                category: "general",
                 status: 'ACTIVE',
-                created_at: new Date().toISOString(),
-                ...mem
+                supersededBy: null,
+                invalidationReason: null,
+                metadata: {},
+                ...mem,
+                id,
+                tags: Array.isArray(mem.tags) ? mem.tags : [],
+                supersedesId: rawSupersedesId === id ? null : rawSupersedesId,
+                timestamp,
+                created_at: mem.created_at || timestamp
             });
         }
     }
@@ -168,8 +201,14 @@ export class MemoryInvalidationEngine {
      * Store or register a memory. If supersedesId is provided, the previous memory is automatically marked SUPERSEDED.
      */
     addMemory(memory) {
-        const id = String(memory.id || `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
+        const id = String(memory.id !== undefined && memory.id !== null && memory.id !== ''
+            ? memory.id
+            : `mem_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
         const timestamp = memory.timestamp || new Date().toISOString();
+        const rawSupersedesId = memory.supersedesId !== null && memory.supersedesId !== undefined && memory.supersedesId !== ''
+            ? String(memory.supersedesId)
+            : null;
+        const supersedesId = rawSupersedesId === id ? null : rawSupersedesId;
 
         const record = {
             id,
@@ -179,7 +218,7 @@ export class MemoryInvalidationEngine {
             category: memory.category || "general",
             tags: Array.isArray(memory.tags) ? memory.tags : [],
             status: memory.status || 'ACTIVE',
-            supersedesId: memory.supersedesId ? String(memory.supersedesId) : null,
+            supersedesId,
             supersededBy: null,
             invalidationReason: null,
             timestamp,
@@ -220,7 +259,7 @@ export class MemoryInvalidationEngine {
      */
     getActiveMemories(filter = {}) {
         const all = Array.from(this.memories.values());
-        let filtered = filterActiveMemories(all, { dedupByEntity: filter.dedupByEntity });
+        let filtered = filterActiveMemories(all, { dedupByEntity: false });
 
         if (filter.category) {
             filtered = filtered.filter(m => m.category === filter.category);
@@ -229,7 +268,11 @@ export class MemoryInvalidationEngine {
             filtered = filtered.filter(m => m.entity === filter.entity || m.key === filter.entity);
         }
         if (filter.tag) {
-            filtered = filtered.filter(m => m.tags.includes(filter.tag));
+            filtered = filtered.filter(m => Array.isArray(m.tags) && m.tags.includes(filter.tag));
+        }
+
+        if (filter.dedupByEntity) {
+            filtered = filterActiveMemories(filtered, { strictLineage: false, dedupByEntity: true });
         }
 
         return filtered;
@@ -331,7 +374,7 @@ export class ArtifactVerificationGraph {
         const claimId = String(claim.claimId || `claim_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
         const anchors = (claim.fileAnchors || []).map(a => ({
             path: a.path,
-            hash: a.hash || (a.content ? computeArtifactHash(a.content) : ''),
+            hash: a.hash || (typeof a.content === 'string' ? computeArtifactHash(a.content) : ''),
             symbol: a.symbol || null
         }));
 

@@ -17,6 +17,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { chatJson } from './llm.js';
 
 export const DEFAULT_EASI_WATCH_BASE = 'https://localhost:9443';
@@ -299,6 +300,8 @@ export async function callEasiMcpTool(toolName, toolArgs = {}, options = {}) {
             stdio: ['pipe', 'pipe', 'pipe']
         });
 
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
         let stdout = '';
         let stderr = '';
         let settled = false;
@@ -315,11 +318,19 @@ export async function callEasiMcpTool(toolName, toolArgs = {}, options = {}) {
         }, timeoutMs);
 
         child.stdout.on('data', (chunk) => {
-            stdout += chunk.toString('utf8');
+            stdout += Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk) ? stdoutDecoder.write(chunk) : String(chunk);
         });
         child.stderr.on('data', (chunk) => {
-            stderr += chunk.toString('utf8');
+            stderr += Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk) ? stderrDecoder.write(chunk) : String(chunk);
         });
+        if (child.stdin && typeof child.stdin.on === 'function') {
+            child.stdin.on('error', (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ ok: false, error: err?.message || 'easi.run MCP stdin error' });
+            });
+        }
         child.on('error', (err) => {
             if (settled) return;
             settled = true;
@@ -330,6 +341,8 @@ export async function callEasiMcpTool(toolName, toolArgs = {}, options = {}) {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            stdout += stdoutDecoder.end();
+            stderr += stderrDecoder.end();
 
             const lines = stdout
                 .split('\n')
@@ -361,8 +374,16 @@ export async function callEasiMcpTool(toolName, toolArgs = {}, options = {}) {
             resolve(parseMcpToolCallResult(rpcReply, watchBase));
         });
 
-        child.stdin.write(rpcLines);
-        child.stdin.end();
+        try {
+            child.stdin.write(rpcLines);
+            child.stdin.end();
+        } catch (err) {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve({ ok: false, error: err?.message || 'easi.run MCP stdin write failed' });
+            }
+        }
     });
 }
 
@@ -398,63 +419,70 @@ export function createEasiClient(options = {}) {
 
     let mojoKeyDrainActive = false;
     let rpcIdCounter = 1;
-    let stdioProc = null;
+    let activeSession = null;
     let stdioReadyPromise = null;
-    let stdoutRemainder = '';
-    let stderrRing = '';
     let mcpHttpSessionId = null;
-    const pendingStdio = new Map();
     const callIdsExhaustedSessions = new Set();
 
-    function syncStdioRefState(proc = stdioProc) {
+    function syncStdioRefState(session = activeSession) {
+        const proc = session?.proc;
         if (!proc || options.unrefProcess === false) return;
-        const toggle = pendingStdio.size > 0 ? 'ref' : 'unref';
+        const toggle = session.pending.size > 0 ? 'ref' : 'unref';
         if (typeof proc[toggle] === 'function') proc[toggle]();
         if (proc.stdout && typeof proc.stdout[toggle] === 'function') proc.stdout[toggle]();
         if (proc.stderr && typeof proc.stderr[toggle] === 'function') proc.stderr[toggle]();
         if (proc.stdin && typeof proc.stdin[toggle] === 'function') proc.stdin[toggle]();
     }
 
-    function rejectAllPendingStdio(reason) {
-        for (const [id, entry] of pendingStdio.entries()) {
-            pendingStdio.delete(id);
+    function rejectSessionPending(session, reason) {
+        if (!session) return;
+        for (const [id, entry] of session.pending.entries()) {
+            session.pending.delete(id);
             clearTimeout(entry.timer);
             entry.resolve({
                 ok: false,
-                error: reason || stderrRing.trim() || 'easi.run stdio MCP stream closed unexpectedly.'
+                error: reason || session.stderrRing.trim() || 'easi.run stdio MCP stream closed unexpectedly.'
             });
         }
-        syncStdioRefState();
+        syncStdioRefState(session);
     }
 
-    function teardownStdio() {
-        const proc = stdioProc;
-        stdioProc = null;
-        stdioReadyPromise = null;
-        stdoutRemainder = '';
-        if (proc) {
-            try {
-                proc.stdin.end();
-            } catch {
-                // ignore
-            }
-            try {
-                proc.kill('SIGTERM');
-            } catch {
-                // ignore
+    function teardownStdio(targetSession = activeSession) {
+        if (targetSession && activeSession === targetSession) {
+            activeSession = null;
+            stdioReadyPromise = null;
+        }
+        if (targetSession) {
+            rejectSessionPending(
+                targetSession,
+                targetSession.stderrRing.trim() || `easi.run MCP bridge closed (check ${watchBase}).`
+            );
+            const proc = targetSession.proc;
+            if (proc) {
+                try {
+                    proc.stdin.end();
+                } catch {
+                    // ignore
+                }
+                try {
+                    proc.kill('SIGTERM');
+                } catch {
+                    // ignore
+                }
             }
         }
     }
 
-    function sendStdioRpcRaw(proc, method, params, timeoutMs) {
+    function sendStdioRpcRaw(session, method, params, timeoutMs) {
+        const proc = session.proc;
         const reqId = ++rpcIdCounter;
         const line = JSON.stringify({ jsonrpc: '2.0', id: reqId, method, params }) + '\n';
 
         return new Promise((resolve) => {
             const timer = setTimeout(() => {
-                if (!pendingStdio.has(reqId)) return;
-                pendingStdio.delete(reqId);
-                syncStdioRefState(proc);
+                if (!session.pending.has(reqId)) return;
+                session.pending.delete(reqId);
+                syncStdioRefState(session);
                 resolve({
                     ok: false,
                     timedOut: true,
@@ -465,83 +493,116 @@ export function createEasiClient(options = {}) {
                 timer.unref();
             }
 
-            pendingStdio.set(reqId, {
+            session.pending.set(reqId, {
                 timer,
                 resolve: (rawReply) => resolve(rawReply)
             });
-            syncStdioRefState(proc);
+            syncStdioRefState(session);
 
             try {
                 proc.stdin.write(line);
             } catch (err) {
-                pendingStdio.delete(reqId);
+                session.pending.delete(reqId);
                 clearTimeout(timer);
-                syncStdioRefState(proc);
+                syncStdioRefState(session);
                 resolve({ ok: false, error: err.message });
             }
         });
     }
 
     async function ensurePersistentStdio(command, commandArgs, timeoutMs) {
-        if (stdioProc && stdioReadyPromise) {
+        if (activeSession && stdioReadyPromise) {
             return stdioReadyPromise;
         }
 
-        stdioReadyPromise = (async () => {
+        const initPromise = (async () => {
             const child = spawnFn(command, commandArgs, {
                 stdio: ['pipe', 'pipe', 'pipe']
             });
-            syncStdioRefState(child);
-            stdioProc = child;
-            stdoutRemainder = '';
-            stderrRing = '';
+            const session = {
+                proc: child,
+                pending: new Map(),
+                stdoutDecoder: new StringDecoder('utf8'),
+                stderrDecoder: new StringDecoder('utf8'),
+                stdoutRemainder: '',
+                stderrRing: ''
+            };
+            activeSession = session;
+            syncStdioRefState(session);
 
-            child.stdout.on('data', (chunk) => {
-                stdoutRemainder += chunk.toString('utf8');
+            const processStdoutText = (decoded) => {
+                session.stdoutRemainder += decoded;
                 let idx;
-                while ((idx = stdoutRemainder.indexOf('\n')) !== -1) {
-                    const line = stdoutRemainder.slice(0, idx).trim();
-                    stdoutRemainder = stdoutRemainder.slice(idx + 1);
+                while ((idx = session.stdoutRemainder.indexOf('\n')) !== -1) {
+                    const line = session.stdoutRemainder.slice(0, idx).trim();
+                    session.stdoutRemainder = session.stdoutRemainder.slice(idx + 1);
                     if (!line) continue;
                     try {
                         const parsed = JSON.parse(line);
-                        if (parsed && parsed.id !== undefined && pendingStdio.has(parsed.id)) {
-                            const entry = pendingStdio.get(parsed.id);
-                            pendingStdio.delete(parsed.id);
+                        if (parsed && parsed.id !== undefined && session.pending.has(parsed.id)) {
+                            const entry = session.pending.get(parsed.id);
+                            session.pending.delete(parsed.id);
                             clearTimeout(entry.timer);
-                            syncStdioRefState(child);
+                            syncStdioRefState(session);
                             entry.resolve({ ok: true, rpc: parsed });
                         }
                     } catch {
                         // ignore non-JSON diagnostic lines
                     }
                 }
+            };
+
+            if (child.stdin && typeof child.stdin.on === 'function') {
+                child.stdin.on('error', (err) => {
+                    if (activeSession === session) {
+                        activeSession = null;
+                        stdioReadyPromise = null;
+                    }
+                    rejectSessionPending(session, err?.message || 'easi.run MCP stdin error');
+                });
+            }
+
+            child.stdout.on('data', (chunk) => {
+                const text = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)
+                    ? session.stdoutDecoder.write(chunk)
+                    : String(chunk);
+                processStdoutText(text);
             });
 
             child.stderr.on('data', (chunk) => {
-                stderrRing = (stderrRing + chunk.toString('utf8')).slice(-4096);
+                const text = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)
+                    ? session.stderrDecoder.write(chunk)
+                    : String(chunk);
+                session.stderrRing = (session.stderrRing + text).slice(-4096);
             });
 
             child.on('error', (err) => {
-                if (stdioProc === child) {
-                    stdioProc = null;
+                if (activeSession === session) {
+                    activeSession = null;
                     stdioReadyPromise = null;
                 }
-                rejectAllPendingStdio(err.message);
+                rejectSessionPending(session, err.message);
             });
 
             child.on('close', () => {
-                if (stdioProc === child) {
-                    stdioProc = null;
+                const tailStdout = session.stdoutDecoder.end();
+                if (tailStdout) processStdoutText(tailStdout);
+                const tailStderr = session.stderrDecoder.end();
+                if (tailStderr) {
+                    session.stderrRing = (session.stderrRing + tailStderr).slice(-4096);
+                }
+                if (activeSession === session) {
+                    activeSession = null;
                     stdioReadyPromise = null;
                 }
-                rejectAllPendingStdio(
-                    stderrRing.trim() || `easi.run MCP bridge closed (check ${watchBase}).`
+                rejectSessionPending(
+                    session,
+                    session.stderrRing.trim() || `easi.run MCP bridge closed (check ${watchBase}).`
                 );
             });
 
             const initOut = await sendStdioRpcRaw(
-                child,
+                session,
                 'initialize',
                 {
                     protocolVersion: '2025-06-18',
@@ -551,7 +612,7 @@ export function createEasiClient(options = {}) {
                 timeoutMs
             );
             if (!initOut.ok || initOut.rpc?.error) {
-                teardownStdio();
+                teardownStdio(session);
                 throw new Error(
                     initOut.error || initOut.rpc?.error?.message || 'Failed to initialize easi.run stdio MCP session.'
                 );
@@ -565,13 +626,16 @@ export function createEasiClient(options = {}) {
                 // non-fatal
             }
 
-            return child;
+            return session;
         })();
 
+        stdioReadyPromise = initPromise;
         try {
-            return await stdioReadyPromise;
+            return await initPromise;
         } catch (err) {
-            stdioReadyPromise = null;
+            if (stdioReadyPromise === initPromise) {
+                stdioReadyPromise = null;
+            }
             throw err;
         }
     }
@@ -739,16 +803,16 @@ export function createEasiClient(options = {}) {
                 });
             } else {
                 try {
-                    const proc = await ensurePersistentStdio(command, commandArgs, timeoutMs);
+                    const session = await ensurePersistentStdio(command, commandArgs, timeoutMs);
                     const rawOut = await sendStdioRpcRaw(
-                        proc,
+                        session,
                         'tools/call',
                         { name: toolName, arguments: toolArgs },
                         timeoutMs
                     );
                     if (!rawOut.ok) {
                         if (rawOut.timedOut) {
-                            teardownStdio();
+                            teardownStdio(session);
                         }
                         out = { ok: false, error: rawOut.error };
                     } else {
@@ -809,8 +873,11 @@ export function createEasiClient(options = {}) {
     }
 
     async function close() {
-        teardownStdio();
-        rejectAllPendingStdio('easi.run client closed');
+        const session = activeSession;
+        if (session) {
+            rejectSessionPending(session, 'easi.run client closed');
+        }
+        teardownStdio(session);
     }
 
     return {
@@ -1309,18 +1376,71 @@ export async function readEditorTailDom(client, session, options = {}) {
  * @param {{ probeLength?: number }} [options={}]
  * @returns {number}
  */
+function countOccurrences(haystack, needle) {
+    if (!haystack || !needle) return 0;
+    let count = 0;
+    let pos = 0;
+    while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+        count += 1;
+        pos += needle.length;
+    }
+    return count;
+}
+
 export function detectResumableChunkIndex(tailText, chunks = [], options = {}) {
     const normalizedTail = normalizeEditorWhitespace(tailText);
     if (!normalizedTail || !Array.isArray(chunks) || chunks.length === 0) return 0;
     const probeLength = Math.max(16, Number(options.probeLength || 55));
+    const probes = chunks.map((c) => normalizeEditorWhitespace(c).slice(-probeLength));
 
-    for (let idx = chunks.length - 1; idx >= 0; idx -= 1) {
-        const tailProbe = normalizeEditorWhitespace(chunks[idx]).slice(-probeLength);
-        if (tailProbe && normalizedTail.includes(tailProbe)) {
-            return idx + 1;
+    let bestMatchedCount = 0;
+    let bestEndIndex = 0;
+    let bestMatchLen = 0;
+
+    for (let start = 0; start < chunks.length; start += 1) {
+        const firstProbe = probes[start];
+        if (!firstProbe) continue;
+        const firstPos = normalizedTail.indexOf(firstProbe);
+        if (firstPos === -1) continue;
+
+        let count = 1;
+        let cursor = firstPos + firstProbe.length;
+        let endIndex = start + 1;
+
+        for (let idx = start + 1; idx < chunks.length; idx += 1) {
+            const p = probes[idx];
+            if (!p) break;
+            const pos = normalizedTail.indexOf(p, cursor);
+            if (pos === -1) break;
+            count += 1;
+            cursor = pos + p.length;
+            endIndex = idx + 1;
+        }
+
+        const normStart = normalizeEditorWhitespace(chunks[start]);
+        let matchLen = firstProbe.length;
+        if (count === 1 && normStart.length > firstProbe.length) {
+            const tailSlice = normalizedTail.slice(0, firstPos + firstProbe.length);
+            const minLen = Math.min(normStart.length, tailSlice.length);
+            let shared = 0;
+            while (shared < minLen && normStart[normStart.length - 1 - shared] === tailSlice[tailSlice.length - 1 - shared]) {
+                shared += 1;
+            }
+            matchLen = shared;
+        }
+
+        // Prefer longer ordered consecutive match; on tie prefer longer full-suffix match; on tie keep earliest chunk
+        if (
+            count > bestMatchedCount ||
+            (count === bestMatchedCount && matchLen > bestMatchLen)
+        ) {
+            bestMatchedCount = count;
+            bestEndIndex = endIndex;
+            bestMatchLen = matchLen;
         }
     }
-    return 0;
+
+    return bestEndIndex;
 }
 
 /**
@@ -1469,11 +1589,17 @@ export async function streamContentEditableChunks(client, options = {}) {
     }
 
     let chunksTyped = 0;
+    let lastConfirmedTail = '';
     client.setMojoKeyDrain(true);
     try {
         for (let i = Math.max(0, startChunkIndex); i < chunks.length; i += 1) {
             const chunk = chunks[i];
-            const expectedTail = normalizeEditorWhitespace(chunk).slice(-probeLength);
+            const normChunk = normalizeEditorWhitespace(chunk);
+            const expectedTail = normChunk.slice(-probeLength);
+            const preSnap = await readEditorTailDom(client, session, { selector });
+            const previousTailText = preSnap.busy ? lastConfirmedTail : preSnap.text;
+            const prevExpectedCount = countOccurrences(previousTailText, expectedTail);
+            const prevChunkCount = countOccurrences(previousTailText, normChunk);
 
             if (typeof onProgress === 'function') {
                 onProgress({ phase: 'typing', chunkIndex: i, totalChunks: chunks.length, length: chunk.length, expectedTail });
@@ -1500,8 +1626,21 @@ export async function streamContentEditableChunks(client, options = {}) {
             let tailConfirmed = false;
             for (let poll = 1; poll <= maxPolls; poll += 1) {
                 const tailSnapshot = await readEditorTailDom(client, session, { selector });
-                if (!tailSnapshot.busy && (!expectedTail || tailSnapshot.text.includes(expectedTail))) {
+                const tailChanged = tailSnapshot.text !== previousTailText;
+                const confirmed = !tailSnapshot.busy && (
+                    !expectedTail
+                        ? tailChanged
+                        : prevExpectedCount === 0
+                            ? tailSnapshot.text.includes(expectedTail)
+                            : (
+                                countOccurrences(tailSnapshot.text, expectedTail) > prevExpectedCount ||
+                                (normChunk.length > 0 && countOccurrences(tailSnapshot.text, normChunk) > prevChunkCount) ||
+                                (tailChanged && normChunk.length > 0 && tailSnapshot.text.endsWith(normChunk))
+                            )
+                );
+                if (confirmed) {
                     tailConfirmed = true;
+                    lastConfirmedTail = tailSnapshot.text;
                     chunksTyped += 1;
                     if (typeof onProgress === 'function') {
                         onProgress({
@@ -1638,6 +1777,10 @@ export async function uploadFileViaChooser(client, options = {}) {
     if (!fileName) fileName = 'upload.bin';
 
     const filesCheck = await client.call('list_files', { session, arguments: {} }, { throwOnError: true });
+    const preUploadFiles = Array.isArray(filesCheck.structured?.files) ? filesCheck.structured.files : [];
+    const preUploadIds = new Set(
+        preUploadFiles.map((f) => f?.id).filter((id) => id !== undefined && id !== null)
+    );
     const transferPerm = filesCheck.structured?.permissions?.transfers;
     if (transferPerm === 'deny') {
         return { uploaded: false, reason: 'transfers_denied' };
@@ -1676,12 +1819,34 @@ export async function uploadFileViaChooser(client, options = {}) {
     if (!fileId) {
         if (pollIntervalMs > 0) await sleepFn(Math.min(600, pollIntervalMs));
         const afterPut = await client.call('list_files', { session, arguments: {} }, { throwOnError: true });
-        const sentList = afterPut.structured?.files || [];
-        const matched = sentList.find((f) => f.size === buffer.length) || sentList[sentList.length - 1];
-        fileId = matched?.id ?? null;
+        const sentList = Array.isArray(afterPut.structured?.files) ? afterPut.structured.files : [];
+        const newlyAdded = sentList.filter(
+            (f) => f && f.id !== undefined && f.id !== null && !preUploadIds.has(f.id)
+        );
+        const exactMatches = newlyAdded.filter((f) => {
+            const sizeMatches = f.size === buffer.length;
+            const nameMatches = !f.name || f.name === fileName;
+            return sizeMatches && nameMatches;
+        });
+        if (exactMatches.length === 1) {
+            fileId = exactMatches[0].id;
+        } else if (exactMatches.length > 1) {
+            throw new Error(
+                `Ambiguous upload match: ${exactMatches.length} newly added files matched name "${fileName}" and size ${buffer.length}`
+            );
+        } else if (newlyAdded.length > 0) {
+            const sizeMatches = newlyAdded.filter((f) => f.size === buffer.length);
+            if (sizeMatches.length === 1) {
+                fileId = sizeMatches[0].id;
+            } else if (sizeMatches.length > 1) {
+                throw new Error(
+                    `Ambiguous upload match: ${sizeMatches.length} newly added files matched size ${buffer.length}`
+                );
+            }
+        }
     }
     if (!fileId) {
-        throw new Error('File PUT succeeded, but no stored file id was reported by list_files');
+        throw new Error('File PUT succeeded, but no unambiguous newly added file id was reported by list_files');
     }
 
     if (typeof triggerChooserFn === 'function') {

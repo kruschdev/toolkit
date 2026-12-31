@@ -86,7 +86,7 @@ export const LEGAL_BOILERPLATE_STOPWORDS = Object.freeze(new Set([
 export function tokenizeWithOffsets(text) {
     if (typeof text !== 'string' || text.length === 0) return [];
     const tokens = [];
-    const pattern = /[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g;
+    const pattern = /[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/gu;
     let match;
     while ((match = pattern.exec(text)) !== null) {
         tokens.push({
@@ -106,6 +106,13 @@ export function tokenizeWithOffsets(text) {
  */
 export function estimateTokenCount(text) {
     return tokenizeWithOffsets(text).length;
+}
+
+function toFiniteNumberOrNull(val) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+    if (typeof val === 'string' && val.trim() === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
 }
 
 /**
@@ -157,11 +164,9 @@ export function serializeConversationTurn(turn, index = 0) {
         : (typeof safeTurn.imageCaption === 'string' && safeTurn.imageCaption.trim() ? [safeTurn.imageCaption] : []);
     const imageCaptions = rawCaptions.map((c) => String(c).trim()).filter(Boolean);
 
-    const phase = Number.isFinite(Number(safeTurn.phase)) ? Number(safeTurn.phase) : null;
-    let timestamp = null;
-    if (Number.isFinite(Number(safeTurn.timestamp))) {
-        timestamp = Number(safeTurn.timestamp);
-    } else if (date !== 'unknown') {
+    const phase = toFiniteNumberOrNull(safeTurn.phase);
+    let timestamp = toFiniteNumberOrNull(safeTurn.timestamp);
+    if (timestamp === null && date !== 'unknown') {
         const parsed = Date.parse(date);
         if (Number.isFinite(parsed)) timestamp = parsed;
     }
@@ -467,6 +472,18 @@ export function normalizeAppendOnlyWriteOp(proposal = {}, existingRecords = [], 
     const targetId = proposal.targetId !== undefined && proposal.targetId !== null
         ? String(proposal.targetId)
         : (proposal.id !== undefined && proposal.id !== null && rawAction !== 'ADD' ? String(proposal.id) : null);
+    const ALLOWED_ACTIONS = new Set(['ADD', 'UPDATE', 'DELETE', 'NONE']);
+    if (!ALLOWED_ACTIONS.has(rawAction)) {
+        return {
+            action: 'NONE',
+            originalAction: rawAction,
+            effectiveWrite: false,
+            supersedesId: null,
+            targetId,
+            text,
+            reason: 'UNSUPPORTED_ACTION'
+        };
+    }
     const activeRecords = Array.isArray(existingRecords)
         ? existingRecords.filter((rec) => rec && !rec.deleted)
         : [];
@@ -629,6 +646,8 @@ export function auditMutationStream(decisions = [], options = {}) {
             } else {
                 noopOrMalformedMutationCount += 1;
             }
+        } else if (normalized.reason === 'UNSUPPORTED_ACTION') {
+            noopOrMalformedMutationCount += 1;
         }
 
         if (normalized.action === 'ADD') {
@@ -927,30 +946,45 @@ function buildExpandedEntries(selectedWindows, serializedTurns, deduplicateTurns
 
     if (deduplicateTurns) {
         const seenTurns = new Set();
-        const collectedTurnIndices = [];
-        for (const win of orderedWindows) {
-            for (const tIdx of win.turnIndices || []) {
-                if (!seenTurns.has(tIdx) && serializedTurns[tIdx]) {
+        const entries = [];
+        for (let idx = 0; idx < orderedWindows.length; idx++) {
+            const win = orderedWindows[idx];
+            const winTurnIndices = Array.isArray(win.turnIndices) ? win.turnIndices : [];
+            const validTurnIndices = winTurnIndices.filter((tIdx) => Boolean(serializedTurns[tIdx]));
+            if (validTurnIndices.length === 0) {
+                entries.push({
+                    entryId: win.windowId ?? `win_${idx}`,
+                    sourceType: 'raw_window',
+                    windowId: win.windowId,
+                    turnIndices: [],
+                    orderKey: win.windowIndex ?? idx,
+                    text: win.text,
+                    tokenCount: Number.isInteger(win.tokenCount) && win.tokenCount > 0
+                        ? win.tokenCount
+                        : estimateTokenCount(win.text)
+                });
+                continue;
+            }
+            for (const tIdx of validTurnIndices) {
+                if (!seenTurns.has(tIdx)) {
                     seenTurns.add(tIdx);
-                    collectedTurnIndices.push(tIdx);
+                    const turn = serializedTurns[tIdx];
+                    const text = turn.serialized ?? serializeConversationTurn(turn, tIdx).serialized;
+                    entries.push({
+                        entryId: turn.turnId ?? `turn_${tIdx}`,
+                        sourceType: 'expanded_turn',
+                        turnIndices: [tIdx],
+                        orderKey: tIdx,
+                        text,
+                        tokenCount: estimateTokenCount(text)
+                    });
                 }
             }
         }
         if (chronologicalOrder) {
-            collectedTurnIndices.sort((a, b) => a - b);
+            entries.sort((a, b) => a.orderKey - b.orderKey);
         }
-        return collectedTurnIndices.map((tIdx) => {
-            const turn = serializedTurns[tIdx];
-            const text = turn.serialized ?? serializeConversationTurn(turn, tIdx).serialized;
-            return {
-                entryId: turn.turnId ?? `turn_${tIdx}`,
-                sourceType: 'expanded_turn',
-                turnIndices: [tIdx],
-                orderKey: tIdx,
-                text,
-                tokenCount: estimateTokenCount(text)
-            };
-        });
+        return entries;
     }
 
     return orderedWindows.map((win, idx) => {
@@ -1267,19 +1301,28 @@ export function createRawRagIndex(options = {}) {
     const vectorByHash = new Map();
     const sidecarRecords = [];
     const mutationLog = [];
+    const erasedTurnIds = new Set();
 
-    async function embedMissingWindows(targetWindows) {
-        const missing = targetWindows.filter((win) => !vectorByHash.has(win.contentHash));
-        if (missing.length === 0) return;
+    async function computeMissingVectors(targetWindows, knownVectors = vectorByHash) {
+        const seenMissing = new Set();
+        const missing = [];
+        for (const win of targetWindows) {
+            if (!knownVectors.has(win.contentHash) && !seenMissing.has(win.contentHash)) {
+                seenMissing.add(win.contentHash);
+                missing.push(win);
+            }
+        }
+        const computed = new Map();
+        if (missing.length === 0) return computed;
 
         if (config.offline) {
             for (const win of missing) {
-                vectorByHash.set(
+                computed.set(
                     win.contentHash,
                     generateDeterministicVector(win.text, config.dimensions)
                 );
             }
-            return;
+            return computed;
         }
 
         const vectors = await embedBatch(
@@ -1294,8 +1337,9 @@ export function createRawRagIndex(options = {}) {
             }
         );
         for (let i = 0; i < missing.length; i++) {
-            vectorByHash.set(missing[i].contentHash, vectors[i]);
+            computed.set(missing[i].contentHash, vectors[i]);
         }
+        return computed;
     }
 
     async function computeQueryVector(queryText) {
@@ -1323,16 +1367,26 @@ export function createRawRagIndex(options = {}) {
             if (!Array.isArray(newTurns) || newTurns.length === 0) {
                 return { addedTurns: 0, totalTurns: rawTurns.length, totalWindows: windows.length, llmIngestionCalls: 0 };
             }
-            rawTurns.push(...newTurns);
-            const chunked = chunkConversationWindows(rawTurns, {
+            const stagedRawTurns = rawTurns.slice();
+            for (let i = 0; i < newTurns.length; i++) {
+                stagedRawTurns.push(newTurns[i]);
+            }
+            const chunked = chunkConversationWindows(stagedRawTurns, {
                 windowTokens: config.windowTokens,
                 overlapTokens: config.overlapTokens,
                 isolatePhases: config.isolatePhases,
                 idPrefix: config.idPrefix
             });
+            const newVectors = await computeMissingVectors(chunked.windows);
+
+            for (let i = 0; i < newTurns.length; i++) {
+                rawTurns.push(newTurns[i]);
+            }
             serializedTurns = chunked.serializedTurns;
             windows = chunked.windows;
-            await embedMissingWindows(windows);
+            for (const [hash, vec] of newVectors) {
+                vectorByHash.set(hash, vec);
+            }
 
             return {
                 addedTurns: newTurns.length,
@@ -1351,7 +1405,6 @@ export function createRawRagIndex(options = {}) {
          */
         async applyWriteProposal(proposal = {}, writeOptions = {}) {
             const normalized = normalizeAppendOnlyWriteOp(proposal, sidecarRecords, writeOptions);
-            mutationLog.push(normalized);
 
             if (normalized.action === 'ADD') {
                 const recordId = String(proposal.newId ?? (proposal.action === 'ADD' && proposal.id ? proposal.id : `rec_${sidecarRecords.length + 1}`));
@@ -1363,7 +1416,6 @@ export function createRawRagIndex(options = {}) {
                     speaker: proposal.speaker ?? 'MemoryNote',
                     phase: proposal.phase ?? null
                 };
-                sidecarRecords.push(entry);
                 await this.addTurns([{
                     turnId: recordId,
                     date: entry.date,
@@ -1373,9 +1425,49 @@ export function createRawRagIndex(options = {}) {
                         : entry.text,
                     phase: entry.phase
                 }]);
+                sidecarRecords.push(entry);
+                mutationLog.push(normalized);
             } else if (normalized.action === 'COMPLIANCE_TOMBSTONE' && normalized.targetId) {
+                mutationLog.push(normalized);
                 const target = sidecarRecords.find((r) => r.id === normalized.targetId);
                 if (target) target.deleted = true;
+                erasedTurnIds.add(normalized.targetId);
+
+                for (let i = rawTurns.length - 1; i >= 0; i--) {
+                    const t = rawTurns[i];
+                    if (t && typeof t === 'object' && String(t.turnId ?? t.id ?? '') === normalized.targetId) {
+                        rawTurns.splice(i, 1);
+                    }
+                }
+                const chunked = chunkConversationWindows(rawTurns, {
+                    windowTokens: config.windowTokens,
+                    overlapTokens: config.overlapTokens,
+                    isolatePhases: config.isolatePhases,
+                    idPrefix: config.idPrefix
+                });
+                const liveWindows = chunked.windows.filter(
+                    (w) => !(w.turnIds || []).some((id) => erasedTurnIds.has(id))
+                );
+                const liveHashes = new Set(liveWindows.map((w) => w.contentHash));
+                for (const hash of Array.from(vectorByHash.keys())) {
+                    if (!liveHashes.has(hash)) {
+                        vectorByHash.delete(hash);
+                    }
+                }
+                serializedTurns = chunked.serializedTurns;
+                windows = liveWindows;
+                if (liveWindows.length > 0) {
+                    try {
+                        const newVectors = await computeMissingVectors(liveWindows);
+                        for (const [hash, vec] of newVectors) {
+                            vectorByHash.set(hash, vec);
+                        }
+                    } catch {
+                        // Keep erased data purged even if re-embedding newly merged windows fails
+                    }
+                }
+            } else {
+                mutationLog.push(normalized);
             }
 
             return normalized;
@@ -1396,6 +1488,8 @@ export function createRawRagIndex(options = {}) {
                     contextText: '',
                     entries: [],
                     selectedWindows: [],
+                    selectedWindowCount: 0,
+                    retainedEntryCount: 0,
                     denseCandidateCount: 0,
                     tokenCount: 0,
                     turnExpansionApplied: false,
@@ -1404,22 +1498,61 @@ export function createRawRagIndex(options = {}) {
                 };
             }
 
-            const maxPhase = Number.isFinite(Number(retrieveOptions.maxPhase))
-                ? Number(retrieveOptions.maxPhase)
-                : null;
-            const maxTimestamp = Number.isFinite(Number(retrieveOptions.maxTimestamp))
-                ? Number(retrieveOptions.maxTimestamp)
-                : null;
+            const maxPhase = toFiniteNumberOrNull(retrieveOptions.maxPhase);
+            const maxTimestamp = toFiniteNumberOrNull(retrieveOptions.maxTimestamp);
 
-            const visibleWindows = windows.filter((win) => {
-                if (maxPhase !== null && win.maxPhase !== null && win.maxPhase > maxPhase) {
-                    return false;
-                }
-                if (maxTimestamp !== null && win.maxTimestamp !== null && win.maxTimestamp > maxTimestamp) {
-                    return false;
-                }
+            const isTurnVisible = (turn) => {
+                if (!turn) return false;
+                if (erasedTurnIds.has(turn.turnId)) return false;
+                if (maxPhase !== null && turn.phase !== null && turn.phase > maxPhase) return false;
+                if (maxTimestamp !== null && turn.timestamp !== null && turn.timestamp > maxTimestamp) return false;
                 return true;
-            });
+            };
+
+            const visibleWindows = [];
+            const boundaryWindows = [];
+            const seenBoundaryHashes = new Set();
+
+            for (const win of windows) {
+                const phaseBlocked = maxPhase !== null && win.maxPhase !== null && win.maxPhase > maxPhase;
+                const tsBlocked = maxTimestamp !== null && win.maxTimestamp !== null && win.maxTimestamp > maxTimestamp;
+                const erasedBlocked = erasedTurnIds.size > 0 && (win.turnIds || []).some((id) => erasedTurnIds.has(id));
+
+                if (!phaseBlocked && !tsBlocked && !erasedBlocked) {
+                    visibleWindows.push(win);
+                    continue;
+                }
+
+                const eligibleTurnIndices = (win.turnIndices || []).filter((tIdx) => isTurnVisible(serializedTurns[tIdx]));
+                if (eligibleTurnIndices.length === 0) continue;
+
+                const eligibleTurns = eligibleTurnIndices.map((tIdx) => serializedTurns[tIdx]);
+                const boundaryText = eligibleTurns.map((t) => t.serialized).join('\n');
+                const boundaryHash = crypto.createHash('sha256').update(boundaryText).digest('hex');
+                if (seenBoundaryHashes.has(boundaryHash)) continue;
+                seenBoundaryHashes.add(boundaryHash);
+
+                const phases = eligibleTurns.map((t) => t.phase).filter((p) => p !== null);
+                const timestamps = eligibleTurns.map((t) => t.timestamp).filter((ts) => ts !== null);
+                const boundaryTokenCount = estimateTokenCount(boundaryText);
+                const boundaryWin = {
+                    windowId: `${win.windowId}_cutoff`,
+                    windowIndex: win.windowIndex,
+                    text: boundaryText,
+                    contentHash: boundaryHash,
+                    startToken: win.startToken,
+                    endToken: win.startToken + boundaryTokenCount,
+                    tokenCount: boundaryTokenCount,
+                    turnIndices: eligibleTurnIndices,
+                    turnIds: eligibleTurns.map((t) => t.turnId),
+                    minPhase: phases.length > 0 ? Math.min(...phases) : null,
+                    maxPhase: phases.length > 0 ? Math.max(...phases) : null,
+                    minTimestamp: timestamps.length > 0 ? Math.min(...timestamps) : null,
+                    maxTimestamp: timestamps.length > 0 ? Math.max(...timestamps) : null
+                };
+                visibleWindows.push(boundaryWin);
+                boundaryWindows.push(boundaryWin);
+            }
 
             if (visibleWindows.length === 0) {
                 return {
@@ -1427,6 +1560,8 @@ export function createRawRagIndex(options = {}) {
                     contextText: '',
                     entries: [],
                     selectedWindows: [],
+                    selectedWindowCount: 0,
+                    retainedEntryCount: 0,
                     denseCandidateCount: 0,
                     tokenCount: 0,
                     turnExpansionApplied: false,
@@ -1434,6 +1569,10 @@ export function createRawRagIndex(options = {}) {
                     llmIngestionCalls: 0
                 };
             }
+
+            const tempVectors = boundaryWindows.length > 0
+                ? await computeMissingVectors(boundaryWindows)
+                : new Map();
 
             const queryVector = await computeQueryVector(cleanQuery);
             const denseCandidateK = Math.max(
@@ -1446,8 +1585,8 @@ export function createRawRagIndex(options = {}) {
             );
 
             const denseScored = visibleWindows.map((win) => {
-                const docVec = vectorByHash.get(win.contentHash);
-                const rawCos = cosineSimilarity(queryVector, docVec);
+                const docVec = tempVectors.get(win.contentHash) ?? vectorByHash.get(win.contentHash);
+                const rawCos = docVec ? cosineSimilarity(queryVector, docVec) : 0;
                 const calibrated = config.offline
                     ? Math.max(0, rawCos)
                     : calibrateQuerySimilarity(rawCos, { model: config.model, queryVec: queryVector });
@@ -2777,10 +2916,14 @@ export function displaceEvidenceTokenNeutral(existingRows = [], incomingRows = [
     const maxEvictable = removable.reduce((sum, item) => sum + item.cost, 0);
     const pinnedTotal = currentTotal - maxEvictable;
 
-    // Admit incoming rows respecting hard tokenCap if configured (never let bound rows overflow cap)
+    // Admit incoming rows respecting hard tokenCap and strictSwap unpinned budget
     let admitted = dedupIncoming;
-    if (tokenCap > 0 && enforceHardCap) {
-        const maxIncomingBudget = Math.max(0, tokenCap - pinnedTotal);
+    if ((tokenCap > 0 && enforceHardCap) || strictSwap) {
+        const capBudget = tokenCap > 0 && enforceHardCap
+            ? Math.max(0, tokenCap - pinnedTotal)
+            : Infinity;
+        const swapBudget = strictSwap ? maxEvictable : Infinity;
+        const maxIncomingBudget = Math.min(capBudget, swapBudget);
         admitted = [];
         let acc = 0;
         for (const item of dedupIncoming) {
@@ -3002,6 +3145,19 @@ export function executeConstraintRelaxation(queryConstraints, evaluators, option
                 }
             }
             if (dead.length > 0) {
+                if (pinnedKeys.has(key)) {
+                    prunedValues[key] = dead;
+                    trace.push({ stage: 'prune_dead', pruned: prunedValues });
+                    trace.push({ stage: 'halt_pinned_dead_value', key, hits: 0 });
+                    return {
+                        ids: [],
+                        activeConstraints: active,
+                        prunedValues,
+                        relaxedKeys: [],
+                        exhausted: true,
+                        trace
+                    };
+                }
                 active[key] = live;
                 prunedValues[key] = dead;
             }
@@ -3183,21 +3339,30 @@ export function createGovernedTopicDag(options = {}) {
 
     function assertAcyclic() {
         const color = new Map(); // 0=unvisited, 1=visiting, 2=done
-        const visit = (c) => {
-            color.set(c, 1);
-            const t = topics.get(c);
-            if (t) {
-                for (const p of Array.from(t.parents).sort()) {
-                    if (!topics.has(p)) continue;
-                    const st = color.get(p) || 0;
-                    if (st === 1) throw new Error(`taxonomy cycle at ${p}`);
-                    if (st === 0) visit(p);
+        const sortedKeys = Array.from(topics.keys()).sort();
+        for (const start of sortedKeys) {
+            if ((color.get(start) || 0) !== 0) continue;
+            const stack = [{ code: start, parents: null, idx: 0 }];
+            while (stack.length > 0) {
+                const frame = stack[stack.length - 1];
+                if (frame.parents === null) {
+                    color.set(frame.code, 1);
+                    const t = topics.get(frame.code);
+                    frame.parents = t ? Array.from(t.parents).sort() : [];
+                }
+                if (frame.idx >= frame.parents.length) {
+                    color.set(frame.code, 2);
+                    stack.pop();
+                    continue;
+                }
+                const p = frame.parents[frame.idx++];
+                if (!topics.has(p)) continue;
+                const st = color.get(p) || 0;
+                if (st === 1) throw new Error(`taxonomy cycle at ${p}`);
+                if (st === 0) {
+                    stack.push({ code: p, parents: null, idx: 0 });
                 }
             }
-            color.set(c, 2);
-        };
-        for (const c of Array.from(topics.keys()).sort()) {
-            if ((color.get(c) || 0) === 0) visit(c);
         }
     }
 
@@ -3481,24 +3646,39 @@ export function createGovernedTopicDag(options = {}) {
         },
 
         renderTree({ maxLines = 200, includeCandidates = true } = {}) {
-            const roots = Array.from(topics.keys())
-                .filter((c) => {
-                    const t = topics.get(c);
-                    return t.parents.size === 0 && t.status !== 'deprecated';
-                })
-                .sort();
-            const lines = [];
-            const walk = (code, depth) => {
-                if (lines.length >= maxLines) return;
-                const t = topics.get(code);
-                if (!t || t.status === 'deprecated') return;
-                if (t.status === 'candidate' && !includeCandidates) return;
-                lines.push(`${'  '.repeat(depth)}${code}${t.status === 'candidate' ? '?' : ''}`);
-                for (const ch of childrenOf(code)) {
-                    walk(ch, depth + 1);
+            if (maxLines <= 0) return '';
+            const childrenMap = new Map();
+            const roots = [];
+            for (const [c, t] of topics.entries()) {
+                if (t.parents.size === 0 && t.status !== 'deprecated') {
+                    roots.push(c);
                 }
-            };
-            for (const r of roots) walk(r, 0);
+                for (const p of t.parents) {
+                    if (!childrenMap.has(p)) childrenMap.set(p, []);
+                    childrenMap.get(p).push(c);
+                }
+            }
+            roots.sort();
+            for (const list of childrenMap.values()) list.sort();
+
+            const lines = [];
+            const stack = [];
+            for (let i = roots.length - 1; i >= 0; i--) {
+                stack.push({ code: roots[i], depth: 0 });
+            }
+            while (stack.length > 0 && lines.length < maxLines) {
+                const { code, depth } = stack.pop();
+                const t = topics.get(code);
+                if (!t || t.status === 'deprecated') continue;
+                if (t.status === 'candidate' && !includeCandidates) continue;
+                lines.push(`${'  '.repeat(depth)}${code}${t.status === 'candidate' ? '?' : ''}`);
+                const children = childrenMap.get(code);
+                if (children && children.length > 0 && lines.length < maxLines) {
+                    for (let i = children.length - 1; i >= 0; i--) {
+                        stack.push({ code: children[i], depth: depth + 1 });
+                    }
+                }
+            }
             return lines.join('\n');
         },
 

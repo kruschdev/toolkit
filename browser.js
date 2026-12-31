@@ -19,6 +19,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'fs';
 import path from 'path';
@@ -77,6 +78,7 @@ function resolveBrowserExecutable(explicitPath) {
 }
 
 const DEFAULT_MAX_BROWSER_LIFETIME_MS = 5 * 60 * 1000;
+const DEFAULT_BROWSER_CLOSE_GRACE_MS = 5000;
 const _activeManagedBrowsers = new Set();
 let _browserCleanupHooksInstalled = false;
 
@@ -133,15 +135,23 @@ export function attachBrowserLifecycleGuard(browser, opts = {}) {
         typeof opts.maxLifetimeMs === 'number' && Number.isFinite(opts.maxLifetimeMs)
             ? opts.maxLifetimeMs
             : DEFAULT_MAX_BROWSER_LIFETIME_MS;
+    const closeTimeoutMs =
+        typeof opts.closeTimeoutMs === 'number' && Number.isFinite(opts.closeTimeoutMs) && opts.closeTimeoutMs > 0
+            ? opts.closeTimeoutMs
+            : DEFAULT_BROWSER_CLOSE_GRACE_MS;
 
     const entry = { browser, timer: null };
     _activeManagedBrowsers.add(entry);
 
-    const disarm = () => {
+    const clearLifetimeTimer = () => {
         if (entry.timer) {
             clearTimeout(entry.timer);
             entry.timer = null;
         }
+    };
+
+    const disarm = () => {
+        clearLifetimeTimer();
         _activeManagedBrowsers.delete(entry);
     };
 
@@ -152,22 +162,49 @@ export function attachBrowserLifecycleGuard(browser, opts = {}) {
     if (typeof browser.close === 'function') {
         const origClose = browser.close.bind(browser);
         browser.close = async () => {
-            disarm();
+            clearLifetimeTimer();
+            let killTimer = null;
+            let settled = false;
+            const timeoutPromise = new Promise((resolve) => {
+                killTimer = setTimeout(() => {
+                    if (!settled) {
+                        _forceKillBrowserProcess(browser);
+                    }
+                    resolve();
+                }, closeTimeoutMs);
+                if (typeof killTimer.unref === 'function') {
+                    killTimer.unref();
+                }
+            });
             try {
-                await origClose();
+                const closePromise = Promise.resolve().then(() => origClose());
+                // Avoid unhandledRejection if force-kill timeout wins the race first
+                closePromise.catch(() => {});
+                await Promise.race([closePromise, timeoutPromise]);
             } finally {
+                settled = true;
+                if (killTimer) clearTimeout(killTimer);
                 _forceKillBrowserProcess(browser);
+                disarm();
             }
         };
     }
 
     if (maxLifetimeMs > 0) {
         entry.timer = setTimeout(() => {
-            disarm();
-            Promise.resolve()
-                .then(() => (typeof browser.close === 'function' ? browser.close() : undefined))
-                .catch(() => _forceKillBrowserProcess(browser))
-                .finally(() => _forceKillBrowserProcess(browser));
+            clearLifetimeTimer();
+            if (typeof browser.close === 'function') {
+                Promise.resolve()
+                    .then(() => browser.close())
+                    .catch(() => _forceKillBrowserProcess(browser))
+                    .finally(() => {
+                        _forceKillBrowserProcess(browser);
+                        disarm();
+                    });
+            } else {
+                _forceKillBrowserProcess(browser);
+                disarm();
+            }
         }, maxLifetimeMs);
         if (typeof entry.timer.unref === 'function') {
             entry.timer.unref();
@@ -200,9 +237,9 @@ export async function launchBrowser(options = {}) {
     } = options;
     const launchArgs = Array.isArray(explicitArgs) ? explicitArgs : DEFAULT_ARGS;
     const { executablePath, isSystemChrome } = resolveBrowserExecutable(explicitExecutablePath);
-    const defaultHeadless = explicitHeadless !== false
-        ? (typeof explicitHeadless === 'string' ? explicitHeadless : (isSystemChrome ? true : 'shell'))
-        : false;
+    const defaultHeadless = explicitHeadless !== undefined
+        ? explicitHeadless
+        : (isSystemChrome ? true : 'shell');
     const resolvedViewport = explicitDefaultViewport !== undefined
         ? explicitDefaultViewport
         : (explicitViewport || { width: 1280, height: 800 });
@@ -726,9 +763,10 @@ export async function scrapeHtml(url, options = {}) {
         options.lease.assertAgentCanAct('scrapeHtml');
     }
     const { browser, release, attachedOverCdp } = await acquireBrowserHandle(options);
-    const page = await browser.newPage();
+    let page = null;
 
     try {
+        page = await browser.newPage();
         if (!attachedOverCdp || options.userAgent || options.headers) {
             await setupPageStealth(page, options);
         }
@@ -742,8 +780,13 @@ export async function scrapeHtml(url, options = {}) {
         }
         return rawHtml;
     } finally {
-        await page.close();
-        await release();
+        try {
+            if (page && typeof page.close === 'function') {
+                await page.close().catch(() => {});
+            }
+        } finally {
+            await release().catch(() => {});
+        }
     }
 }
 
@@ -766,9 +809,10 @@ export async function captureScreenshot(url, outputPath, options = {}) {
     }
 
     const { browser, release, attachedOverCdp } = await acquireBrowserHandle(options);
-    const page = await browser.newPage();
+    let page = null;
 
     try {
+        page = await browser.newPage();
         if (!attachedOverCdp || options.userAgent || options.headers) {
             await setupPageStealth(page, options);
         }
@@ -781,8 +825,13 @@ export async function captureScreenshot(url, outputPath, options = {}) {
         
         return outputPath;
     } finally {
-        await page.close();
-        await release();
+        try {
+            if (page && typeof page.close === 'function') {
+                await page.close().catch(() => {});
+            }
+        } finally {
+            await release().catch(() => {});
+        }
     }
 }
 
@@ -834,10 +883,11 @@ export async function runInteractiveSession(url, steps, options = {}) {
         options.lease.assertAgentCanAct('runInteractiveSession');
     }
     const { browser, release, attachedOverCdp } = await acquireBrowserHandle(options);
-    const page = await browser.newPage();
+    let page = null;
     const result = {};
 
     try {
+        page = await browser.newPage();
         if (!attachedOverCdp || options.userAgent || options.headers) {
             await setupPageStealth(page, options);
         }
@@ -871,8 +921,13 @@ export async function runInteractiveSession(url, steps, options = {}) {
 
         return result;
     } finally {
-        await page.close();
-        await release();
+        try {
+            if (page && typeof page.close === 'function') {
+                await page.close().catch(() => {});
+            }
+        } finally {
+            await release().catch(() => {});
+        }
     }
 }
 
@@ -897,48 +952,50 @@ export async function captureResponsiveBreakpoints(url, outputDir = '/tmp/krusch
 
     fs.mkdirSync(outputDir, { recursive: true });
     const { browser, release, attachedOverCdp } = await acquireBrowserHandle(options);
-    const page = await browser.newPage();
+    let page = null;
 
     const consoleErrors = [];
     const pageErrors = [];
     const failedRequests = [];
     const screenshots = [];
 
-    page.on('console', msg => {
-        if (msg.type() === 'error') {
-            consoleErrors.push(msg.text());
-        }
-    });
-    page.on('pageerror', err => {
-        pageErrors.push(err?.message || String(err));
-    });
-    page.on('requestfailed', req => {
-        failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText || 'failed'})`);
-    });
-
     try {
+        page = await browser.newPage();
+        page.on('console', msg => {
+            if (msg.type() === 'error') {
+                consoleErrors.push(msg.text());
+            }
+        });
+        page.on('pageerror', err => {
+            pageErrors.push(err?.message || String(err));
+        });
+        page.on('requestfailed', req => {
+            failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText || 'failed'})`);
+        });
+
         if (!attachedOverCdp || options.userAgent || options.headers) {
             await setupPageStealth(page, options);
         }
         await navigateAndReady(page, url, options);
         const title = await page.title();
         const breakpoints = options.breakpoints || DEFAULT_RESPONSIVE_BREAKPOINTS;
+        const runId = crypto.randomUUID().slice(0, 8);
 
         for (const bp of breakpoints) {
             await page.setViewport({ width: bp.width, height: bp.height });
-            const filePath = path.join(outputDir, `${bp.name}-${bp.width}x${bp.height}.png`);
+            const filePath = path.join(outputDir, `${bp.name}-${bp.width}x${bp.height}-${runId}.png`);
             const shotResult = await page.screenshot({
                 path: filePath,
                 fullPage: options.fullPage !== false
             });
 
             let base64Data = '';
-            if (fs.existsSync(filePath)) {
-                base64Data = fs.readFileSync(filePath).toString('base64');
-            } else if (Buffer.isBuffer(shotResult)) {
+            if (Buffer.isBuffer(shotResult)) {
                 base64Data = shotResult.toString('base64');
-            } else if (typeof shotResult === 'string') {
+            } else if (typeof shotResult === 'string' && shotResult.length > 0) {
                 base64Data = shotResult;
+            } else if (fs.existsSync(filePath)) {
+                base64Data = fs.readFileSync(filePath).toString('base64');
             }
 
             screenshots.push({
@@ -960,8 +1017,13 @@ export async function captureResponsiveBreakpoints(url, outputDir = '/tmp/krusch
             failedRequests
         };
     } finally {
-        await page.close();
-        await release();
+        try {
+            if (page && typeof page.close === 'function') {
+                await page.close().catch(() => {});
+            }
+        } finally {
+            await release().catch(() => {});
+        }
     }
 }
 
@@ -1089,7 +1151,14 @@ export async function auditPageWithArgon(url, options = {}) {
         parsed = buildDeterministicAuditFallback(captured);
     }
 
-    if (!parsed || typeof parsed !== 'object' || parsed.parseError) {
+    if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        parsed.parseError ||
+        typeof parsed.passed !== 'boolean' ||
+        typeof parsed.score !== 'number' ||
+        !Number.isFinite(parsed.score)
+    ) {
         parsed = buildDeterministicAuditFallback(captured);
     }
 
@@ -1098,8 +1167,8 @@ export async function auditPageWithArgon(url, options = {}) {
         url,
         title: captured.title || '',
         model,
-        passed: Boolean(parsed.passed),
-        score: Number(parsed.score ?? 100),
+        passed: parsed.passed,
+        score: parsed.score,
         breakpoints: screenshots.map(({ name, width, height, path: p }) => ({
             name,
             width,
@@ -1143,6 +1212,8 @@ const WEBGL_CONTEXT_ERROR_RE = /Error creating WebGL context|Failed to create We
 const DEFAULT_READY_EXPRESSION = "document.readyState === 'complete'";
 const MAX_FFMPEG_STDERR_BYTES = 64 * 1024;
 const FF_KILL_WAIT_TIMEOUT_MS = 5000;
+const DEFAULT_FF_DRAIN_TIMEOUT_MS = 30000;
+const DEFAULT_FF_CLOSE_TIMEOUT_MS = 60000;
 
 /**
  * Derive GPU-accelerated WebGL launch flags for headless Chromium, stripping
@@ -1337,9 +1408,11 @@ export function buildVirtualClockInitScript(options = {}) {
       }
     }
     await Promise.all(seeks);
-    const cbs = Array.from(queue.values());
-    queue.clear();
-    for (const cb of cbs) {
+    const ids = Array.from(queue.keys());
+    for (const id of ids) {
+      if (!queue.has(id)) continue;
+      const cb = queue.get(id);
+      queue.delete(id);
       try { cb(vt); } catch (e) { console.error(e); }
     }
     if (typeof document.getAnimations === 'function') {
@@ -1348,14 +1421,25 @@ export function buildVirtualClockInitScript(options = {}) {
           if (a.timeline && typeof DocumentTimeline !== 'undefined' && !(a.timeline instanceof DocumentTimeline)) {
             continue;
           }
-          if (a.__v0 === undefined) { a.__v0 = vt; a.pause(); }
-          const animT = vt - a.__v0;
+          if (a.__v0 === undefined) {
+            a.__v0 = vt;
+            a.__vt0 = typeof a.currentTime === 'number' && Number.isFinite(a.currentTime) ? a.currentTime : 0;
+            a.__vPaused = a.playState === 'paused';
+            a.__vRate = typeof a.playbackRate === 'number' && Number.isFinite(a.playbackRate) ? a.playbackRate : 1;
+            if (!a.__vPaused) a.pause();
+          }
+          if (a.__vPaused) {
+            a.currentTime = a.__vt0;
+            continue;
+          }
+          const animT = a.__vt0 + (vt - a.__v0) * a.__vRate;
           if (!a.effect) {
             a.currentTime = animT;
             continue;
           }
           const end = a.effect.getComputedTiming().endTime;
-          if (animT >= end && end !== Infinity) a.finish();
+          if (a.__vRate >= 0 && animT >= end && end !== Infinity) a.finish();
+          else if (a.__vRate < 0 && animT <= 0) a.currentTime = 0;
           else a.currentTime = animT;
         } catch {
           // Skip animations that reject synthetic timeline mutation
@@ -1461,7 +1545,7 @@ function delayMs(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function writeStdinBuffer(stream, buffer, { getError, exitListeners } = {}) {
+async function writeStdinBuffer(stream, buffer, { getError, exitListeners, drainTimeoutMs = DEFAULT_FF_DRAIN_TIMEOUT_MS } = {}) {
     if (!stream || stream.destroyed || stream.writableEnded) {
         const cause = typeof getError === 'function' ? getError() : null;
         throw cause || new Error('ffmpeg stdin stream closed unexpectedly');
@@ -1470,7 +1554,12 @@ async function writeStdinBuffer(stream, buffer, { getError, exitListeners } = {}
     if (!ok) {
         await new Promise((resolve, reject) => {
             let settled = false;
+            let drainTimer = null;
             const cleanup = () => {
+                if (drainTimer) {
+                    clearTimeout(drainTimer);
+                    drainTimer = null;
+                }
                 stream.removeListener('drain', onDrain);
                 stream.removeListener('error', onError);
                 stream.removeListener('close', onClose);
@@ -1502,6 +1591,14 @@ async function writeStdinBuffer(stream, buffer, { getError, exitListeners } = {}
                 const cause = typeof getError === 'function' ? getError() : null;
                 reject(cause || new Error(`ffmpeg exited prematurely (code=${res?.code}, signal=${res?.signal})`));
             };
+            if (Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
+                drainTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(new Error(`ffmpeg stdin drain timed out after ${drainTimeoutMs}ms`));
+                }, drainTimeoutMs);
+            }
             stream.once('drain', onDrain);
             stream.once('error', onError);
             stream.once('close', onClose);
@@ -1536,8 +1633,12 @@ function appendBoundedStderr(chunks, chunk, state) {
     }
 }
 
+function findWebglFatalError(pageErrors, consoleErrors) {
+    return [...pageErrors, ...consoleErrors].find((msg) => WEBGL_CONTEXT_ERROR_RE.test(msg)) || null;
+}
+
 function assertNoWebglFatalError(pageErrors, consoleErrors) {
-    const webglError = [...pageErrors, ...consoleErrors].find((msg) => WEBGL_CONTEXT_ERROR_RE.test(msg));
+    const webglError = findWebglFatalError(pageErrors, consoleErrors);
     if (webglError) {
         throw new Error(`WebGL context creation failed: ${webglError}`);
     }
@@ -1614,6 +1715,12 @@ export async function recordPageVideo(url, outputPath, options = {}) {
     const waitUntil = options.waitUntil || 'load';
     const gotoTimeout = Number.isFinite(options.timeout) && options.timeout >= 0 ? options.timeout : 30000;
     const screenshotRetries = Number.isFinite(options.screenshotRetries) ? options.screenshotRetries : 3;
+    const drainTimeoutMs = Number.isFinite(options.drainTimeoutMs) && options.drainTimeoutMs > 0
+        ? options.drainTimeoutMs
+        : DEFAULT_FF_DRAIN_TIMEOUT_MS;
+    const closeTimeoutMs = Number.isFinite(options.closeTimeoutMs) && options.closeTimeoutMs > 0
+        ? options.closeTimeoutMs
+        : DEFAULT_FF_CLOSE_TIMEOUT_MS;
     const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
     const angleBackendOpt = typeof options.angleBackend === 'string' && options.angleBackend.trim()
         ? options.angleBackend.trim()
@@ -1663,8 +1770,11 @@ export async function recordPageVideo(url, outputPath, options = {}) {
 
         let page = null;
         let ff = null;
+        let ffSpawned = false;
         let ffClosed = false;
         let ffError = null;
+        let ffSpawnFailed = false;
+        let ffFramesWritten = 0;
         let exitPromise = null;
         let ffSucceeded = false;
         const stderrChunks = [];
@@ -1716,7 +1826,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
 
             assertNoWebglFatalError(pageErrors, consoleErrors);
             await page.evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready.then(() => true) : true));
-            const settleFrames = Math.max(0, Math.round(settleSeconds * 20));
+            const settleFrames = Math.max(0, Math.round(settleSeconds * fps));
             for (let i = 0; i < settleFrames; i++) {
                 await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), dtMs, null);
                 await delayMs(15);
@@ -1759,6 +1869,7 @@ export async function recordPageVideo(url, outputPath, options = {}) {
             ];
 
             ff = spawnFn(ffmpegBin, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
+            ffSpawned = Boolean(ff);
             if (ff.stdin && typeof ff.stdin.on === 'function') {
                 ff.stdin.on('error', (err) => {
                     if (!ffError) ffError = err;
@@ -1786,6 +1897,10 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                 }
                 ff.once('error', (err) => {
                     if (!ffError) ffError = err;
+                    // ENOENT/EACCES may emit after frame 0 is buffered in stdin; the encoder never executed.
+                    if (err?.code === 'ENOENT' || err?.code === 'EACCES') {
+                        ffSpawnFailed = true;
+                    }
                     ffClosed = true;
                     const st = { code: null, signal: null };
                     notifyExit(st);
@@ -1801,6 +1916,24 @@ export async function recordPageVideo(url, outputPath, options = {}) {
 
             for (let n = 0; n < totalFrames; n++) {
                 if (ffError) throw ffError;
+                const preFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+                if (preFrameWebglErr) {
+                    return {
+                        ok: false,
+                        url,
+                        outputPath: resolvedOut,
+                        error: `WebGL fatal error during capture: ${preFrameWebglErr}`,
+                        frames: ffFramesWritten,
+                        durationSeconds: ffFramesWritten / fps,
+                        fps,
+                        width: encodedWidth,
+                        height: encodedHeight,
+                        angleBackend: usedBackend,
+                        consoleErrors,
+                        pageErrors,
+                        unseekableVideos: Array.isArray(unseekableVideos) ? unseekableVideos : []
+                    };
+                }
                 const t = n / fps;
                 const pt = interpolatePointerAt(pointer, t, width, height);
                 if (pt && page.mouse && typeof page.mouse.move === 'function') {
@@ -1809,14 +1942,43 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                 const y = interpolateScrollAt(keys, t);
                 await page.evaluate((stepDt, stepY) => window.__step(stepDt, stepY), n === 0 ? 0 : dtMs, y);
                 const png = await captureFrameBuffer(page, screenshotRetries);
-                await writeStdinBuffer(ff.stdin, png, { getError: () => ffError, exitListeners });
+                const postFrameWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+                if (postFrameWebglErr) {
+                    return {
+                        ok: false,
+                        url,
+                        outputPath: resolvedOut,
+                        error: `WebGL fatal error during capture: ${postFrameWebglErr}`,
+                        frames: ffFramesWritten,
+                        durationSeconds: ffFramesWritten / fps,
+                        fps,
+                        width: encodedWidth,
+                        height: encodedHeight,
+                        angleBackend: usedBackend,
+                        consoleErrors,
+                        pageErrors,
+                        unseekableVideos: Array.isArray(unseekableVideos) ? unseekableVideos : []
+                    };
+                }
+                await writeStdinBuffer(ff.stdin, png, { getError: () => ffError, exitListeners, drainTimeoutMs });
+                ffFramesWritten += 1;
             }
 
             if (ffError) throw ffError;
             if (ff.stdin && !ff.stdin.destroyed && !ff.stdin.writableEnded) {
                 ff.stdin.end();
             }
-            const exitStatus = await exitPromise;
+            let closeTimer = null;
+            const exitStatus = await Promise.race([
+                exitPromise,
+                new Promise((_, reject) => {
+                    closeTimer = setTimeout(() => {
+                        reject(new Error(`ffmpeg did not exit within ${closeTimeoutMs}ms after stdin end`));
+                    }, closeTimeoutMs);
+                })
+            ]).finally(() => {
+                if (closeTimer) clearTimeout(closeTimer);
+            });
             if (ffError) throw ffError;
             if (exitStatus.signal || exitStatus.code !== 0) {
                 const errText = Buffer.concat(stderrChunks).toString('utf8').trim();
@@ -1824,6 +1986,25 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     ? `signal ${exitStatus.signal}`
                     : `code ${exitStatus.code}`;
                 throw new Error(`ffmpeg exited with ${reason}${errText ? `: ${errText}` : ''}`);
+            }
+
+            const finalWebglErr = findWebglFatalError(pageErrors, consoleErrors);
+            if (finalWebglErr) {
+                return {
+                    ok: false,
+                    url,
+                    outputPath: resolvedOut,
+                    error: `WebGL fatal error during capture: ${finalWebglErr}`,
+                    frames: ffFramesWritten,
+                    durationSeconds: ffFramesWritten / fps,
+                    fps,
+                    width: encodedWidth,
+                    height: encodedHeight,
+                    angleBackend: usedBackend,
+                    consoleErrors,
+                    pageErrors,
+                    unseekableVideos: Array.isArray(unseekableVideos) ? unseekableVideos : []
+                };
             }
 
             ffSucceeded = true;
@@ -1870,7 +2051,8 @@ export async function recordPageVideo(url, outputPath, options = {}) {
                     });
                 }
             }
-            if (!ffSucceeded) {
+            // Only remove outputPath if ffmpeg actually spawned and failed (preserve pre-existing files on pre-spawn/ENOENT errors).
+            if (!ffSucceeded && ffSpawned && !ffSpawnFailed) {
                 try {
                     if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
                 } catch {

@@ -231,6 +231,31 @@ export const THREE_CHAIR_BANDIT_TIERS = Object.freeze([
  * @param {unknown} tierId - Candidate tier ID
  * @returns {string}
  */
+function isClassificationOnlyModel(modelName) {
+    if (typeof modelName !== 'string') return false;
+    const normalized = modelName.trim().toLowerCase();
+    return /(?:^|[/:])vllm-d3(?:[:\-/]|$)/.test(normalized);
+}
+
+function isEmptyCompletionResponse(out) {
+    if (!out || typeof out !== 'object') return false;
+    if (!Object.hasOwn(out, 'choices') || !Array.isArray(out.choices)) return false;
+    if (out.choices.length === 0) return true;
+    const first = out.choices[0];
+    if (!first || typeof first !== 'object') return true;
+    const msg = first.message;
+    const content = msg?.content ?? first.text ?? '';
+    const hasText =
+        (typeof content === 'string' && content.trim().length > 0) ||
+        (Array.isArray(content) && content.some((part) => {
+            if (typeof part === 'string') return part.trim().length > 0;
+            return typeof part?.text === 'string' && part.text.trim().length > 0;
+        }));
+    const toolCalls = msg?.tool_calls ?? first.tool_calls;
+    const hasToolCalls = Array.isArray(toolCalls) && toolCalls.length > 0;
+    return !hasText && !hasToolCalls;
+}
+
 function normalizeTierKey(tierId) {
     if (tierId === null || tierId === undefined) return '';
     if (typeof tierId !== 'string' && typeof tierId !== 'number') return '';
@@ -269,6 +294,7 @@ export function createTierCircuitBreaker(options = {}) {
 
     const clock = typeof nowFn === 'function' ? nowFn : Date.now;
     const states = new Map();
+    let nextGeneration = 0;
 
     const ensureCapacityForKey = (key) => {
         if (states.has(key)) return;
@@ -281,7 +307,13 @@ export function createTierCircuitBreaker(options = {}) {
                 }
             }
             if (victimKey === undefined) {
-                victimKey = states.keys().next().value;
+                // Never evict tiers with active in-flight half-open probes
+                for (const [existingKey, existingVal] of states.entries()) {
+                    if (!existingVal.halfOpenInFlight) {
+                        victimKey = existingKey;
+                        break;
+                    }
+                }
             }
             if (victimKey !== undefined) {
                 states.delete(victimKey);
@@ -374,7 +406,12 @@ export function createTierCircuitBreaker(options = {}) {
 
         const entry = states.get(key);
         if (!entry || entry.state === 'CLOSED') {
-            return { allowed: true, state: 'CLOSED', probe: false };
+            return {
+                allowed: true,
+                state: 'CLOSED',
+                probe: false,
+                generation: entry ? entry.generation : 0,
+            };
         }
 
         if (entry.state === 'OPEN') {
@@ -392,7 +429,8 @@ export function createTierCircuitBreaker(options = {}) {
             }
             entry.state = 'HALF_OPEN';
             entry.halfOpenInFlight = true;
-            return { allowed: true, state: 'HALF_OPEN', probe: true };
+            entry.generation = ++nextGeneration;
+            return { allowed: true, state: 'HALF_OPEN', probe: true, generation: entry.generation };
         }
 
         if (entry.state === 'HALF_OPEN') {
@@ -405,15 +443,26 @@ export function createTierCircuitBreaker(options = {}) {
                 };
             }
             entry.halfOpenInFlight = true;
-            return { allowed: true, state: 'HALF_OPEN', probe: true };
+            entry.generation = ++nextGeneration;
+            return { allowed: true, state: 'HALF_OPEN', probe: true, generation: entry.generation };
         }
 
-        return { allowed: true, state: 'CLOSED', probe: false };
+        return { allowed: true, state: 'CLOSED', probe: false, generation: entry.generation ?? 0 };
     };
 
-    const recordSuccess = (tierId) => {
+    const recordSuccess = (tierId, expectedGeneration = undefined) => {
         const key = normalizeTierKey(tierId);
         if (!key) return getState('');
+        const existing = states.get(key);
+        if (expectedGeneration !== undefined) {
+            if (existing && existing.generation !== expectedGeneration) {
+                // Stale success from an older circuit generation must not close a newer OPEN/HALF_OPEN state
+                return getState(key);
+            }
+            if (!existing && expectedGeneration !== 0) {
+                return getState(key);
+            }
+        }
         ensureCapacityForKey(key);
         states.set(key, {
             state: 'CLOSED',
@@ -421,33 +470,43 @@ export function createTierCircuitBreaker(options = {}) {
             openedAt: null,
             lastError: null,
             halfOpenInFlight: false,
+            generation: ++nextGeneration,
         });
         return getState(key);
     };
 
-    const recordFailure = (tierId, reason = '') => {
+    const recordFailure = (tierId, reason = '', expectedGeneration = undefined) => {
         const key = normalizeTierKey(tierId);
         if (!key) return getState('');
+        const existing = states.get(key);
+        if (expectedGeneration !== undefined && existing && existing.generation !== expectedGeneration) {
+            // Ignore stale failures against a newer OPEN or HALF_OPEN probe generation
+            if (existing.state === 'HALF_OPEN' || existing.state === 'OPEN') {
+                return getState(key);
+            }
+        }
         ensureCapacityForKey(key);
 
-        const existing = states.get(key) || {
+        const base = existing || {
             state: 'CLOSED',
             failures: 0,
             openedAt: null,
             lastError: null,
             halfOpenInFlight: false,
+            generation: 0,
         };
 
-        const nextFailures = existing.failures + 1;
+        const nextFailures = base.failures + 1;
         const normalizedReason = String(reason || 'tier_failure');
 
-        if (existing.state === 'HALF_OPEN' || nextFailures >= safeThreshold) {
+        if (base.state === 'HALF_OPEN' || nextFailures >= safeThreshold) {
             states.set(key, {
                 state: 'OPEN',
                 failures: nextFailures,
                 openedAt: clock(),
                 lastError: normalizedReason,
                 halfOpenInFlight: false,
+                generation: ++nextGeneration,
             });
         } else {
             states.set(key, {
@@ -456,17 +515,21 @@ export function createTierCircuitBreaker(options = {}) {
                 openedAt: null,
                 lastError: normalizedReason,
                 halfOpenInFlight: false,
+                generation: base.generation,
             });
         }
 
         return getState(key);
     };
 
-    const releaseProbe = (tierId) => {
+    const releaseProbe = (tierId, expectedGeneration = undefined) => {
         const key = normalizeTierKey(tierId);
         if (!key) return false;
         const entry = states.get(key);
         if (!entry || !entry.halfOpenInFlight) return false;
+        if (expectedGeneration !== undefined && entry.generation !== expectedGeneration) {
+            return false;
+        }
         entry.halfOpenInFlight = false;
         return true;
     };
@@ -602,11 +665,21 @@ export function selectCascadeTier(options = {}) {
                     ? safeEnv.GEMINI_MODEL.trim()
                     : '';
 
+            const resolvedModel = String(
+                overrideGeminiModel || overrideChairModel || tier.model || tier.defaultModel || ''
+            ).trim();
+            const wantsChat = Array.isArray(tier.capabilities)
+                ? tier.capabilities.includes('chat')
+                : true;
+            if (wantsChat && isClassificationOnlyModel(resolvedModel)) {
+                continue;
+            }
+
             eligible.push(
                 Object.freeze({
                     ...tier,
                     endpointUrl,
-                    model: overrideGeminiModel || overrideChairModel || tier.model || tier.defaultModel,
+                    model: resolvedModel,
                 })
             );
         }
@@ -974,6 +1047,7 @@ export async function executeWithCascadeFallback(
         }
 
         let acquiredProbe = false;
+        let acquiredGeneration;
         if (breaker && typeof breaker.canAttempt === 'function') {
             const gate = breaker.canAttempt(tierId);
             if (!gate || !gate.allowed) {
@@ -987,6 +1061,7 @@ export async function executeWithCascadeFallback(
                 continue;
             }
             acquiredProbe = Boolean(gate.probe);
+            acquiredGeneration = gate.generation;
         }
 
         const attemptController = new AbortController();
@@ -1002,7 +1077,7 @@ export async function executeWithCascadeFallback(
 
         if (signal && typeof signal.addEventListener === 'function') {
             if (signal.aborted) {
-                if (acquiredProbe) breaker?.releaseProbe?.(tierId);
+                if (acquiredProbe) breaker?.releaseProbe?.(tierId, acquiredGeneration);
                 return errorEnvelope(
                     'CASCADE_ABORTED',
                     'Cascade execution aborted by caller',
@@ -1049,7 +1124,7 @@ export async function executeWithCascadeFallback(
             const durationMs = Math.max(0, Math.round((monotonicNowMs() - startMs) * 100) / 100);
 
             if (signal?.aborted || externalAborted) {
-                if (acquiredProbe) breaker?.releaseProbe?.(tierId);
+                if (acquiredProbe) breaker?.releaseProbe?.(tierId, acquiredGeneration);
                 return errorEnvelope(
                     'CASCADE_ABORTED',
                     'Cascade execution aborted by caller',
@@ -1065,7 +1140,7 @@ export async function executeWithCascadeFallback(
                         out.error?.code ||
                         'Tier returned error envelope'
                 );
-                breaker?.recordFailure?.(tierId, failureReason);
+                breaker?.recordFailure?.(tierId, failureReason, acquiredGeneration);
                 attempts.push({
                     tierId,
                     ok: false,
@@ -1076,7 +1151,20 @@ export async function executeWithCascadeFallback(
                 continue;
             }
 
-            breaker?.recordSuccess?.(tierId);
+            if (isEmptyCompletionResponse(out)) {
+                const failureReason = 'Tier returned empty completion response (no usable text or tool_calls)';
+                breaker?.recordFailure?.(tierId, failureReason, acquiredGeneration);
+                attempts.push({
+                    tierId,
+                    ok: false,
+                    durationMs,
+                    timedOut: Boolean(timedOut),
+                    error: failureReason,
+                });
+                continue;
+            }
+
+            breaker?.recordSuccess?.(tierId, acquiredGeneration);
             attempts.push({
                 tierId,
                 ok: true,
@@ -1094,7 +1182,7 @@ export async function executeWithCascadeFallback(
             const durationMs = Math.max(0, Math.round((monotonicNowMs() - startMs) * 100) / 100);
 
             if (signal?.aborted || externalAborted) {
-                if (acquiredProbe) breaker?.releaseProbe?.(tierId);
+                if (acquiredProbe) breaker?.releaseProbe?.(tierId, acquiredGeneration);
                 return errorEnvelope(
                     'CASCADE_ABORTED',
                     'Cascade execution aborted by caller',
@@ -1107,7 +1195,7 @@ export async function executeWithCascadeFallback(
                 ? `Tier ${tierId} timed out after ${safeAttemptTimeoutMs}ms`
                 : String(err?.message || err || 'Tier execution failed');
 
-            breaker?.recordFailure?.(tierId, failureReason);
+            breaker?.recordFailure?.(tierId, failureReason, acquiredGeneration);
             attempts.push({
                 tierId,
                 ok: false,

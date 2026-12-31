@@ -198,6 +198,16 @@ export async function callGeminiMediaJson(prompt, base64Data, mimeType = 'image/
         ...config,
         returnFullResponse: false
     });
+    if (typeof text === 'string') {
+        const trimmed = text.trim();
+        if (trimmed) {
+            try {
+                return JSON.parse(trimmed);
+            } catch {
+                // Fall back to markdown fence / partial JSON extraction
+            }
+        }
+    }
     return parseAIJson(text, { allowPartial: true });
 }
 

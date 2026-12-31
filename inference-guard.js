@@ -139,24 +139,37 @@ export function endsInLoop(text, options = {}) {
     if (length < minSpan || length <= probeChars) return false;
 
     const probe = text.slice(length - probeChars);
-    // The nearest earlier copy of the tail gives the repeat's period.
-    const previous = text.lastIndexOf(probe, length - probeChars - 1);
-    if (previous < 0) return false;
+    const minPrevious = Math.max(0, length - probeChars - maxUnit);
+    const maxCandidates = Math.min(maxUnit, 1024);
+    let searchEnd = length - probeChars - 1;
+    let checked = 0;
 
-    const period = length - probeChars - previous;
-    if (period <= 0) return false;
-    const unit = period < minUnit ? period * Math.ceil(minUnit / period) : period;
-    if (unit > maxUnit) return false;
+    // Evaluate bounded candidate periods so internal whitespace/repeat runs do not mask the outer period.
+    while (searchEnd >= minPrevious && checked < maxCandidates) {
+        const previous = text.lastIndexOf(probe, searchEnd);
+        if (previous < minPrevious) return false;
+        checked += 1;
 
-    const span = Math.max(unit * minRepeats, minSpan);
-    if (span > length) return false;
+        const period = length - probeChars - previous;
+        searchEnd = previous - 1;
+        if (period <= 0) continue;
 
-    for (let index = length - span + unit; index < length; index++) {
-        if (text.charCodeAt(index) !== text.charCodeAt(index - unit)) {
-            return false;
+        const unit = period < minUnit ? period * Math.ceil(minUnit / period) : period;
+        if (unit > maxUnit) return false;
+
+        const span = Math.max(unit * minRepeats, minSpan);
+        if (span > length) continue;
+
+        let matched = true;
+        for (let index = length - span + unit; index < length; index++) {
+            if (text.charCodeAt(index) !== text.charCodeAt(index - unit)) {
+                matched = false;
+                break;
+            }
         }
+        if (matched) return true;
     }
-    return true;
+    return false;
 }
 
 /**

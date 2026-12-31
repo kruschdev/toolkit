@@ -206,6 +206,19 @@ export function createKvCacheManager(options = {}) {
     let totalHandoffs = 0;
     let cumulativeTtftMsSaved = 0;
 
+    function setWithLru(agentId, entry) {
+        if (cacheRegistry.has(agentId)) {
+            cacheRegistry.delete(agentId);
+        }
+        cacheRegistry.set(agentId, entry);
+
+        // LRU eviction if max exceeded
+        while (cacheRegistry.size > maxCacheEntries) {
+            const oldestKey = cacheRegistry.keys().next().value;
+            cacheRegistry.delete(oldestKey);
+        }
+    }
+
     return {
         getNode: () => node,
         getStorageDir: () => storageDir,
@@ -246,13 +259,7 @@ export function createKvCacheManager(options = {}) {
                 reloadCount: 0
             };
 
-            cacheRegistry.set(agentId, cacheEntry);
-
-            // LRU-style eviction if max exceeded
-            if (cacheRegistry.size > maxCacheEntries) {
-                const oldestKey = cacheRegistry.keys().next().value;
-                cacheRegistry.delete(oldestKey);
-            }
+            setWithLru(agentId, cacheEntry);
 
             return cacheEntry;
         },
@@ -272,6 +279,10 @@ export function createKvCacheManager(options = {}) {
                     error: `No persistent KV cache registered for agent [${agentId}].`
                 };
             }
+
+            // Refresh LRU recency on successful load
+            cacheRegistry.delete(agentId);
+            cacheRegistry.set(agentId, entry);
 
             totalReloads++;
             entry.lastReloadedAt = Date.now();
@@ -307,7 +318,12 @@ export function createKvCacheManager(options = {}) {
             }
 
             totalHandoffs++;
-            const sharedTokens = Math.min(prefixTokens || source.contextTokens, source.contextTokens);
+            const requestedTokens = prefixTokens ?? source.contextTokens;
+            const numericRequested = Number(requestedTokens);
+            const sharedTokens = Math.max(
+                0,
+                Math.min(Number.isFinite(numericRequested) ? numericRequested : source.contextTokens, source.contextTokens)
+            );
             const targetMetrics = calculateKvCacheMetrics(sharedTokens);
 
             const targetEntry = {
@@ -323,7 +339,7 @@ export function createKvCacheManager(options = {}) {
                 reloadCount: 1
             };
 
-            cacheRegistry.set(targetAgentId, targetEntry);
+            setWithLru(targetAgentId, targetEntry);
 
             return {
                 success: true,

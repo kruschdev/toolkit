@@ -392,18 +392,43 @@ export function generateDeterministicVector(text, dim = DEFAULT_EMBED_DIMS) {
     return l2Normalize(accumulator);
 }
 
+function isHighSurrogate(code) {
+    return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+    return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function adjustEndForSurrogates(text, end, start) {
+    if (end <= start || end >= text.length) return end;
+    if (isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) {
+        return end - 1 > start ? end - 1 : end;
+    }
+    return end;
+}
+
+function adjustStartForSurrogates(text, start) {
+    if (start <= 0 || start >= text.length) return start;
+    if (isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) {
+        return start + 1;
+    }
+    return start;
+}
+
 function findChunkEnd(text, start, maxChars) {
     const hardEnd = Math.min(start + maxChars, text.length);
     if (hardEnd >= text.length) return text.length;
 
+    const searchFrom = hardEnd - 1;
     const minBreak = start + Math.floor(maxChars * 0.8);
-    const newlineIdx = text.lastIndexOf('\n', hardEnd);
+    const newlineIdx = text.lastIndexOf('\n', searchFrom);
     if (newlineIdx >= minBreak) return newlineIdx + 1;
 
-    const spaceIdx = text.lastIndexOf(' ', hardEnd);
+    const spaceIdx = text.lastIndexOf(' ', searchFrom);
     if (spaceIdx >= minBreak) return spaceIdx + 1;
 
-    return hardEnd;
+    return adjustEndForSurrogates(text, hardEnd, start);
 }
 
 /**
@@ -441,11 +466,17 @@ export function chunkTextForEmbedding(text, options = {}) {
             chunks.push(slice);
         }
         if (end >= text.length) break;
-        start = Math.max(start + 1, end - overlapChars);
+        let nextStart = Math.max(start + 1, end - overlapChars);
+        nextStart = adjustStartForSurrogates(text, nextStart);
+        if (nextStart >= end) {
+            nextStart = end;
+        }
+        start = nextStart;
     }
 
     if (chunks.length === maxChunks && start < text.length) {
-        const tailSlice = text.slice(Math.max(0, text.length - maxChars));
+        const tailStart = adjustStartForSurrogates(text, Math.max(0, text.length - maxChars));
+        const tailSlice = text.slice(tailStart);
         if (tailSlice.trim().length > 0) {
             chunks[maxChunks - 1] = tailSlice;
         }
@@ -657,16 +688,47 @@ function resolveBatchSettings(options = {}) {
  * @param {object} [options={}]
  * @returns {Promise<number[][]>}
  */
-export async function embedBatch(texts, options = {}) {
-    if (!Array.isArray(texts) || texts.length === 0) return [];
+const GEMINI_EMBED_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta';
+
+function buildEmbeddingCacheKey({ dimensions, provider, model, endpoint, mode, domain, instruction, prefixDocuments, text }) {
+    return JSON.stringify([
+        dimensions,
+        provider,
+        String(model || '').trim().toLowerCase(),
+        String(endpoint || '').trim(),
+        mode,
+        domain,
+        instruction ?? null,
+        Boolean(prefixDocuments),
+        text
+    ]);
+}
+
+async function embedBatchWithMeta(texts, options = {}) {
+    if (!Array.isArray(texts) || texts.length === 0) {
+        return { vectors: [], meta: null };
+    }
 
     const cfg = resolveBatchSettings(options);
     if (cfg.isMock) {
-        return texts.map((text) => {
+        const vectors = texts.map((text) => {
             const vec = generateDeterministicVector(String(text ?? ''), cfg.dimensions);
             validateVectorDimension(vec, cfg.dimensions, 'MockEmbed');
             return vec;
         });
+        return {
+            vectors,
+            meta: {
+                dimensions: cfg.dimensions,
+                provider: 'mock',
+                model: cfg.model,
+                endpoint: 'mock',
+                mode: cfg.mode,
+                domain: cfg.domain,
+                instruction: cfg.instruction,
+                prefixDocuments: cfg.prefixDocuments
+            }
+        };
     }
 
     if (cfg.isGeminiProvider) {
@@ -685,7 +747,19 @@ export async function embedBatch(texts, options = {}) {
                     );
                     geminiVectors.push(...finalizeVectors(raw, cfg.dimensions, 'GeminiEmbed'));
                 }
-                return geminiVectors;
+                return {
+                    vectors: geminiVectors,
+                    meta: {
+                        dimensions: cfg.dimensions,
+                        provider: 'gemini',
+                        model: cfg.model,
+                        endpoint: GEMINI_EMBED_ENDPOINT,
+                        mode: cfg.mode,
+                        domain: cfg.domain,
+                        instruction: cfg.instruction,
+                        prefixDocuments: cfg.prefixDocuments
+                    }
+                };
             } catch (err) {
                 if (!cfg.allowProviderFallback) throw err;
                 console.warn(`⚠️ Gemini embedding failed (${err.message}); allowProviderFallback=true -> Ollama.`);
@@ -715,7 +789,24 @@ export async function embedBatch(texts, options = {}) {
         );
         results.push(...finalizeVectors(raw, cfg.dimensions, 'OllamaEmbed'));
     }
-    return results;
+    return {
+        vectors: results,
+        meta: {
+            dimensions: cfg.dimensions,
+            provider: 'ollama',
+            model: ollamaModel,
+            endpoint: baseUrl,
+            mode: cfg.mode,
+            domain: cfg.domain,
+            instruction: cfg.instruction,
+            prefixDocuments: cfg.prefixDocuments
+        }
+    };
+}
+
+export async function embedBatch(texts, options = {}) {
+    const { vectors } = await embedBatchWithMeta(texts, options);
+    return vectors;
 }
 
 /**
@@ -730,15 +821,33 @@ export async function embed(text, options = {}) {
 
     const cfg = resolveBatchSettings(options);
     const providerTag = cfg.isMock ? 'mock' : (cfg.isGeminiProvider ? 'gemini' : 'ollama');
-    const domainTag = cfg.instruction ? `${cfg.domain}#${cfg.instruction}` : cfg.domain;
-    const cacheKey = `${cfg.dimensions}:${providerTag}:${String(cfg.model).trim()}:${cfg.mode}:${domainTag}:${text}`;
+    const requestedEndpoint = cfg.isMock
+        ? 'mock'
+        : (cfg.isGeminiProvider ? GEMINI_EMBED_ENDPOINT : normalizeOllamaBaseUrl(options.host));
+    const cacheKey = buildEmbeddingCacheKey({
+        dimensions: cfg.dimensions,
+        provider: providerTag,
+        model: cfg.model,
+        endpoint: requestedEndpoint,
+        mode: cfg.mode,
+        domain: cfg.domain,
+        instruction: cfg.instruction,
+        prefixDocuments: cfg.prefixDocuments,
+        text
+    });
 
     const cached = getCachedVector(cacheKey);
     if (cached) return cached;
 
-    const [vector] = await embedBatch([text], options);
+    const { vectors, meta } = await embedBatchWithMeta([text], options);
+    const vector = vectors[0];
     if (!vector) return null;
-    setCachedVector(cacheKey, vector);
+
+    // Cache under the ACTUAL resolved provider/model/endpoint identity so fallback vectors never poison requested provider keys
+    const actualKey = meta
+        ? buildEmbeddingCacheKey({ ...meta, text })
+        : cacheKey;
+    setCachedVector(actualKey, vector);
     return [...vector];
 }
 
