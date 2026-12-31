@@ -92,8 +92,10 @@ function isSensitiveHostDirectory(absPath) {
 
 const BLAST_REGEX_PREFIX_KEYWORDS = new Set([
     'return', 'throw', 'case', 'typeof', 'void', 'delete',
-    'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do'
+    'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do', 'default'
 ]);
+
+const BLAST_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 function isJsLineTerminator(ch) {
     return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
@@ -131,10 +133,22 @@ function tryScanBlastJsRegex(source, startIdx) {
     return -1;
 }
 
-function canStartBlastRegex(prevSigChar, prevWord) {
+function canStartBlastRegex(
+    prevSigChar,
+    prevWord,
+    prevWordWasProp = false,
+    lastWasUpdateOp = false,
+    lastCloseWasControlParen = false
+) {
+    if (lastWasUpdateOp) return false;
     if (prevSigChar === '') return true;
+    if (prevSigChar === ')') return lastCloseWasControlParen;
     if ('(,[=:{;!&|?+-*~^%>'.includes(prevSigChar)) return true;
-    if (/[A-Za-z_$]/.test(prevSigChar) && BLAST_REGEX_PREFIX_KEYWORDS.has(prevWord)) {
+    if (
+        /[A-Za-z_$]/.test(prevSigChar) &&
+        !prevWordWasProp &&
+        BLAST_REGEX_PREFIX_KEYWORDS.has(prevWord)
+    ) {
         return true;
     }
     return false;
@@ -152,23 +166,50 @@ function stripCommentsPreservingStrings(source) {
     let i = 0;
     const len = source.length;
     const templateBraceStack = [];
+    const parenControlStack = [];
     let prevSigChar = '';
     let wordBuf = '';
+    let prevWordBuf = '';
     let wordEnded = false;
+    let pendingPropAccess = false;
+    let prevWordWasProp = false;
+    let lastWasUpdateOp = false;
+    let lastCloseWasControlParen = false;
 
     const noteChar = (c) => {
         if (/[A-Za-z0-9_$]/.test(c)) {
-            if (wordEnded) {
+            if (wordEnded || !wordBuf) {
+                if (wordBuf) prevWordBuf = wordBuf;
                 wordBuf = '';
                 wordEnded = false;
+                prevWordWasProp = pendingPropAccess;
+                pendingPropAccess = false;
             }
             wordBuf += c;
             prevSigChar = c;
+            lastWasUpdateOp = false;
+            lastCloseWasControlParen = false;
         } else if (/\s/.test(c)) {
             wordEnded = true;
         } else {
-            wordBuf = '';
+            if (wordBuf) {
+                prevWordBuf = wordBuf;
+                wordBuf = '';
+            }
             wordEnded = false;
+            if (c === '(') {
+                const isControl =
+                    !prevWordWasProp &&
+                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) || prevWordBuf === 'await');
+                parenControlStack.push(isControl);
+                lastCloseWasControlParen = false;
+            } else if (c === ')') {
+                lastCloseWasControlParen = parenControlStack.length > 0 ? parenControlStack.pop() : false;
+            } else {
+                lastCloseWasControlParen = false;
+            }
+            pendingPropAccess = c === '.';
+            lastWasUpdateOp = false;
             prevSigChar = c;
         }
     };
@@ -189,6 +230,9 @@ function stripCommentsPreservingStrings(source) {
                 prevSigChar = '{';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 return;
             }
             i += 1;
@@ -196,6 +240,9 @@ function stripCommentsPreservingStrings(source) {
                 prevSigChar = '`';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 return;
             }
         }
@@ -222,6 +269,9 @@ function stripCommentsPreservingStrings(source) {
             prevSigChar = quote;
             wordBuf = '';
             wordEnded = false;
+            pendingPropAccess = false;
+            lastWasUpdateOp = false;
+            lastCloseWasControlParen = false;
             continue;
         }
         if (ch === '`') {
@@ -252,7 +302,24 @@ function stripCommentsPreservingStrings(source) {
             wordEnded = true;
             continue;
         }
-        if (ch === '/' && canStartBlastRegex(prevSigChar, wordBuf)) {
+        if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+            out += ch + next;
+            i += 2;
+            if (wordBuf) {
+                prevWordBuf = wordBuf;
+                wordBuf = '';
+            }
+            wordEnded = false;
+            pendingPropAccess = false;
+            lastWasUpdateOp = true;
+            lastCloseWasControlParen = false;
+            prevSigChar = ch;
+            continue;
+        }
+        if (
+            ch === '/' &&
+            canStartBlastRegex(prevSigChar, wordBuf, prevWordWasProp, lastWasUpdateOp, lastCloseWasControlParen)
+        ) {
             const regexEnd = tryScanBlastJsRegex(source, i);
             if (regexEnd > i) {
                 out += source.slice(i, regexEnd);
@@ -260,6 +327,9 @@ function stripCommentsPreservingStrings(source) {
                 prevSigChar = '/';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 continue;
             }
         }
@@ -271,6 +341,9 @@ function stripCommentsPreservingStrings(source) {
                 prevSigChar = '{';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 continue;
             }
             if (ch === '}') {
@@ -281,6 +354,9 @@ function stripCommentsPreservingStrings(source) {
                     prevSigChar = '}';
                     wordBuf = '';
                     wordEnded = false;
+                    pendingPropAccess = false;
+                    lastWasUpdateOp = false;
+                    lastCloseWasControlParen = false;
                     continue;
                 }
                 templateBraceStack.pop();
@@ -309,23 +385,50 @@ function maskStringAndTemplateBodies(source) {
     let i = 0;
     const len = source.length;
     const templateBraceStack = [];
+    const parenControlStack = [];
     let prevSigChar = '';
     let wordBuf = '';
+    let prevWordBuf = '';
     let wordEnded = false;
+    let pendingPropAccess = false;
+    let prevWordWasProp = false;
+    let lastWasUpdateOp = false;
+    let lastCloseWasControlParen = false;
 
     const noteChar = (c) => {
         if (/[A-Za-z0-9_$]/.test(c)) {
-            if (wordEnded) {
+            if (wordEnded || !wordBuf) {
+                if (wordBuf) prevWordBuf = wordBuf;
                 wordBuf = '';
                 wordEnded = false;
+                prevWordWasProp = pendingPropAccess;
+                pendingPropAccess = false;
             }
             wordBuf += c;
             prevSigChar = c;
+            lastWasUpdateOp = false;
+            lastCloseWasControlParen = false;
         } else if (/\s/.test(c)) {
             wordEnded = true;
         } else {
-            wordBuf = '';
+            if (wordBuf) {
+                prevWordBuf = wordBuf;
+                wordBuf = '';
+            }
             wordEnded = false;
+            if (c === '(') {
+                const isControl =
+                    !prevWordWasProp &&
+                    (BLAST_CONTROL_PAREN_KEYWORDS.has(prevWordBuf) || prevWordBuf === 'await');
+                parenControlStack.push(isControl);
+                lastCloseWasControlParen = false;
+            } else if (c === ')') {
+                lastCloseWasControlParen = parenControlStack.length > 0 ? parenControlStack.pop() : false;
+            } else {
+                lastCloseWasControlParen = false;
+            }
+            pendingPropAccess = c === '.';
+            lastWasUpdateOp = false;
             prevSigChar = c;
         }
     };
@@ -346,6 +449,9 @@ function maskStringAndTemplateBodies(source) {
                 prevSigChar = '{';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 return;
             }
             if (c === '`') {
@@ -354,6 +460,9 @@ function maskStringAndTemplateBodies(source) {
                 prevSigChar = '`';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 return;
             }
             out += isJsLineTerminator(c) ? c : ' ';
@@ -363,6 +472,7 @@ function maskStringAndTemplateBodies(source) {
 
     while (i < len) {
         const ch = source[i];
+        const next = source[i + 1];
         if (ch === "'" || ch === '"') {
             const quote = ch;
             out += ch;
@@ -386,6 +496,9 @@ function maskStringAndTemplateBodies(source) {
             prevSigChar = quote;
             wordBuf = '';
             wordEnded = false;
+            pendingPropAccess = false;
+            lastWasUpdateOp = false;
+            lastCloseWasControlParen = false;
             continue;
         }
         if (ch === '`') {
@@ -394,7 +507,26 @@ function maskStringAndTemplateBodies(source) {
             scanTemplateBody();
             continue;
         }
-        if (ch === '/' && source[i + 1] !== '/' && source[i + 1] !== '*' && canStartBlastRegex(prevSigChar, wordBuf)) {
+        if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+            out += ch + next;
+            i += 2;
+            if (wordBuf) {
+                prevWordBuf = wordBuf;
+                wordBuf = '';
+            }
+            wordEnded = false;
+            pendingPropAccess = false;
+            lastWasUpdateOp = true;
+            lastCloseWasControlParen = false;
+            prevSigChar = ch;
+            continue;
+        }
+        if (
+            ch === '/' &&
+            next !== '/' &&
+            next !== '*' &&
+            canStartBlastRegex(prevSigChar, wordBuf, prevWordWasProp, lastWasUpdateOp, lastCloseWasControlParen)
+        ) {
             const regexEnd = tryScanBlastJsRegex(source, i);
             if (regexEnd > i) {
                 const closeSlash = source.lastIndexOf('/', regexEnd - 1);
@@ -407,6 +539,9 @@ function maskStringAndTemplateBodies(source) {
                 prevSigChar = '/';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 continue;
             }
         }
@@ -418,6 +553,9 @@ function maskStringAndTemplateBodies(source) {
                 prevSigChar = '{';
                 wordBuf = '';
                 wordEnded = false;
+                pendingPropAccess = false;
+                lastWasUpdateOp = false;
+                lastCloseWasControlParen = false;
                 continue;
             }
             if (ch === '}') {
@@ -428,6 +566,9 @@ function maskStringAndTemplateBodies(source) {
                     prevSigChar = '}';
                     wordBuf = '';
                     wordEnded = false;
+                    pendingPropAccess = false;
+                    lastWasUpdateOp = false;
+                    lastCloseWasControlParen = false;
                     continue;
                 }
                 templateBraceStack.pop();

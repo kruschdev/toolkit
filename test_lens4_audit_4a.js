@@ -2048,3 +2048,42 @@ test('R07 catalog: new object literal, comment spacing, spread require, nested t
         );
     }
 });
+
+test('R08 blast-radius: regex prefix guards for export default, if(), property return, and postfix update ops', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-blast-r08-'));
+    try {
+        fs.writeFileSync(path.join(tmp, 'parse.js'), 'export function parse() {}\n', 'utf8');
+        fs.writeFileSync(
+            path.join(tmp, 'def_re.js'),
+            "export default /[/*]/;\nexport { parse } from './parse.js';\n",
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 'if_re.js'),
+            'if (ok) /[/*]/;\nexport const real = 1;\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 'prop_ret.js'),
+            'obj.return / 2; export default function real(){}; const y = 1 / 2;\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tmp, 'upd_op.js'),
+            'i++ / 2; export default function real(){}; const y = 1 / 2;\n',
+            'utf8'
+        );
+
+        const g = extractRepoAstGraph(tmp);
+        const syms = g.symbolsByFile;
+        assert.equal(syms['def_re.js'].exports.includes('parse'), true);
+        assert.equal(syms['def_re.js'].hasDefaultExport, true);
+        assert.equal(syms['if_re.js'].exports.includes('real'), true);
+        assert.equal(syms['prop_ret.js'].hasDefaultExport, true);
+        assert.equal(syms['prop_ret.js'].exports.includes('default'), true);
+        assert.equal(syms['upd_op.js'].hasDefaultExport, true);
+        assert.equal(syms['upd_op.js'].exports.includes('default'), true);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
