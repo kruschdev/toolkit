@@ -2824,6 +2824,30 @@ const JS_RESTRICTED_NEWLINE_KEYWORDS = new Set(['return', 'throw', 'yield']);
 
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
+function isJsIdentChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+
+function isJsIdentStartChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 95 || c === 36;
+}
+
+function isAsciiDigitChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return c >= 48 && c <= 57;
+}
+
+function isJsWhitespaceChar(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || (c > 127 && /\s/.test(ch));
+}
+
 /**
  * Zero-dependency static lexical tracker for JS regex/division and brace classification.
  * CONTRACT-10: esoteric grammar edge cases (Unicode escape aliasing, template-tag heritage
@@ -2883,7 +2907,7 @@ function createJsSlashTracker() {
         if (lastSigChar === '/') return !lastWasRegex;
         if ('([,=?&|+-*~^%<!'.includes(lastSigChar)) return true;
         return (
-            /[a-zA-Z_$]/.test(lastSigChar) &&
+            isJsIdentStartChar(lastSigChar) &&
             !lastWordWasProp &&
             !(sawLineTerminator && JS_RESTRICTED_NEWLINE_KEYWORDS.has(lastWord)) &&
             JS_EXPR_WORD_PREFIX_KEYWORDS.has(lastWord)
@@ -2959,7 +2983,7 @@ function createJsSlashTracker() {
             if (lastSigChar === '}') return lastCloseWasBlockBrace;
             if ('(,[=:{;!&|?+-*~^%>'.includes(lastSigChar)) return true;
             return (
-                /[a-zA-Z_$]/.test(lastSigChar) &&
+                isJsIdentStartChar(lastSigChar) &&
                 !lastWordWasProp &&
                 JS_REGEX_PREFIX_KEYWORDS.has(lastWord)
             );
@@ -3004,7 +3028,7 @@ function createJsSlashTracker() {
             lastWasArrow = true;
         },
         pushChar(ch, nextCh = '') {
-            if (/[a-zA-Z0-9_$]/.test(ch)) {
+            if (isJsIdentChar(ch)) {
                 if (!wordBuf) {
                     currentWordWasProp = pendingPropAccess;
                     pendingPropAccess = false;
@@ -3025,7 +3049,7 @@ function createJsSlashTracker() {
                 return;
             }
             flushWord();
-            if (/\s/.test(ch)) {
+            if (isJsWhitespaceChar(ch)) {
                 questionAdjacent = false;
                 if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') {
                     sawLineTerminator = true;
@@ -3034,7 +3058,7 @@ function createJsSlashTracker() {
                 return;
             }
             const wasQuestionAdjacent = questionAdjacent;
-            const isDecimalTernaryDot = ch === '.' && /[0-9]/.test(nextCh);
+            const isDecimalTernaryDot = ch === '.' && isAsciiDigitChar(nextCh);
             pendingPropAccess = ch === '.' && !isDecimalTernaryDot;
             if (ch === '.' && wasQuestionAdjacent && !isDecimalTernaryDot) {
                 if (ternaryDepth > 0) ternaryDepth -= 1;
@@ -3120,7 +3144,7 @@ function createJsSlashTracker() {
                                     : lastSigChar === '/'
                                         ? !lastWasRegex
                                         : '(,[=?&|+-*~^%<>!'.includes(lastSigChar) ||
-                                          (/[a-zA-Z_$]/.test(lastSigChar) &&
+                                          (isJsIdentStartChar(lastSigChar) &&
                                               !lastWordWasProp &&
                                               !(sawLineTerminator && JS_RESTRICTED_NEWLINE_KEYWORDS.has(lastWord)) &&
                                               JS_EXPR_BRACE_PREFIX_KEYWORDS.has(lastWord)))));
@@ -3232,7 +3256,7 @@ function stripCommentLines(source = '', { isPython = false } = {}) {
     while (i < len) {
         const ch = text[i];
         const next = text[i + 1] || '';
-        const next2 = text[i + 2] || '';
+        const next2 = isPython ? (text[i + 2] || '') : '';
 
         if (!isPython && ch === '/' && next === '*') {
             tracker.flushWord();
