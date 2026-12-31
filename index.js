@@ -645,6 +645,7 @@ export {
     DEFAULT_SANDBOX_TIMEOUT_MS,
     DEFAULT_SANDBOX_MAX_MEMORY_MB,
     MAX_BRICK_SOURCE_BYTES,
+    MAX_BRICK_CHECKS,
     canonicalBrickHash,
     computeCanonicalHash,
     scanBrickSourceSafety,

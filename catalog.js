@@ -4070,18 +4070,25 @@ function hasUnsafeYamlLoad(cleaned, isPython) {
     return false;
 }
 
+function hasModuleImportSpecifier(cleaned, moduleSpec) {
+    const esc = moduleSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const esmFromRe = new RegExp(`(?:^|[;\\n}])\\s*(?:import|export)\\b[^;]*?\\bfrom\\s*['"]${esc}['"]`);
+    const sideEffectRe = new RegExp(`(?:^|[;\\n}])\\s*import\\s*['"]${esc}['"]`);
+    const callRe = new RegExp(`\\b(?:import|require)\\s*\\(\\s*['"]${esc}['"]\\s*\\)`);
+    return esmFromRe.test(cleaned) || sideEffectRe.test(cleaned) || callRe.test(cleaned);
+}
+
 function detectSealedBrickIdsForSource(cleaned, isPython) {
     const matchedIds = new Set();
     for (const brick of RUNTIME_BRICKS) {
         const imp = brick.importPath;
         if (imp.startsWith('@krusch/toolkit/')) {
             if (isPython) continue;
-            const escaped = imp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            if (new RegExp(`['"]${escaped}['"]`).test(cleaned)) {
+            if (hasModuleImportSpecifier(cleaned, imp)) {
                 matchedIds.add(brick.id);
                 continue;
             }
-            if (brick.id === 'mcp' && /['"]@krusch\/toolkit\/mcp-server['"]/.test(cleaned)) {
+            if (brick.id === 'mcp' && hasModuleImportSpecifier(cleaned, '@krusch/toolkit/mcp-server')) {
                 matchedIds.add(brick.id);
             }
         } else if (imp.startsWith('krusch_toolkit.')) {

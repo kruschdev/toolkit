@@ -1335,7 +1335,7 @@ function isTypeOnlyImportClause(clause) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    return names.length > 0 && names.every((item) => /^type\s+/.test(item));
+    return names.length > 0 && names.every((item) => /^type\s+(?!as\b)/.test(item));
 }
 
 /**
@@ -1391,8 +1391,8 @@ export function extractRuntimeImports(source, options = {}) {
             addPy(m[1], 'import', m.index ?? 0);
         }
 
-        // `import a, b as c`
-        for (const m of masked.matchAll(/(?:^|;)[ \t]*import[ \t]+([A-Za-z_][A-Za-z0-9_.]*(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?)*)/gm)) {
+        // `import a as alias_a, b as c`
+        for (const m of masked.matchAll(/(?:^|;)[ \t]*import[ \t]+([A-Za-z_][A-Za-z0-9_.]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?)*)/gm)) {
             for (const part of m[1].split(',')) {
                 const mod = part.trim().split(/\s+as\s+/)[0].trim();
                 if (mod) addPy(mod, 'import', m.index ?? 0);
@@ -1420,11 +1420,12 @@ export function extractRuntimeImports(source, options = {}) {
         return source.slice(quoteStartOffset + 1, quoteStartOffset + quoteLen - 1);
     };
 
-    // Bounded ESM import/export clauses (no cross-statement ASI capture, no O(K^2) ReDoS)
+    // Bounded ESM import/export clauses (no cross-statement ASI capture, no O(K^2) ReDoS;
+    // supports punctuation-delimited compact forms like `import{x}from "./x.js"` and `export*from "./x.js"`)
     const clausePattern =
         '(?:type\\s+)?(?:\\*(?:\\s+as\\s+[A-Za-z_$][\\w$]*)?|[A-Za-z_$][\\w$]*(?:\\s*,\\s*(?:\\{[^};]{0,4000}\\}|\\*\\s+as\\s+[A-Za-z_$][\\w$]*))?|\\{[^};]{0,4000}\\})';
     const importExportRe = new RegExp(
-        `(?:^|[;\\n}])\\s*(import|export)\\s+(${clausePattern})\\s*from\\s*(["'][^"'\\n]*["'])`,
+        `(?:^|[;\\n}])\\s*(import|export)(?:\\s+|\\s*(?=\\{|\\*))(${clausePattern})\\s*from\\s*(["'][^"'\\n]*["'])`,
         'g'
     );
     for (const m of masked.matchAll(importExportRe)) {
@@ -1739,7 +1740,10 @@ export function scanDirectoryImportGraph({
         throw new Error('[scanDirectoryImportGraph] "rootDir" must be a non-empty path.');
     }
     const absRoot = path.resolve(rootDir);
-    const realRoot = fs.existsSync(absRoot) ? fs.realpathSync(absRoot) : absRoot;
+    if (!fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) {
+        throw new Error(`[scanDirectoryImportGraph] Root directory does not exist or is not a directory: "${rootDir}".`);
+    }
+    const realRoot = fs.realpathSync(absRoot);
     const isWithinRoot = (realTarget) =>
         realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`);
 
@@ -1790,17 +1794,25 @@ export function scanDirectoryImportGraph({
         }
     }
 
+    if (!Array.isArray(dirs) || dirs.length === 0) {
+        throw new Error('[scanDirectoryImportGraph] "dirs" must be a non-empty array of directory paths.');
+    }
     for (const dir of dirs) {
         const candidateDir = path.resolve(realRoot, dir);
-        if (!fs.existsSync(candidateDir)) continue;
+        if (!fs.existsSync(candidateDir)) {
+            throw new Error(`[scanDirectoryImportGraph] Requested scan directory does not exist: "${dir}".`);
+        }
         let realCand;
         try {
             realCand = fs.realpathSync(candidateDir);
-        } catch {
-            continue;
+        } catch (err) {
+            throw new Error(`[scanDirectoryImportGraph] Failed to resolve scan directory "${dir}": ${err.message}`);
         }
         if (!isWithinRoot(realCand)) {
             throw new Error(`[scanDirectoryImportGraph] Directory "${dir}" escapes rootDir.`);
+        }
+        if (!fs.statSync(realCand).isDirectory()) {
+            throw new Error(`[scanDirectoryImportGraph] Requested scan path is not a directory: "${dir}".`);
         }
         walk(realCand);
     }
@@ -1871,6 +1883,10 @@ export function scanDirectoryImportGraph({
                 if (imp.isRelative) {
                     relativeEdges.add(`${fromRel} -> ${toRelPath}`);
                 }
+            } else if (!imp.isRelative && imp.specifier) {
+                // Preserve external/bare specifiers (e.g. `node:fs`) for layer rule evaluation;
+                // cycle detection ignores targets that are not graph vertex keys.
+                targets.add(imp.specifier);
             }
         }
 

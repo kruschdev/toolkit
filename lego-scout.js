@@ -672,12 +672,36 @@ const DFA_KEYWORDS = [
     "'yaml'", // 49 (hi bit 19)
     '"yaml"', // 50 (hi bit 20)
     'safeloader', // 51 (hi bit 21)
+    // 52..59 (hi 22..29): Catalog boilerplate rules 11..16 sync
+    'idempotency-key', // 52 (hi bit 22)
+    'audit', // 53 (hi bit 23)
+    'ledger', // 54 (hi bit 24)
+    'tenant', // 55 (hi bit 25)
+    'permissions', // 56 (hi bit 26)
+    'cursor', // 57 (hi bit 27)
+    'offset', // 58 (hi bit 28)
+    'secret', // 59 (hi bit 29)
+    // 60..70 (ext 0..10): Remaining pagination, SSRF & auth triggers
+    'skip', // 60 (ext bit 0)
+    'axios', // 61 (ext bit 1)
+    'needle', // 62 (ext bit 2)
+    'got', // 63 (ext bit 3)
+    'http.request', // 64 (ext bit 4)
+    'https.request', // 65 (ext bit 5)
+    'http.get', // 66 (ext bit 6)
+    'https.get', // 67 (ext bit 7)
+    'jwt', // 68 (ext bit 8)
+    'session', // 69 (ext bit 9)
+    'requests', // 70 (ext bit 10)
+    'urlopen', // 71 (ext bit 11)
+    'aiohttp', // 72 (ext bit 12)
 ];
 
 const {
     dfaTable: AHO_DFA_TABLE,
     outMaskLo: AHO_MASK_LO,
     outMaskHi: AHO_MASK_HI,
+    outMaskExt: AHO_MASK_EXT,
     asciiLut: AHO_ASCII_LUT,
 } = (() => {
     const ALPHA = 128;
@@ -685,6 +709,7 @@ const {
     const rows = [new Int32Array(ALPHA)];
     const loList = [0];
     const hiList = [0];
+    const extList = [0];
 
     for (let k = 0; k < DFA_KEYWORDS.length; k += 1) {
         const kw = DFA_KEYWORDS[k];
@@ -698,14 +723,17 @@ const {
                 rows.push(new Int32Array(ALPHA));
                 loList.push(0);
                 hiList.push(0);
+                extList.push(0);
                 rows[state][ch] = next;
             }
             state = next;
         }
         if (k < 30) {
             loList[state] |= 1 << k;
-        } else {
+        } else if (k < 60) {
             hiList[state] |= 1 << (k - 30);
+        } else {
+            extList[state] |= 1 << (k - 60);
         }
     }
 
@@ -722,6 +750,7 @@ const {
         const f = fail[r];
         loList[r] |= loList[f];
         hiList[r] |= hiList[f];
+        extList[r] |= extList[f];
         const row = rows[r];
         const fRow = rows[f];
         for (let c = 0; c < ALPHA; c += 1) {
@@ -738,10 +767,12 @@ const {
     const dfaTable = new Int32Array(numStates * ALPHA);
     const outMaskLo = new Int32Array(numStates);
     const outMaskHi = new Int32Array(numStates);
+    const outMaskExt = new Int32Array(numStates);
     for (let s = 0; s < numStates; s += 1) {
         dfaTable.set(rows[s], s * ALPHA);
         outMaskLo[s] = loList[s];
         outMaskHi[s] = hiList[s];
+        outMaskExt[s] = extList[s];
     }
 
     // Bytes 0..127 fold A-Z -> a-z; bytes 128..255 map to 0 (resetting automaton cleanly on UTF-8 multibyte bytes).
@@ -750,11 +781,11 @@ const {
         asciiLut[b] = b >= 65 && b <= 90 ? b | 32 : b;
     }
 
-    return { dfaTable, outMaskLo, outMaskHi, asciiLut };
+    return { dfaTable, outMaskLo, outMaskHi, outMaskExt, asciiLut };
 })();
 
 const PY_CORS_HEALTH_MASK = (1 << 2) | (1 << 3);
-const JS_DIRECT_BOILERPLATE_MASK = (1 << 0) | (1 << 1) | (1 << 9);
+const JS_DIRECT_BOILERPLATE_MASK = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 11);
 const JS_POOL_OR_DB_MASK = (1 << 4) | (1 << 5);
 const JS_EFFECT_FETCH_MASK = (1 << 7) | (1 << 8);
 const JS_HI_MULTER_MASK = 1 << 2;
@@ -776,18 +807,41 @@ const SIG_HI_YAML = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
 
 const PY_HI_YAML_DOT_MASK = 1 << 17;
 const JS_HI_JS_YAML_MASK = 1 << 18;
+const JS_HI_EXTRA_RULES_MASK =
+    (1 << 22) | // idempotency-key
+    (1 << 23) | // audit
+    (1 << 24) | // ledger
+    (1 << 25) | // tenant
+    (1 << 26) | // permissions
+    (1 << 27) | // cursor
+    (1 << 28) | // offset
+    (1 << 29); // secret
+const JS_EXT_EXTRA_RULES_MASK =
+    (1 << 0) | // skip
+    (1 << 1) | // axios
+    (1 << 2) | // needle
+    (1 << 3) | // got
+    (1 << 4) | // http.request
+    (1 << 5) | // https.request
+    (1 << 6) | // http.get
+    (1 << 7) | // https.get
+    (1 << 8) | // jwt
+    (1 << 9); // session
+const PY_EXT_SSRF_MASK = (1 << 10) | (1 << 11) | (1 << 12);
 
-function mayMatchBoilerplateBits(lo, hi, isPython) {
+function mayMatchBoilerplateBits(lo, hi, ext, isPython) {
     if (isPython) {
         return (
             (lo & (1 << 1)) !== 0 ||
             (lo & PY_CORS_HEALTH_MASK) === PY_CORS_HEALTH_MASK ||
-            (hi & PY_HI_YAML_DOT_MASK) !== 0
+            (hi & (PY_HI_YAML_DOT_MASK | SIG_HI_PY_HTTPX)) !== 0 ||
+            (ext & PY_EXT_SSRF_MASK) !== 0
         );
     }
     return (
-        (lo & JS_DIRECT_BOILERPLATE_MASK) !== 0 ||
-        (hi & (JS_HI_MULTER_MASK | JS_HI_JS_YAML_MASK)) !== 0 ||
+        (lo & (JS_DIRECT_BOILERPLATE_MASK | (1 << 8))) !== 0 ||
+        (hi & (JS_HI_MULTER_MASK | JS_HI_JS_YAML_MASK | JS_HI_EXTRA_RULES_MASK)) !== 0 ||
+        (ext & JS_EXT_EXTRA_RULES_MASK) !== 0 ||
         ((lo & (1 << 6)) !== 0 && (lo & JS_POOL_OR_DB_MASK) !== 0) ||
         (lo & JS_EFFECT_FETCH_MASK) === JS_EFFECT_FETCH_MASK
     );
@@ -820,7 +874,12 @@ function mayTriggerCatalogBoilerplate(cleanedCode, isPython) {
             /\byaml\.(?:load|load_all|unsafe_load|full_load|unsafe_load_all|full_load_all)\s*\(/.test(
                 cleanedCode
             );
-        return mayMatchFastapi || mayMatchUnsafeYaml;
+        const mayMatchPySsrf =
+            /\b(?:httpx|requests|aiohttp|urlopen)\b/.test(cleanedCode) &&
+            !/@?krusch_toolkit\.security\b|\b(?:validate_outbound_url|is_private_or_reserved_ip)\b/.test(
+                cleanedCode
+            );
+        return mayMatchFastapi || mayMatchUnsafeYaml || mayMatchPySsrf;
     }
 
     return (
@@ -851,7 +910,22 @@ function mayTriggerCatalogBoilerplate(cleanedCode, isPython) {
                 cleanedCode
             )) ||
         (hasEventStreamToken(cleanedCode) &&
-            !/@krusch\/toolkit\/(?:streaming|edge)\b/.test(cleanedCode))
+            !/@krusch\/toolkit\/(?:streaming|edge)\b/.test(cleanedCode)) ||
+        (/idempotency-key/i.test(cleanedCode) &&
+            !/@krusch\/toolkit\/idempotency\b/.test(cleanedCode)) ||
+        (/(?:audit|ledger)/i.test(cleanedCode) &&
+            !/@krusch\/toolkit\/audit-log\b/.test(cleanedCode)) ||
+        (/\b(?:tenantId|tenant_id|permissions)\b/.test(cleanedCode) &&
+            !/@krusch\/toolkit\/rbac\b/.test(cleanedCode)) ||
+        (/\b(?:cursor|nextCursor|next_cursor|offset|skip)\b/i.test(cleanedCode) &&
+            !/@krusch\/toolkit\/pagination\b/.test(cleanedCode)) ||
+        (/\b(?:fetch|axios|needle|got|https?)\b/.test(cleanedCode) &&
+            /(?:req|request)\??\.\s*(?:query|body|params)\b|\bc\.req\.query\s*\(/.test(cleanedCode) &&
+            !/@krusch\/toolkit\/security\b/.test(cleanedCode)) ||
+        (/\b(?:JWT_SECRET|AUTH_SECRET|SESSION_SECRET|COOKIE_SECRET|TOKEN_SECRET|APP_SECRET|SIGNING_SECRET|jwt|session|cookieSession|expressjwt|jwtSecret|cookieSecret|sessionSecret)\b/.test(
+            cleanedCode
+        ) &&
+            !/@krusch\/toolkit\/auth\b|\bcreateAuth\b/.test(cleanedCode))
     );
 }
 
@@ -1326,9 +1400,11 @@ export function scoutHomelabLegoCandidates(projectsRoot, options = {}) {
                 let state = 0;
                 let lo = 0;
                 let hi = 0;
+                let extMask = 0;
                 const dfa = AHO_DFA_TABLE;
                 const maskLo = AHO_MASK_LO;
                 const maskHi = AHO_MASK_HI;
+                const maskExt = AHO_MASK_EXT;
                 const lut = AHO_ASCII_LUT;
                 const buf = scratchBuf;
 
@@ -1336,9 +1412,10 @@ export function scoutHomelabLegoCandidates(projectsRoot, options = {}) {
                     state = dfa[(state << 7) + lut[buf[i]]];
                     lo |= maskLo[state];
                     hi |= maskHi[state];
+                    extMask |= maskExt[state];
                 }
 
-                if (lo === 0 && hi === 0) {
+                if (lo === 0 && hi === 0 && extMask === 0) {
                     return;
                 }
 
@@ -1358,7 +1435,7 @@ export function scoutHomelabLegoCandidates(projectsRoot, options = {}) {
                     return cleanedCode;
                 };
 
-                if (mayMatchBoilerplateBits(lo, hi, isPython)) {
+                if (mayMatchBoilerplateBits(lo, hi, extMask, isPython)) {
                     const stripped = getCleaned();
                     if (mayTriggerCatalogBoilerplate(stripped, isPython)) {
                         const relToProject = path

@@ -95,7 +95,7 @@ export interface EdgeKvJsonStore {
     get<TValue = any>(key: string): Promise<TValue | null>;
     put(key: string, value: unknown, options?: EdgeKvPutOptions): Promise<boolean>;
     del(key: string): Promise<boolean>;
-    list(options?: EdgeKvListOptions): Promise<EdgeKvListResult>;
+    list(options?: EdgeKvListOptions): Promise<EdgeKvListResult | ErrorEnvelope>;
 }
 
 export interface EdgeHealthCheckContext<TEnv = Record<string, any>, TExecutionContext = any> {

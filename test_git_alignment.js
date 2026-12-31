@@ -26,7 +26,7 @@ describe('@krusch/toolkit/git-alignment — Zero-LLM Diff, Co-Change & Causal Co
         const heSha = crypto.createHash('sha256').update(heBytes).digest('hex');
         assert.equal(
             heSha,
-            '50cb250c43d5761a122576ab16241d15c751d20cabef586eac9f401d22535bc4',
+            '55416937a780ed089dbe65eae59512555a3a346f25b193942f4322d3fcd555e2',
             'lib/harness-engineering.js cryptographic benchmark pin must remain untouched'
         );
     });

@@ -42,6 +42,7 @@ export interface BrickPositiveCheck {
     outputSchemaOverride?: SchemaInput<any>;
     assertFn?: (output: any) => boolean | Promise<boolean>;
     skipInputSchema?: boolean;
+    skipBindingSchema?: boolean;
     timeoutMs?: number;
 }
 
@@ -590,11 +591,15 @@ export interface BrickOntologyMetadata {
 
 export interface BrickOntologyStackDefinition {
     id: BrickStackSlug;
+    name?: string;
     title?: string;
     runtimeFamily: 'js' | 'python';
+    catalogRuntime?: 'node' | 'python' | 'react' | 'edge';
     language?: string;
     requiresWebStandardPurity: boolean;
+    supportsNodeBuiltins?: boolean;
     adapterFileName: 'binding.js' | 'binding.ts' | 'binding_adapter.py';
+    projectArchetypes?: readonly string[];
     summary?: string;
 }
 
@@ -608,12 +613,19 @@ export interface BrickOntologyPortDefinition {
 
 export interface BrickOntologyChannelDefinition {
     id: string;
+    transport?: string;
     summary?: string;
     inboundPorts: readonly string[];
     outboundPorts: readonly string[];
     requiredSecurityBricks: readonly string[];
+    verifierImport?: string | null;
+    verifierExport?: string | null;
+    mcpServer?: string | null;
+    mcpVerbs?: readonly string[];
     requiresHmacVerification?: boolean;
+    requiresReplayWindow?: boolean;
     requiresPiiScrub?: boolean;
+    scopedIdNamespace?: string;
 }
 
 export interface BrickOntologyMoeProfileDefinition {

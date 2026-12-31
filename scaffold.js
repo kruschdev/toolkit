@@ -80,6 +80,30 @@ export async function scaffoldProject(
     const createdFiles = [];
     const skippedFiles = [];
 
+    const resolveDeepestExistingRealpath = (candidatePath) => {
+        let cur = path.resolve(candidatePath);
+        const suffix = [];
+        while (true) {
+            try {
+                fs.lstatSync(cur);
+                const real = fs.realpathSync(cur);
+                return path.join(real, ...suffix.reverse());
+            } catch (err) {
+                if (err && err.code !== 'ENOENT') {
+                    throw new Error(`Unsafe template destination path (symlink or access error): "${candidatePath}"`);
+                }
+                const parent = path.dirname(cur);
+                if (parent === cur) {
+                    return path.resolve(candidatePath);
+                }
+                suffix.push(path.basename(cur));
+                cur = parent;
+            }
+        }
+    };
+
+    const realTargetDir = resolveDeepestExistingRealpath(resolvedDir);
+
     for (const [subpath, rawContent] of Object.entries(renderedFiles)) {
         const normalizedSubpath = subpath.replace(/\\/g, '/').replace(/^\/+/, '');
         const fullPath = path.resolve(resolvedDir, normalizedSubpath);
@@ -87,7 +111,23 @@ export async function scaffoldProject(
             throw new Error(`Unsafe template subpath outside target directory: "${subpath}"`);
         }
 
-        const alreadyExists = fs.existsSync(fullPath);
+        const resolvedRealDest = resolveDeepestExistingRealpath(fullPath);
+        if (resolvedRealDest !== realTargetDir && !resolvedRealDest.startsWith(realTargetDir + path.sep)) {
+            throw new Error(`Unsafe template destination escapes target directory via symlink: "${subpath}"`);
+        }
+
+        let alreadyExists = false;
+        try {
+            const st = fs.lstatSync(fullPath);
+            if (st.isSymbolicLink()) {
+                throw new Error(`Refusing to write through symbolic link: "${subpath}"`);
+            }
+            alreadyExists = true;
+        } catch (err) {
+            if (err && err.code !== 'ENOENT') {
+                throw err;
+            }
+        }
         if (alreadyExists && !force) {
             skippedFiles.push(normalizedSubpath);
             if (!quiet) {

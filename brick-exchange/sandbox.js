@@ -537,6 +537,7 @@ function writeResultAndExit(payload) {
         serialized = JSON.stringify({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'serialization',
             message: 'Brick output is not JSON-serializable: ' + (err && err.message ? err.message : String(err))
         });
     }
@@ -553,6 +554,7 @@ process.stdin.on('data', (chunk) => {
         writeResultAndExit({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'transport',
             message: 'Sandbox stdin payload exceeded limit'
         });
         return;
@@ -569,6 +571,7 @@ process.stdin.on('end', async () => {
         writeResultAndExit({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'serialization',
             message: 'Malformed sandbox request payload'
         });
         return;
@@ -602,6 +605,7 @@ process.stdin.on('end', async () => {
         '})()';
 
     let timer = null;
+    let inBrickExecution = false;
     try {
         const initFn = new vm.Script(${JSON.stringify(INNER_REALM_SETUP_SCRIPT)}, {
             filename: 'brick.realm-init.cjs',
@@ -615,6 +619,7 @@ process.stdin.on('end', async () => {
         );
 
         const script = new vm.Script(runnerSource, { filename: 'brick.sandbox.cjs' });
+        inBrickExecution = true;
         const rawOut = script.runInContext(ctx, { timeout: vmTimeoutMs });
 
         if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function') && typeof rawOut.then === 'function') {
@@ -626,6 +631,7 @@ process.stdin.on('end', async () => {
                 }, vmTimeoutMs);
             });
             const awaited = await Promise.race([rawOut, timeoutPromise]);
+            inBrickExecution = false;
             if (timer) realClearTimeout(timer);
             writeResultAndExit({
                 ok: true,
@@ -635,6 +641,7 @@ process.stdin.on('end', async () => {
             return;
         }
 
+        inBrickExecution = false;
         writeResultAndExit({
             ok: true,
             hasUndefined: rawOut === undefined,
@@ -646,7 +653,8 @@ process.stdin.on('end', async () => {
         const code = err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || /Script execution timed out/i.test(msg)
             ? 'SANDBOX_TIMEOUT'
             : 'SANDBOX_EXECUTION_ERROR';
-        writeResultAndExit({ ok: false, code, message: msg });
+        const failureKind = code === 'SANDBOX_TIMEOUT' ? 'timeout' : (inBrickExecution ? 'brick_throw' : 'runner');
+        writeResultAndExit({ ok: false, code, failureKind, message: msg });
     }
 });
 `;
@@ -686,6 +694,7 @@ function writeResultAndExit(payload) {
         serialized = JSON.stringify({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'serialization',
             message: 'Brick output is not JSON-serializable: ' + (err && err.message ? err.message : String(err))
         });
     }
@@ -750,6 +759,7 @@ process.stdin.on('data', (chunk) => {
         writeResultAndExit({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'transport',
             message: 'Sandbox stdin payload exceeded limit'
         });
         return;
@@ -766,6 +776,7 @@ process.stdin.on('end', async () => {
         writeResultAndExit({
             ok: false,
             code: 'SANDBOX_EXECUTION_ERROR',
+            failureKind: 'serialization',
             message: 'Malformed sandbox request payload'
         });
         return;
@@ -800,6 +811,7 @@ process.stdin.on('end', async () => {
 
     let timer = null;
     let onIpcMessage = null;
+    let inBrickExecution = false;
     try {
         const initFn = new vm.Script(${JSON.stringify(INNER_REALM_SETUP_SCRIPT)}, {
             filename: 'brick.realm-init.cjs',
@@ -827,6 +839,7 @@ process.stdin.on('end', async () => {
         process.on('message', onIpcMessage);
 
         const script = new vm.Script(runnerSource, { filename: 'brick.port-bridge.cjs' });
+        inBrickExecution = true;
         const rawOut = script.runInContext(ctx, { timeout: vmTimeoutMs });
 
         if (rawOut !== null && (typeof rawOut === 'object' || typeof rawOut === 'function') && typeof rawOut.then === 'function') {
@@ -838,6 +851,7 @@ process.stdin.on('end', async () => {
                 }, vmTimeoutMs);
             });
             const awaited = await Promise.race([rawOut, timeoutPromise]);
+            inBrickExecution = false;
             if (timer) realClearTimeout(timer);
             if (onIpcMessage) process.off('message', onIpcMessage);
             writeResultAndExit({
@@ -848,6 +862,7 @@ process.stdin.on('end', async () => {
             return;
         }
 
+        inBrickExecution = false;
         if (onIpcMessage) process.off('message', onIpcMessage);
         writeResultAndExit({
             ok: true,
@@ -861,7 +876,8 @@ process.stdin.on('end', async () => {
         const code = err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || /Script execution timed out/i.test(msg)
             ? 'SANDBOX_TIMEOUT'
             : 'SANDBOX_EXECUTION_ERROR';
-        writeResultAndExit({ ok: false, code, message: msg });
+        const failureKind = code === 'SANDBOX_TIMEOUT' ? 'timeout' : (inBrickExecution ? 'brick_throw' : 'runner');
+        writeResultAndExit({ ok: false, code, failureKind, message: msg });
     }
 });
 `;
@@ -1899,7 +1915,7 @@ function executeInPermissionSubprocess({
             errorEnvelope(
                 'SANDBOX_EXECUTION_ERROR',
                 `Sandbox input/binding must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`,
-                { isolationMode },
+                { isolationMode, failureKind: 'serialization' },
                 tool
             )
         );
@@ -1911,7 +1927,7 @@ function executeInPermissionSubprocess({
             errorEnvelope(
                 'SANDBOX_EXECUTION_ERROR',
                 `Sandbox stdin payload (${payloadBytes} bytes) exceeds ${MAX_STDIN_PAYLOAD_BYTES} byte limit`,
-                { byteLength: payloadBytes, maxBytes: MAX_STDIN_PAYLOAD_BYTES, isolationMode },
+                { byteLength: payloadBytes, maxBytes: MAX_STDIN_PAYLOAD_BYTES, isolationMode, failureKind: 'transport' },
                 tool
             )
         );
@@ -1987,7 +2003,7 @@ function executeInPermissionSubprocess({
                 errorEnvelope(
                     'SANDBOX_EXECUTION_ERROR',
                     `Failed to spawn permission sandbox: ${err?.message || String(err)}`,
-                    { durationMs, isolationMode },
+                    { durationMs, isolationMode, failureKind: 'transport' },
                     tool
                 )
             );
@@ -2057,11 +2073,19 @@ function executeInPermissionSubprocess({
                                 : parsed.code === 'SANDBOX_MEMORY_LIMIT'
                                   ? 'SANDBOX_MEMORY_LIMIT'
                                   : 'SANDBOX_EXECUTION_ERROR';
+                        const failureKind =
+                            typeof parsed.failureKind === 'string' && parsed.failureKind
+                                ? parsed.failureKind
+                                : errCode === 'SANDBOX_TIMEOUT'
+                                  ? 'timeout'
+                                  : errCode === 'SANDBOX_MEMORY_LIMIT'
+                                    ? 'memory'
+                                    : 'runner';
                         finish(
                             errorEnvelope(
                                 errCode,
                                 String(parsed.message || 'Brick execution failed'),
-                                { durationMs, isolationMode },
+                                { durationMs, isolationMode, failureKind },
                                 tool
                             )
                         );
@@ -2076,7 +2100,7 @@ function executeInPermissionSubprocess({
                 errorEnvelope(
                     'SANDBOX_EXECUTION_ERROR',
                     stderrText || `Sandbox process exited unexpectedly (code=${String(exitCode)}, signal=${String(signal)})`,
-                    { exitCode, signal, durationMs, isolationMode },
+                    { exitCode, signal, durationMs, isolationMode, failureKind: 'transport' },
                     tool
                 )
             );
@@ -2152,7 +2176,7 @@ function executeInVmPortBridge({
             errorEnvelope(
                 'SANDBOX_EXECUTION_ERROR',
                 `Sandbox input/binding must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`,
-                { isolationMode },
+                { isolationMode, failureKind: 'serialization' },
                 tool
             )
         );
@@ -2164,7 +2188,7 @@ function executeInVmPortBridge({
             errorEnvelope(
                 'SANDBOX_EXECUTION_ERROR',
                 `Sandbox stdin payload (${payloadBytes} bytes) exceeds ${MAX_STDIN_PAYLOAD_BYTES} byte limit`,
-                { byteLength: payloadBytes, maxBytes: MAX_STDIN_PAYLOAD_BYTES, isolationMode },
+                { byteLength: payloadBytes, maxBytes: MAX_STDIN_PAYLOAD_BYTES, isolationMode, failureKind: 'transport' },
                 tool
             )
         );
@@ -2389,7 +2413,7 @@ function executeInVmPortBridge({
                 errorEnvelope(
                     'SANDBOX_EXECUTION_ERROR',
                     `Failed to spawn port-bridge sandbox: ${err?.message || String(err)}`,
-                    { durationMs, isolationMode },
+                    { durationMs, isolationMode, failureKind: 'transport' },
                     tool
                 )
             );
@@ -2459,11 +2483,19 @@ function executeInVmPortBridge({
                                 : parsed.code === 'SANDBOX_MEMORY_LIMIT'
                                   ? 'SANDBOX_MEMORY_LIMIT'
                                   : 'SANDBOX_EXECUTION_ERROR';
+                        const failureKind =
+                            typeof parsed.failureKind === 'string' && parsed.failureKind
+                                ? parsed.failureKind
+                                : errCode === 'SANDBOX_TIMEOUT'
+                                  ? 'timeout'
+                                  : errCode === 'SANDBOX_MEMORY_LIMIT'
+                                    ? 'memory'
+                                    : 'runner';
                         finish(
                             errorEnvelope(
                                 errCode,
                                 String(parsed.message || 'Brick execution failed'),
-                                { durationMs, isolationMode },
+                                { durationMs, isolationMode, failureKind },
                                 tool
                             )
                         );
@@ -2478,7 +2510,7 @@ function executeInVmPortBridge({
                 errorEnvelope(
                     'SANDBOX_EXECUTION_ERROR',
                     stderrText || `Sandbox process exited unexpectedly (code=${String(exitCode)}, signal=${String(signal)})`,
-                    { exitCode, signal, durationMs, isolationMode },
+                    { exitCode, signal, durationMs, isolationMode, failureKind: 'transport' },
                     tool
                 )
             );
@@ -2623,7 +2655,7 @@ export async function executeInBrickSandbox({
         return errorEnvelope(
             'SANDBOX_EXECUTION_ERROR',
             `Failed to transpile brick source: ${err instanceof Error ? err.message : String(err)}`,
-            { phase: 'transpile', durationMs },
+            { phase: 'transpile', durationMs, failureKind: 'runner' },
             tool
         );
     }
@@ -3161,11 +3193,19 @@ export async function runBrickVerificationGates({
                 continue;
             }
 
-            if (
+            const failureKind = execRes.error?.details?.failureKind;
+            const isInfraOrRunnerError =
                 execRes.error.code === 'SANDBOX_TIMEOUT' ||
-                execRes.error.code === 'SANDBOX_MEMORY_LIMIT'
-            ) {
-                const detail = `Fault challenge triggered ${execRes.error.code} instead of cleanly rejecting corrupted input: ${execRes.error.message}`;
+                execRes.error.code === 'SANDBOX_MEMORY_LIMIT' ||
+                execRes.error.code === 'SANDBOX_SERIALIZATION_ERROR' ||
+                execRes.error.code === 'SANDBOX_TRANSPORT_ERROR' ||
+                execRes.error.code === 'SANDBOX_RUNNER_ERROR' ||
+                failureKind === 'runner' ||
+                failureKind === 'serialization' ||
+                failureKind === 'transport' ||
+                execRes.error?.details?.phase === 'transpile';
+            if (isInfraOrRunnerError) {
+                const detail = `Fault challenge triggered ${execRes.error.code}${failureKind ? ` (${failureKind})` : ''} instead of cleanly rejecting corrupted input: ${execRes.error.message}`;
                 checks.push({
                     name: checkName,
                     kind: 'fault',
@@ -3180,6 +3220,7 @@ export async function runBrickVerificationGates({
                     counterexample: {
                         input: fault.input,
                         errorCode: execRes.error.code,
+                        ...(failureKind ? { failureKind } : {}),
                     },
                 });
                 continue;

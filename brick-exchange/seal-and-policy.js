@@ -351,11 +351,12 @@ export function sealVerifiedBrick({
     if (
         !isPlainObject(blueprint) ||
         typeof blueprint.id !== 'string' ||
-        !BRICK_ID_RE.test(blueprint.id)
+        !BRICK_ID_RE.test(blueprint.id) ||
+        FORBIDDEN_KEYS.has(blueprint.id)
     ) {
         return errorEnvelope(
             'BRICK_NOT_QUALIFIED',
-            'Blueprint must provide a valid lowercase slug id matching /^[a-z0-9][a-z0-9-_]{1,63}$/',
+            'Blueprint must provide a valid non-reserved lowercase slug id matching /^[a-z0-9][a-z0-9-_]{1,63}$/',
             { field: 'blueprint.id' },
             tool
         );
@@ -737,10 +738,14 @@ export function verifyBrickBundle(bundle, { trustedPublicKeyPem = null } = {}) {
         );
     }
 
-    if (typeof bundle.brickId !== 'string' || !BRICK_ID_RE.test(bundle.brickId)) {
+    if (
+        typeof bundle.brickId !== 'string' ||
+        !BRICK_ID_RE.test(bundle.brickId) ||
+        FORBIDDEN_KEYS.has(bundle.brickId)
+    ) {
         return errorEnvelope(
             'INVALID_BRICK_BUNDLE',
-            'Bundle brickId is missing or invalid',
+            'Bundle brickId is missing, invalid, or reserved',
             { field: 'brickId' },
             tool
         );
@@ -1398,7 +1403,12 @@ export function canReceiveBrick({
                 );
             }
             if (grant.expiresAt !== undefined && grant.expiresAt !== null) {
-                const grantExpMs = Date.parse(String(grant.expiresAt));
+                const grantExpMs =
+                    typeof grant.expiresAt === 'number'
+                        ? grant.expiresAt
+                        : typeof grant.expiresAt === 'string'
+                          ? Date.parse(grant.expiresAt)
+                          : Number.NaN;
                 if (!Number.isFinite(grantExpMs) || grantExpMs <= nowMs) {
                     return errorEnvelope(
                         'GRANT_EXPIRED',
@@ -1489,9 +1499,11 @@ export function canReceiveBrick({
     }
 
     const expiresMs =
-        typeof grant.expiresAt === 'string' || typeof grant.expiresAt === 'number'
-            ? Date.parse(String(grant.expiresAt))
-            : Number.NaN;
+        typeof grant.expiresAt === 'number'
+            ? grant.expiresAt
+            : typeof grant.expiresAt === 'string'
+              ? Date.parse(grant.expiresAt)
+              : Number.NaN;
     if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
         return errorEnvelope(
             'GRANT_EXPIRED',

@@ -1508,6 +1508,42 @@ test('INV-LEGO-11: Strict TypeScript .d.ts coverage, 1:1 root export parity, and
         assert.ok(fs.existsSync(path.join(__dirname, target.default)), `Missing .js for ${subpath}: ${target.default}`);
     }
 
+    // Verify 1:1 runtime <-> .d.ts value export parity across every package.json export using TypeScript checker
+    const ts = (await import('typescript')).default;
+    const dtsFiles = [...new Set(Object.values(pkg.exports).map((t) => path.resolve(__dirname, t.types)))];
+    const parityProgram = ts.createProgram(dtsFiles, {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        skipLibCheck: true,
+        strict: true,
+        noEmit: true
+    });
+    const checker = parityProgram.getTypeChecker();
+    const parityMismatches = [];
+    for (const [subpath, target] of Object.entries(pkg.exports)) {
+        const runtimeMod = await import(path.resolve(__dirname, target.default));
+        const modRuntimeKeys = new Set(Object.keys(runtimeMod));
+        const sf = parityProgram.getSourceFile(path.resolve(__dirname, target.types));
+        assert.ok(sf, `TypeScript failed to load declaration file for ${subpath}: ${target.types}`);
+        const modSym = checker.getSymbolAtLocation(sf);
+        const dtsValueKeys = new Set();
+        if (modSym) {
+            for (const exp of checker.getExportsOfModule(modSym)) {
+                const resolved = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
+                if (resolved.flags & ts.SymbolFlags.Value) {
+                    dtsValueKeys.add(exp.getName());
+                }
+            }
+        }
+        const missingInDts = [...modRuntimeKeys].filter((k) => !dtsValueKeys.has(k)).sort();
+        const extraInDts = [...dtsValueKeys].filter((k) => !modRuntimeKeys.has(k)).sort();
+        if (missingInDts.length > 0 || extraInDts.length > 0) {
+            parityMismatches.push({ subpath, missingInDts, extraInDts });
+        }
+    }
+    assert.deepEqual(parityMismatches, [], `Runtime vs .d.ts export parity mismatch: ${JSON.stringify(parityMismatches)}`);
+
     const { scaffoldProject } = await import('./scaffold.js');
     const localTscBin = path.resolve(__dirname, 'node_modules/.bin/tsc');
     const tscBin = fs.existsSync(localTscBin)

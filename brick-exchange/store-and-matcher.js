@@ -1638,9 +1638,11 @@ export function createBrickExchangeStore({
 
             const nowMs = safeNowMs();
             const expiresMs =
-                typeof expiresAt === 'string' || typeof expiresAt === 'number'
-                    ? Date.parse(String(expiresAt))
-                    : Number.NaN;
+                typeof expiresAt === 'number'
+                    ? expiresAt
+                    : typeof expiresAt === 'string'
+                      ? Date.parse(expiresAt)
+                      : Number.NaN;
             if (
                 !Number.isFinite(expiresMs) ||
                 expiresMs <= nowMs ||
@@ -2806,10 +2808,14 @@ export async function adoptBrickIntoRepo({
         );
     }
 
-    if (typeof bundle.brickId !== 'string' || !SAFE_SLUG_RE.test(bundle.brickId)) {
+    if (
+        typeof bundle.brickId !== 'string' ||
+        !SAFE_SLUG_RE.test(bundle.brickId) ||
+        FORBIDDEN_OBJECT_KEYS.has(bundle.brickId)
+    ) {
         return errorEnvelope(
             'INVALID_BRICK_ID',
-            'Brick identifier must match /^[a-z0-9][a-z0-9-_]{1,63}$/',
+            'Brick identifier must match /^[a-z0-9][a-z0-9-_]{1,63}$/ and not be a reserved key',
             { brickId: bundle.brickId },
             tool
         );
@@ -2857,10 +2863,19 @@ export async function adoptBrickIntoRepo({
     fs.mkdirSync(resolvedTargetInput, { recursive: true });
     const realRepoDir = fs.realpathSync(resolvedTargetInput);
 
+    const lstatOrNull = (filePath) => {
+        try {
+            return fs.lstatSync(filePath);
+        } catch (err) {
+            if (err && err.code === 'ENOENT') return null;
+            throw err;
+        }
+    };
+
     const bricksRootDir = path.join(realRepoDir, 'bricks');
-    if (fs.existsSync(bricksRootDir)) {
-        const lst = fs.lstatSync(bricksRootDir);
-        if (lst.isSymbolicLink()) {
+    try {
+        const rootLst = lstatOrNull(bricksRootDir);
+        if (rootLst && rootLst.isSymbolicLink()) {
             return errorEnvelope(
                 'BRICK_PATH_ESCAPE',
                 'Refusing to vendor into symbolic link directory bricks/',
@@ -2868,13 +2883,20 @@ export async function adoptBrickIntoRepo({
                 tool
             );
         }
+    } catch {
+        return errorEnvelope(
+            'BRICK_PATH_ESCAPE',
+            'Refusing to vendor into unsafe directory bricks/',
+            null,
+            tool
+        );
     }
     fs.mkdirSync(bricksRootDir, { recursive: true });
 
     const brickDir = path.join(bricksRootDir, bundle.brickId);
-    if (fs.existsSync(brickDir)) {
-        const lst = fs.lstatSync(brickDir);
-        if (lst.isSymbolicLink()) {
+    try {
+        const dirLst = lstatOrNull(brickDir);
+        if (dirLst && dirLst.isSymbolicLink()) {
             return errorEnvelope(
                 'BRICK_PATH_ESCAPE',
                 `Refusing to vendor into symbolic link bricks/${bundle.brickId}`,
@@ -2882,6 +2904,13 @@ export async function adoptBrickIntoRepo({
                 tool
             );
         }
+    } catch {
+        return errorEnvelope(
+            'BRICK_PATH_ESCAPE',
+            `Refusing to vendor into unsafe directory bricks/${bundle.brickId}`,
+            null,
+            tool
+        );
     }
     fs.mkdirSync(brickDir, { recursive: true });
 
@@ -2903,7 +2932,18 @@ export async function adoptBrickIntoRepo({
     const lockfilePath = path.join(realRepoDir, '.brick-lock.json');
 
     for (const candidateFile of [entryPath, bundleSealPath, bindingPath, lockfilePath]) {
-        if (fs.existsSync(candidateFile) && fs.lstatSync(candidateFile).isSymbolicLink()) {
+        let candidateLstat;
+        try {
+            candidateLstat = lstatOrNull(candidateFile);
+        } catch {
+            return errorEnvelope(
+                'BRICK_PATH_ESCAPE',
+                `Refusing to write through unsafe path: ${path.basename(candidateFile)}`,
+                null,
+                tool
+            );
+        }
+        if (candidateLstat && candidateLstat.isSymbolicLink()) {
             return errorEnvelope(
                 'BRICK_PATH_ESCAPE',
                 `Refusing to write through symbolic link: ${path.basename(candidateFile)}`,
@@ -2913,29 +2953,13 @@ export async function adoptBrickIntoRepo({
         }
     }
 
-    fs.writeFileSync(entryPath, bundle.source, 'utf8');
-    fs.writeFileSync(bundleSealPath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
-
-    if (!fs.existsSync(bindingPath)) {
-        const starterBinding =
-            typeof bindingSource === 'string' && bindingSource.length > 0
-                ? bindingSource
-                : synthesizedBindingData?.adapterSource
-                  ? synthesizedBindingData.adapterSource
-                  : `// Local adapter binding for ${bundle.brickId}\nexport const binding = {};\n`;
-        fs.writeFileSync(bindingPath, starterBinding, 'utf8');
-    }
-
+    // Validate existing .brick-lock.json BEFORE writing any vendored brick files
     let lockData = { version: 1, bricks: {} };
-    if (fs.existsSync(lockfilePath)) {
+    const existingLockStat = lstatOrNull(lockfilePath);
+    if (existingLockStat) {
+        let parsed;
         try {
-            const parsed = JSON.parse(fs.readFileSync(lockfilePath, 'utf8'));
-            if (isPlainObject(parsed) && isPlainObject(parsed.bricks)) {
-                lockData = {
-                    version: Number.isInteger(parsed.version) ? parsed.version : 1,
-                    bricks: { ...parsed.bricks },
-                };
-            }
+            parsed = JSON.parse(fs.readFileSync(lockfilePath, 'utf8'));
         } catch {
             return errorEnvelope(
                 'BRICK_LOCKFILE_CORRUPT',
@@ -2944,6 +2968,39 @@ export async function adoptBrickIntoRepo({
                 tool
             );
         }
+        if (!isPlainObject(parsed) || !isPlainObject(parsed.bricks)) {
+            return errorEnvelope(
+                'BRICK_LOCKFILE_CORRUPT',
+                'Existing .brick-lock.json must contain a plain object with a plain "bricks" map',
+                { lockfilePath },
+                tool
+            );
+        }
+        if (Object.keys(parsed.bricks).some((k) => FORBIDDEN_OBJECT_KEYS.has(k))) {
+            return errorEnvelope(
+                'BRICK_LOCKFILE_CORRUPT',
+                'Existing .brick-lock.json contains a reserved brick key',
+                { lockfilePath },
+                tool
+            );
+        }
+        lockData = {
+            version: Number.isInteger(parsed.version) ? parsed.version : 1,
+            bricks: { ...parsed.bricks },
+        };
+    }
+
+    fs.writeFileSync(entryPath, bundle.source, 'utf8');
+    fs.writeFileSync(bundleSealPath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
+
+    if (!lstatOrNull(bindingPath)) {
+        const starterBinding =
+            typeof bindingSource === 'string' && bindingSource.length > 0
+                ? bindingSource
+                : synthesizedBindingData?.adapterSource
+                  ? synthesizedBindingData.adapterSource
+                  : `// Local adapter binding for ${bundle.brickId}\nexport const binding = {};\n`;
+        fs.writeFileSync(bindingPath, starterBinding, 'utf8');
     }
 
     lockData.bricks[bundle.brickId] = {
@@ -3110,11 +3167,18 @@ export function auditRepoBrickLocks(targetRepoDir) {
     }
 
     const findings = [];
-    const brickKeys = Object.keys(parsedLock.bricks)
-        .filter((k) => !FORBIDDEN_OBJECT_KEYS.has(k))
-        .sort();
+    const brickKeys = Object.keys(parsedLock.bricks).sort();
 
     for (const key of brickKeys) {
+        if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            findings.push({
+                ruleId: 'BRICK_LOCK_ENTRY_INVALID',
+                brickId: key,
+                file: '.brick-lock.json',
+                message: `Lock entry uses reserved object key "${key}"`,
+            });
+            continue;
+        }
         const entry = parsedLock.bricks[key];
         const brickId = isPlainObject(entry) && typeof entry.brickId === 'string' ? entry.brickId : key;
 
@@ -3227,58 +3291,87 @@ export function auditRepoBrickLocks(targetRepoDir) {
             continue;
         }
 
-        if (fs.existsSync(candidateBundleAbs)) {
-            const bundleLstat = fs.lstatSync(candidateBundleAbs);
-            let realBundleAbs = '';
-            try {
-                realBundleAbs = fs.realpathSync(candidateBundleAbs);
-            } catch {
-                realBundleAbs = '';
+        let bundleLstat = null;
+        let bundleLstatFailed = false;
+        try {
+            bundleLstat = fs.lstatSync(candidateBundleAbs);
+        } catch (err) {
+            if (err && err.code === 'ENOENT') {
+                bundleLstat = null;
+            } else {
+                bundleLstatFailed = true;
             }
-            if (
-                bundleLstat.isSymbolicLink() ||
-                !realBundleAbs ||
-                !isPathStrictlyInside(realBundleAbs, realRepoDir)
-            ) {
-                findings.push({
-                    ruleId: 'BRICK_PATH_ESCAPE',
-                    brickId,
-                    file: relBundle,
-                    message: `Vendored brick "${brickId}" bundle.seal.json traverses a symbolic link`,
-                });
-                continue;
-            }
+        }
 
-            let parsedBundle;
-            try {
-                parsedBundle = JSON.parse(fs.readFileSync(realBundleAbs, 'utf8'));
-            } catch {
-                findings.push({
-                    ruleId: 'BRICK_SEAL_INVALID',
-                    brickId,
-                    file: relBundle,
-                    message: `Vendored bundle.seal.json for "${brickId}" contains invalid JSON`,
-                });
-                continue;
-            }
-
-            const sealRes = verifyBrickBundle(parsedBundle, {
-                trustedPublicKeyPem: entry.publicKeyPem || null,
+        if (bundleLstatFailed) {
+            findings.push({
+                ruleId: 'BRICK_PATH_ESCAPE',
+                brickId,
+                file: relBundle,
+                message: `Vendored brick "${brickId}" bundle.seal.json path could not be safely inspected`,
             });
-            if (
-                !sealRes.ok ||
-                parsedBundle?.lineage?.sourceHash !== entry.sourceHash ||
-                (entry.signature && parsedBundle?.attestation?.signature !== entry.signature)
-            ) {
-                findings.push({
-                    ruleId: 'BRICK_SEAL_INVALID',
-                    brickId,
-                    file: relBundle,
-                    message:
-                        sealRes?.error?.message ||
-                        `Cryptographic seal mismatch for vendored brick "${brickId}"`,
-                });
-            }
+            continue;
+        }
+
+        if (!bundleLstat) {
+            findings.push({
+                ruleId: 'BRICK_SEAL_MISSING',
+                brickId,
+                file: relBundle,
+                message: `Vendored brick "${brickId}" bundle.seal.json is missing`,
+            });
+            continue;
+        }
+
+        let realBundleAbs = '';
+        try {
+            realBundleAbs = fs.realpathSync(candidateBundleAbs);
+        } catch {
+            realBundleAbs = '';
+        }
+        if (
+            bundleLstat.isSymbolicLink() ||
+            !realBundleAbs ||
+            !isPathStrictlyInside(realBundleAbs, realRepoDir)
+        ) {
+            findings.push({
+                ruleId: 'BRICK_PATH_ESCAPE',
+                brickId,
+                file: relBundle,
+                message: `Vendored brick "${brickId}" bundle.seal.json traverses a symbolic link`,
+            });
+            continue;
+        }
+
+        let parsedBundle;
+        try {
+            parsedBundle = JSON.parse(fs.readFileSync(realBundleAbs, 'utf8'));
+        } catch {
+            findings.push({
+                ruleId: 'BRICK_SEAL_INVALID',
+                brickId,
+                file: relBundle,
+                message: `Vendored bundle.seal.json for "${brickId}" contains invalid JSON`,
+            });
+            continue;
+        }
+
+        const sealRes = verifyBrickBundle(parsedBundle, {
+            trustedPublicKeyPem: entry.publicKeyPem || null,
+        });
+        if (
+            !sealRes.ok ||
+            parsedBundle?.lineage?.sourceHash !== entry.sourceHash ||
+            (entry.signature && parsedBundle?.attestation?.signature !== entry.signature)
+        ) {
+            findings.push({
+                ruleId: 'BRICK_SEAL_INVALID',
+                brickId,
+                file: relBundle,
+                message:
+                    sealRes?.error?.message ||
+                    `Cryptographic seal mismatch for vendored brick "${brickId}"`,
+            });
         }
     }
 

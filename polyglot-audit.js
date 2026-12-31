@@ -105,9 +105,58 @@ const RESERVED_GITHUB_ROOTS = new Set([
  * @returns {string}
  */
 function stripCommentsPreservingLines(source = '') {
-    return String(source || '')
-        .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
-        .replace(/(?:\/\/|#).*$/gm, '');
+    const text = String(source || '');
+    const len = text.length;
+    let out = '';
+    let i = 0;
+    while (i < len) {
+        const ch = text[i];
+        const next = text[i + 1];
+        // Preserve string literal contents (single, double, backtick) so URLs like "https://..." never erase the line
+        if (ch === '"' || ch === "'" || ch === '`') {
+            const quote = ch;
+            out += ch;
+            i += 1;
+            while (i < len) {
+                const c = text[i];
+                out += c;
+                i += 1;
+                if (c === '\\' && i < len) {
+                    out += text[i];
+                    i += 1;
+                    continue;
+                }
+                if (c === quote) break;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if (ch === '/' && next === '*') {
+            out += '  ';
+            i += 2;
+            while (i < len) {
+                const c = text[i];
+                if (c === '*' && text[i + 1] === '/') {
+                    out += '  ';
+                    i += 2;
+                    break;
+                }
+                out += c === '\r' || c === '\n' ? c : ' ';
+                i += 1;
+            }
+            continue;
+        }
+        // Line comment // ... or # ...
+        if ((ch === '/' && next === '/') || ch === '#') {
+            while (i < len && text[i] !== '\n' && text[i] !== '\r') {
+                i += 1;
+            }
+            continue;
+        }
+        out += ch;
+        i += 1;
+    }
+    return out;
 }
 
 /**

@@ -107,13 +107,14 @@ function splitDiffGitHeaderPair(rest) {
  * @param {string} rawPath
  * @returns {string|null}
  */
-export function normalizeDiffRelativePath(rawPath) {
+export function normalizeDiffRelativePath(rawPath, options = {}) {
     if (!rawPath || typeof rawPath !== 'string') return null;
+    const stripDiffPrefix = options?.stripDiffPrefix !== false;
     let cleaned = unquoteGitDiffPath(rawPath);
     if (!cleaned || cleaned === '/dev/null' || cleaned.includes('\0')) return null;
     cleaned = cleaned.replace(/\\/g, '/');
     if (cleaned === 'a/dev/null' || cleaned === 'b/dev/null' || cleaned === '/dev/null') return null;
-    if (/^[ab]\//.test(cleaned)) {
+    if (stripDiffPrefix && /^[ab]\//.test(cleaned)) {
         cleaned = cleaned.slice(2);
     }
     cleaned = cleaned.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
@@ -133,12 +134,40 @@ export function normalizeDiffRelativePath(rawPath) {
 export function extractDiffTouchedFiles(diffText) {
     if (!diffText || typeof diffText !== 'string') return [];
     const seen = new Set();
+    let oldRem = 0;
+    let newRem = 0;
     for (const line of diffText.split(/\r?\n/)) {
+        if (oldRem > 0 || newRem > 0) {
+            if (line.startsWith(' ')) {
+                oldRem = Math.max(0, oldRem - 1);
+                newRem = Math.max(0, newRem - 1);
+            } else if (line.startsWith('-')) {
+                oldRem = Math.max(0, oldRem - 1);
+            } else if (line.startsWith('+')) {
+                newRem = Math.max(0, newRem - 1);
+            } else if (line.startsWith('\\')) {
+                // `\ No newline at end of file`
+            } else if (line.startsWith('diff --git ') || line.startsWith('@@ ')) {
+                oldRem = 0;
+                newRem = 0;
+            }
+            if (oldRem > 0 || newRem > 0 || line.startsWith(' ') || line.startsWith('-') || line.startsWith('+') || line.startsWith('\\')) {
+                continue;
+            }
+        }
+        const hunkMatch = /^@@\s+-\d+(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s+@@/.exec(line);
+        if (hunkMatch) {
+            oldRem = hunkMatch[1] === undefined ? 1 : Number(hunkMatch[1]);
+            newRem = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+            continue;
+        }
         if (line.startsWith('diff --git ')) {
+            oldRem = 0;
+            newRem = 0;
             const pair = splitDiffGitHeaderPair(line.slice(11));
             if (pair) {
-                const left = normalizeDiffRelativePath(pair[0]);
-                const right = normalizeDiffRelativePath(pair[1]);
+                const left = normalizeDiffRelativePath(pair[0], { stripDiffPrefix: true });
+                const right = normalizeDiffRelativePath(pair[1], { stripDiffPrefix: true });
                 if (left) seen.add(left);
                 if (right) seen.add(right);
             }
@@ -146,13 +175,13 @@ export function extractDiffTouchedFiles(diffText) {
         }
         const renameOrCopy = /^(?:rename|copy) (?:from|to)\s+(.+)$/.exec(line);
         if (renameOrCopy) {
-            const p = normalizeDiffRelativePath(renameOrCopy[1]);
+            const p = normalizeDiffRelativePath(renameOrCopy[1], { stripDiffPrefix: false });
             if (p) seen.add(p);
             continue;
         }
         const hdr = /^(?:---|\+\+\+)\s+([^\t\r\n]+)/.exec(line);
         if (hdr) {
-            const p = normalizeDiffRelativePath(hdr[1]);
+            const p = normalizeDiffRelativePath(hdr[1], { stripDiffPrefix: true });
             if (p) seen.add(p);
         }
     }
@@ -175,7 +204,29 @@ export function parseDiffOldHunks(diffText, options = {}) {
     if (!diffText || typeof diffText !== 'string') return out;
 
     let currentOldFile = null;
+    let oldRem = 0;
+    let newRem = 0;
     for (const line of diffText.split(/\r?\n/)) {
+        if (oldRem > 0 || newRem > 0) {
+            if (line.startsWith(' ')) {
+                oldRem = Math.max(0, oldRem - 1);
+                newRem = Math.max(0, newRem - 1);
+                continue;
+            }
+            if (line.startsWith('-')) {
+                oldRem = Math.max(0, oldRem - 1);
+                continue;
+            }
+            if (line.startsWith('+')) {
+                newRem = Math.max(0, newRem - 1);
+                continue;
+            }
+            if (line.startsWith('\\')) {
+                continue;
+            }
+            oldRem = 0;
+            newRem = 0;
+        }
         if (line.startsWith('diff --git ')) {
             currentOldFile = null;
             continue;
@@ -183,14 +234,17 @@ export function parseDiffOldHunks(diffText, options = {}) {
         const fromMatch = /^---\s+([^\t\r\n]+)/.exec(line);
         if (fromMatch) {
             const raw = fromMatch[1].trim();
-            currentOldFile = raw === '/dev/null' ? null : normalizeDiffRelativePath(raw);
+            currentOldFile = raw === '/dev/null' ? null : normalizeDiffRelativePath(raw, { stripDiffPrefix: true });
             continue;
         }
-        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+\d+(?:,\d+)?\s+@@/.exec(line);
-        if (hunkMatch && currentOldFile) {
+        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s+@@/.exec(line);
+        if (hunkMatch) {
             const start = Number(hunkMatch[1]);
             const count = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
-            if (Number.isInteger(start) && start >= 1 && count > 0) {
+            const newCount = hunkMatch[3] === undefined ? 1 : Number(hunkMatch[3]);
+            oldRem = count;
+            newRem = newCount;
+            if (currentOldFile && Number.isInteger(start) && start >= 1 && count > 0) {
                 if (!Object.hasOwn(out, currentOldFile)) out[currentOldFile] = [];
                 out[currentOldFile].push([start, start + Math.min(count, maxHunkLines) - 1]);
             }
@@ -283,7 +337,7 @@ export function evaluateCoChangeRules(params = {}) {
 
     const touchedSet = new Set(extractDiffTouchedFiles(diff));
     for (const f of extraFiles) {
-        const norm = normalizeDiffRelativePath(f);
+        const norm = normalizeDiffRelativePath(f, { stripDiffPrefix: false });
         if (norm) touchedSet.add(norm);
     }
     const touchedFiles = Array.from(touchedSet);

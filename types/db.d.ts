@@ -46,7 +46,7 @@ export declare function getDb(): SqliteDatabaseInstance;
 export declare function run(
     sql: string,
     params?: unknown[]
-): { lastInsertRowid: number; changes: number };
+): { lastInsertRowid: number; lastInsertRowidBigInt: bigint; changes: number };
 
 export declare function query<TRow = Record<string, any>>(sql: string, params?: unknown[]): TRow[];
 

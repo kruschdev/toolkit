@@ -24,6 +24,7 @@ import {
 } from '../catalog.js';
 import { attachGracefulShutdown } from '../http.js';
 import { scanDirectoryImportGraph, evaluateImportRatchet } from '../ast.js';
+import { DEFAULT_TOOLKIT_LAYER_RULES } from '../scripts/verify-import-ratchet.js';
 import { scaffoldProject } from '../scaffold.js';
 import { scoutHomelabLegoCandidates } from '../lego-scout.js';
 import {
@@ -225,7 +226,12 @@ function parseCliArgs(argv = []) {
             flags.missingValueFlags.push(flagToken);
             return { nextIdx: idx, value: '' };
         }
-        return { nextIdx: idx + 1, value: nextRaw.trim() };
+        const val = nextRaw.trim();
+        if (!val) {
+            flags.missingValueFlags.push(flagToken);
+            return { nextIdx: idx + 1, value: '' };
+        }
+        return { nextIdx: idx + 1, value: val };
     };
 
     for (let i = 0; i < argv.length; i++) {
@@ -252,45 +258,57 @@ function parseCliArgs(argv = []) {
             i = c.nextIdx;
             flags.runtime = c.value;
         } else if (token.startsWith('--runtime=')) {
-            flags.runtime = token.slice('--runtime='.length).trim();
+            const val = token.slice('--runtime='.length).trim();
+            if (!val) flags.missingValueFlags.push('--runtime');
+            else flags.runtime = val;
         } else if (token === '--name') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             flags.name = c.value;
         } else if (token.startsWith('--name=')) {
-            flags.name = token.slice('--name='.length).trim();
+            const val = token.slice('--name='.length).trim();
+            if (!val) flags.missingValueFlags.push('--name');
+            else flags.name = val;
         } else if (token === '--port') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             if (c.value) flags.port = Number(c.value);
         } else if (token.startsWith('--port=')) {
-            flags.port = Number(token.slice('--port='.length));
+            const rawVal = token.slice('--port='.length).trim();
+            if (!rawVal) flags.missingValueFlags.push('--port');
+            else flags.port = Number(rawVal);
         } else if (token === '--min-projects') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             if (c.value) flags.minProjects = Number(c.value);
         } else if (token.startsWith('--min-projects=')) {
-            flags.minProjects = Number(token.slice('--min-projects='.length));
+            const rawVal = token.slice('--min-projects='.length).trim();
+            if (!rawVal) flags.missingValueFlags.push('--min-projects');
+            else flags.minProjects = Number(rawVal);
         } else if (token === '--expires-days') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             if (c.value) flags.expiresDays = Number(c.value);
         } else if (token.startsWith('--expires-days=')) {
-            flags.expiresDays = Number(token.slice('--expires-days='.length));
+            const rawVal = token.slice('--expires-days='.length).trim();
+            if (!rawVal) flags.missingValueFlags.push('--expires-days');
+            else flags.expiresDays = Number(rawVal);
         } else if (token === '--auth-token') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             if (c.value) flags.authTokens.push(c.value);
         } else if (token.startsWith('--auth-token=')) {
             const tok = token.slice('--auth-token='.length).trim();
-            if (tok) flags.authTokens.push(tok);
+            if (!tok) flags.missingValueFlags.push('--auth-token');
+            else flags.authTokens.push(tok);
         } else if (token === '--cors-origin') {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
             if (c.value) flags.corsOrigins.push(c.value);
         } else if (token.startsWith('--cors-origin=')) {
             const orig = token.slice('--cors-origin='.length).trim();
-            if (orig) flags.corsOrigins.push(orig);
+            if (!orig) flags.missingValueFlags.push('--cors-origin');
+            else flags.corsOrigins.push(orig);
         } else if (Object.hasOwn(stringFlagMap, token)) {
             const c = consumeNextArgValue(token, i);
             i = c.nextIdx;
@@ -300,7 +318,12 @@ function parseCliArgs(argv = []) {
             if (eqIdx > 0) {
                 const prefix = token.slice(0, eqIdx);
                 if (Object.hasOwn(stringFlagMap, prefix)) {
-                    flags[stringFlagMap[prefix]] = token.slice(eqIdx + 1).trim();
+                    const val = token.slice(eqIdx + 1).trim();
+                    if (!val) {
+                        flags.missingValueFlags.push(prefix);
+                    } else {
+                        flags[stringFlagMap[prefix]] = val;
+                    }
                     continue;
                 }
             }
@@ -769,11 +792,46 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         let savedPaths = null;
         if (flags.out) {
             const outDir = path.resolve(flags.out);
-            fs.mkdirSync(outDir, { recursive: true });
             const privPath = path.join(outDir, 'brick-signing.key.pem');
             const pubPath = path.join(outDir, 'brick-signing.pub.pem');
-            fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600 });
-            fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, 'utf8');
+            const pathExists = (p) => {
+                try {
+                    fs.lstatSync(p);
+                    return true;
+                } catch (err) {
+                    return err?.code !== 'ENOENT';
+                }
+            };
+            if (!flags.force && (pathExists(privPath) || pathExists(pubPath))) {
+                const payload = errOut(
+                    'KEY_FILE_EXISTS',
+                    `Refusing to overwrite existing signing key file(s) in ${outDir} (pass --force to overwrite)`,
+                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            let wrotePriv = false;
+            try {
+                fs.mkdirSync(outDir, { recursive: true });
+                const writeFlag = flags.force ? 'w' : 'wx';
+                fs.writeFileSync(privPath, keyRes.data.privateKeyPem, { mode: 0o600, flag: writeFlag });
+                wrotePriv = true;
+                fs.writeFileSync(pubPath, keyRes.data.publicKeyPem, { encoding: 'utf8', flag: writeFlag });
+            } catch (err) {
+                if (wrotePriv && !flags.force) {
+                    try {
+                        fs.unlinkSync(privPath);
+                    } catch {}
+                }
+                const payload = errOut(
+                    err?.code === 'EEXIST' ? 'KEY_FILE_EXISTS' : 'IO_ERROR',
+                    `Failed to write signing key files: ${err.message}`,
+                    { privateKeyPath: privPath, publicKeyPath: pubPath }
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
             savedPaths = { privateKeyPath: privPath, publicKeyPath: pubPath };
         }
         const payload = okOut(keyRes.summary, {
@@ -813,15 +871,29 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             emitResponse(payload, flags.json, [], writeOut, writeErr);
             return { exitCode: 1, payload };
         }
-        const source =
-            typeof specObj.source === 'string'
-                ? specObj.source
-                : specObj.sourceFile
-                  ? fs.readFileSync(path.resolve(path.dirname(specAbs), specObj.sourceFile), 'utf8')
-                  : '';
-        const privateKeyPem = flags.key
-            ? fs.readFileSync(path.resolve(flags.key), 'utf8')
-            : specObj.privateKeyPem || '';
+        let source = '';
+        let privateKeyPem = '';
+        try {
+            source =
+                typeof specObj.source === 'string'
+                    ? specObj.source
+                    : specObj.sourceFile
+                      ? fs.readFileSync(path.resolve(path.dirname(specAbs), specObj.sourceFile), 'utf8')
+                      : '';
+        } catch (err) {
+            const payload = errOut(err?.code === 'ENOENT' ? 'ENOENT' : 'IO_ERROR', `Failed to read spec sourceFile: ${err.message}`);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
+        try {
+            privateKeyPem = flags.key
+                ? fs.readFileSync(path.resolve(flags.key), 'utf8')
+                : specObj.privateKeyPem || '';
+        } catch (err) {
+            const payload = errOut(err?.code === 'ENOENT' ? 'ENOENT' : 'IO_ERROR', `Failed to read signing key file: ${err.message}`);
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
         const sealRes = await sealBrick({
             ...specObj,
             source,
@@ -894,7 +966,19 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             return { exitCode: 1, payload };
         }
         const bundle = bundleParsed.value;
-        const trustedPublicKeyPem = flags.pubKey ? fs.readFileSync(path.resolve(flags.pubKey), 'utf8') : null;
+        let trustedPublicKeyPem = null;
+        if (flags.pubKey) {
+            try {
+                trustedPublicKeyPem = fs.readFileSync(path.resolve(flags.pubKey), 'utf8');
+            } catch (err) {
+                const payload = errOut(
+                    err?.code === 'ENOENT' ? 'ENOENT' : 'IO_ERROR',
+                    `Failed to read public key file: ${err.message}`
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+        }
         const verifyRes = verifyBrickBundle(bundle, { trustedPublicKeyPem });
         if (!verifyRes.ok) {
             const payload = errOut(
@@ -988,10 +1072,34 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
             return { exitCode: 1, payload };
         }
         const bundle = bundleParsed.value;
-        const bindingSource =
-            flags.binding && fs.existsSync(path.resolve(flags.binding))
-                ? fs.readFileSync(path.resolve(flags.binding), 'utf8')
-                : null;
+        let bindingSource = null;
+        if (flags.binding) {
+            const bindingAbs = path.resolve(flags.binding);
+            let bindingStat = null;
+            try {
+                bindingStat = fs.statSync(bindingAbs);
+            } catch {
+                bindingStat = null;
+            }
+            if (!bindingStat || !bindingStat.isFile()) {
+                const payload = errOut(
+                    'ENOENT',
+                    `Binding file not found or not a regular file: ${bindingAbs}`
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+            try {
+                bindingSource = fs.readFileSync(bindingAbs, 'utf8');
+            } catch (err) {
+                const payload = errOut(
+                    err?.code === 'ENOENT' ? 'ENOENT' : 'IO_ERROR',
+                    `Failed to read binding file: ${err.message}`
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
+        }
         let localSample = undefined;
         if (flags.sample) {
             const sampleParsed = readJsonFileOrInline(flags.sample, { allowInline: true, label: '--sample' });
@@ -1340,6 +1448,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         if (sub === 'inspect') {
             const filter = positionals[2] || flags.runtime || flags.query || '';
             const eqRes = resolveCrossStackCatalogEquivalents(filter);
+            if (filter && !eqRes.ok) {
+                const payload = errOut(
+                    eqRes.error?.code || 'UNKNOWN_CATALOG_TARGET',
+                    eqRes.error?.message || `Unknown catalog target "${filter}"`,
+                    eqRes.error?.details ?? null
+                );
+                emitResponse(payload, flags.json, [], writeOut, writeErr);
+                return { exitCode: 1, payload };
+            }
             const payload = okOut('Inspected 4-axis Brick Exchange ontology and cross-stack catalog', {
                 stacks: ONTOLOGY_STACKS,
                 ports: ONTOLOGY_DATA_PORTS,
@@ -1524,17 +1641,29 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         const dirs = flags.dirs
             ? flags.dirs.split(',').map((s) => s.trim()).filter(Boolean)
             : undefined;
-        const scanned = scanDirectoryImportGraph({
-            rootDir: targetDir,
-            ...(dirs ? { dirs } : {}),
-            includeTests: false
-        });
-        const report = evaluateImportRatchet({
-            graph: scanned.graph,
-            relativeEdges: scanned.relativeEdges,
-            baseline,
-            strictStale: flags.strictStale
-        });
+        let scanned;
+        let report;
+        try {
+            scanned = scanDirectoryImportGraph({
+                rootDir: targetDir,
+                ...(dirs ? { dirs } : {}),
+                includeTests: false
+            });
+            report = evaluateImportRatchet({
+                graph: scanned.graph,
+                relativeEdges: scanned.relativeEdges,
+                rules: DEFAULT_TOOLKIT_LAYER_RULES,
+                baseline,
+                strictStale: flags.strictStale
+            });
+        } catch (err) {
+            const payload = errOut(
+                'IMPORT_RATCHET_ERROR',
+                `Import ratchet failed in ${targetDir}: ${err instanceof Error ? err.message : String(err)}`
+            );
+            emitResponse(payload, flags.json, [], writeOut, writeErr);
+            return { exitCode: 1, payload };
+        }
         const data = {
             rootDir: targetDir,
             filesScanned: scanned.files.length,
@@ -1571,9 +1700,19 @@ const isMain =
     Boolean(process.argv[1]) &&
     resolveRealPath(fileURLToPath(import.meta.url)) === resolveRealPath(process.argv[1]);
 if (isMain) {
-    const { exitCode } = await runCli(process.argv.slice(2));
-    if (exitCode !== 0) {
-        process.exitCode = exitCode;
+    try {
+        const { exitCode } = await runCli(process.argv.slice(2));
+        if (exitCode !== 0) {
+            process.exitCode = exitCode;
+        }
+    } catch (err) {
+        const rawArgs = process.argv.slice(2);
+        const payload = errOut(
+            err?.code === 'ENOENT' ? 'ENOENT' : 'CLI_ERROR',
+            err instanceof Error ? err.message : String(err)
+        );
+        emitResponse(payload, rawArgs.includes('--json'), []);
+        process.exitCode = 1;
     }
 }
 

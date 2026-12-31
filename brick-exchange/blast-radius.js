@@ -226,10 +226,16 @@ function parseFileSymbolsAndImports(source, relPath) {
         }
     }
 
+    const starReExports = [];
+
     // `export * from './x.js'`
     for (const m of cleaned.matchAll(/\bexport\s*\*\s*(?:as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+)?from\s*['"]([^'"]+)['"]/g)) {
-        if (m[1]) exportsSet.add(m[1]);
-        imports.push({ specifier: m[2], importedNames: [] });
+        if (m[1]) {
+            exportsSet.add(m[1]);
+        } else {
+            starReExports.push(m[2].trim());
+        }
+        imports.push({ specifier: m[2].trim(), importedNames: [] });
     }
 
     // CommonJS `exports.foo = ...` / `module.exports.foo = ...`
@@ -237,9 +243,10 @@ function parseFileSymbolsAndImports(source, relPath) {
         exportsSet.add(m[1]);
     }
 
-    // ESM static imports: `import def, { a, b as c } from './mod.js'`
+    // ESM static imports: bounded to their own statement so side-effect `import './boot.js';`
+    // never bleeds into the following `import { x } from './util.js';`.
     for (const m of cleaned.matchAll(
-        /\bimport\s+(?!type\b)([\s\S]*?)\s+from\s*['"]([^'"]+)['"]/g
+        /(?:^|[;\n}])\s*import(?:\s+(?!type\b)|\s*(?=\{|\*))((?:\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)(?:\s*,\s*(?:\{[^};]*\}|\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*))?|\{[^};]*\})\s*from\s*['"]([^'"]+)['"]/g
     )) {
         const clause = m[1].trim();
         const specifier = m[2].trim();
@@ -248,7 +255,7 @@ function parseFileSymbolsAndImports(source, relPath) {
         if (braceMatch) {
             for (const item of braceMatch[1].split(',')) {
                 const token = item.trim();
-                if (!token || /^type\s+/.test(token)) continue;
+                if (!token || /^type\s+(?!as\b)/.test(token)) continue;
                 const origName = token.split(/\s+as\s+/)[0].trim();
                 if (origName) names.push(origName);
             }
@@ -271,6 +278,7 @@ function parseFileSymbolsAndImports(source, relPath) {
     return {
         exports: [...exportsSet].sort(),
         hasDefaultExport,
+        starReExports,
         imports
     };
 }
@@ -348,9 +356,13 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
 
     /** @type {Map<string, string>} */
     const fileContents = new Map();
+    /** @type {Set<string>} */
+    const visitedDirs = new Set();
 
     const walk = (currentDir) => {
         if (fileContents.size >= maxFiles) return;
+        if (visitedDirs.has(currentDir)) return;
+        visitedDirs.add(currentDir);
         const entries = fs
             .readdirSync(currentDir, { withFileTypes: true })
             .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -378,7 +390,9 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             }
 
             if (st.isDirectory()) {
-                walk(realCandidate);
+                if (!visitedDirs.has(realCandidate)) {
+                    walk(realCandidate);
+                }
             } else if (st.isFile() && st.size <= 524_288) {
                 const ext = path.extname(entry.name).toLowerCase();
                 if (!SCANNABLE_CODE_EXTENSIONS.has(ext)) continue;
@@ -402,6 +416,8 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
     const repoFileSet = new Set(fileContents.keys());
     /** @type {Record<string, { exports: string[], hasDefaultExport: boolean }>} */
     const symbolsByFile = {};
+    /** @type {Map<string, string[]>} */
+    const starReExportsByFile = new Map();
     /** @type {Array<{ from: string, to: string, importedNames: string[] }>} */
     const edges = [];
     const seenEdgeKey = new Set();
@@ -412,6 +428,17 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
             exports: parsed.exports,
             hasDefaultExport: parsed.hasDefaultExport
         };
+
+        const resolvedStars = [];
+        for (const starSpec of parsed.starReExports || []) {
+            const starTarget = resolveRelativeImportTarget(relPath, starSpec, repoFileSet);
+            if (starTarget && starTarget !== relPath && !resolvedStars.includes(starTarget)) {
+                resolvedStars.push(starTarget);
+            }
+        }
+        if (resolvedStars.length > 0) {
+            starReExportsByFile.set(relPath, resolvedStars.sort());
+        }
 
         for (const imp of parsed.imports) {
             const target = resolveRelativeImportTarget(relPath, imp.specifier, repoFileSet);
@@ -430,6 +457,27 @@ export function extractRepoAstGraph(realRepoDir, options = {}) {
                 to: target,
                 importedNames: [...new Set(imp.importedNames)].sort()
             });
+        }
+    }
+
+    // Resolve transitive `export * from` symbol sets (cycle-guarded; `default` excluded per ESM spec)
+    const resolveTransitiveExports = (filePath, visited = new Set()) => {
+        if (visited.has(filePath)) return new Set();
+        visited.add(filePath);
+        const direct = symbolsByFile[filePath]?.exports || [];
+        const merged = new Set(direct);
+        for (const starTarget of starReExportsByFile.get(filePath) || []) {
+            for (const sym of resolveTransitiveExports(starTarget, visited)) {
+                if (sym !== 'default') merged.add(sym);
+            }
+        }
+        return merged;
+    };
+
+    for (const relPath of repoFileSet) {
+        if (starReExportsByFile.has(relPath)) {
+            const resolved = [...resolveTransitiveExports(relPath)].sort();
+            symbolsByFile[relPath].exports = resolved;
         }
     }
 
@@ -463,24 +511,31 @@ function buildCausalHopChains(changedFiles, edges, chokeSet) {
     const hop2Set = new Set();
     const hopPaths = [];
 
+    // Collect the complete hop-1 set before traversing hop-2 so no node is placed in both hops
+    /** @type {Array<{ h0: string, h1: string }>} */
+    const hop1Pairs = [];
     for (const h0 of hop0Set) {
         const callers1 = [...(inbound.get(h0) || [])].sort();
         for (const h1 of callers1) {
             if (hop0Set.has(h1)) continue;
             hop1Set.add(h1);
-            const callers2 = [...(inbound.get(h1) || [])].sort();
-            let pushedTwoHop = false;
-            if (!chokeSet.has(h1)) {
-                for (const h2 of callers2) {
-                    if (hop0Set.has(h2) || hop1Set.has(h2)) continue;
-                    hop2Set.add(h2);
-                    hopPaths.push(`${h0} -> ${h1} -> ${h2}`);
-                    pushedTwoHop = true;
-                }
+            hop1Pairs.push({ h0, h1 });
+        }
+    }
+
+    for (const { h0, h1 } of hop1Pairs) {
+        const callers2 = [...(inbound.get(h1) || [])].sort();
+        let pushedTwoHop = false;
+        if (!chokeSet.has(h1)) {
+            for (const h2 of callers2) {
+                if (hop0Set.has(h2) || hop1Set.has(h2)) continue;
+                hop2Set.add(h2);
+                hopPaths.push(`${h0} -> ${h1} -> ${h2}`);
+                pushedTwoHop = true;
             }
-            if (!pushedTwoHop) {
-                hopPaths.push(`${h0} -> ${h1}`);
-            }
+        }
+        if (!pushedTwoHop) {
+            hopPaths.push(`${h0} -> ${h1}`);
         }
     }
 
@@ -552,9 +607,9 @@ export function analyzeBrickBlastRadius(options = {}) {
         tool
     });
 
-    const impactedProtectedFiles = [...chains.hop1Dependents, ...chains.hop2Dependents].filter((f) =>
-        protectedSet.has(f)
-    );
+    const impactedProtectedFiles = [
+        ...new Set([...chains.hop1Dependents, ...chains.hop2Dependents])
+    ].filter((f) => protectedSet.has(f));
     const directlyMutatedProtectedFiles = normalizedChanged.filter((f) => protectedSet.has(f));
 
     return okEnvelope(
@@ -763,10 +818,14 @@ export async function verifyTwoHopBlastRadius(options = {}) {
 
     const brokenExports = [];
     for (const edge of afterGraph.edges) {
-        if (!editedPaths.includes(edge.to)) continue;
+        const targetEdited = editedPaths.includes(edge.to);
+        const beforeSymbols = new Set(beforeGraph.symbolsByFile[edge.to]?.exports || []);
         const targetSymbols = new Set(afterGraph.symbolsByFile[edge.to]?.exports || []);
+        const targetExportsShrank =
+            !targetEdited && [...beforeSymbols].some((sym) => !targetSymbols.has(sym));
+        if (!targetEdited && !targetExportsShrank) continue;
         for (const importedSym of edge.importedNames) {
-            if (!targetSymbols.has(importedSym)) {
+            if (!targetSymbols.has(importedSym) && (targetEdited || beforeSymbols.has(importedSym))) {
                 brokenExports.push({
                     changedFile: edge.to,
                     callerFile: edge.from,
@@ -835,6 +894,8 @@ export async function verifyTwoHopBlastRadius(options = {}) {
         const markerResult = sandboxRes.data?.result;
         const invariantFailed =
             !sandboxRes.ok ||
+            sandboxRes.data?.passed === false ||
+            (typeof sandboxRes.data?.exitCode === 'number' && sandboxRes.data.exitCode !== 0) ||
             (markerResult && typeof markerResult === 'object' && markerResult.passed === false);
 
         if (invariantFailed) {
@@ -861,7 +922,7 @@ export async function verifyTwoHopBlastRadius(options = {}) {
                 hop2Dependents: chains.hop2Dependents,
                 hopPaths: chains.hopPaths,
                 dynamicCheckExecuted: true,
-                invariantResult: markerResult ?? { exitCode: 0 }
+                invariantResult: markerResult ?? { exitCode: sandboxRes.data?.exitCode ?? 0 }
             }
         );
     } finally {

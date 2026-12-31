@@ -221,6 +221,7 @@ export declare function recordPageVideo(
 export interface DualPricingResult {
     contractorCost: number;
     customerPrice: number;
+    markupPct: number;
     profit: number;
     marginPct: number;
 }
@@ -231,10 +232,17 @@ export interface ConfidenceFactorRange {
     high: number;
 }
 
+export interface ConfidenceValueRange {
+    value: number;
+    confidence?: number;
+}
+
 export interface ConfidenceEnvelopeResult<TResult = number> {
+    best: TResult;
     low: TResult;
     mid: TResult;
     high: TResult;
+    confidence?: number;
 }
 
 export declare function applyWaste(baseQty: number, wastePct: number): number;
@@ -242,14 +250,22 @@ export declare function round2(val: number): number;
 export declare function contractorCost(materialCost: number, laborCost: number): number;
 export declare function customerPrice(cost: number, markupPct: number): number;
 export declare function calcDualPricing(contractorCostVal: number, markupPct: number): DualPricingResult;
+export declare function findCatalogPrice<
+    TItem extends { item_type?: string; description?: string; price_per_unit: TPrice },
+    TPrice = number
+>(
+    catalog: ReadonlyArray<TItem>,
+    itemType: string,
+    descSubstring?: string | null
+): TItem['price_per_unit'] | null;
 export declare function findCatalogPrice(
     catalog: ReadonlyArray<Record<string, any>>,
     itemType: string,
     descSubstring?: string | null
-): Record<string, any> | null;
+): any;
 export declare function confidenceEnvelope<TResult = number>(
     calcFn: (factors: Record<string, number>) => TResult,
-    factors: Record<string, ConfidenceFactorRange | number>
+    factors: Record<string, ConfidenceFactorRange | ConfidenceValueRange | number>
 ): ConfidenceEnvelopeResult<TResult>;
 
 // ============================================================================
@@ -312,6 +328,7 @@ export declare function calibrateChoiceLogprobs(
     probabilities: Record<string, number>;
     margin: number;
     rawLogprobs: Record<string, number>;
+    matchedLogprobs?: boolean;
     [key: string]: any;
 };
 
@@ -478,7 +495,7 @@ export declare function evaluatePairwise(
     prompt: string,
     responseA: string,
     responseB: string,
-    criteria: string,
+    criteria: readonly string[],
     config?: LlmConfig,
     options?: LlmChatOptions
 ): Promise<Record<string, any>>;
@@ -486,7 +503,7 @@ export declare function evaluatePairwise(
 export declare function evaluateDirect(
     prompt: string,
     response: string,
-    criterion: string,
+    criterion: { name: string; description: string },
     maxScore: number,
     config?: LlmConfig,
     options?: LlmChatOptions
@@ -503,7 +520,7 @@ export declare class VideoEvidenceSegment {
 export declare class EvidenceGroundingEngine {
     constructor(propertyId?: string);
     indexEvidence(segment: VideoEvidenceSegment | Record<string, any>): VideoEvidenceSegment;
-    bulkIndex(segments: ReadonlyArray<VideoEvidenceSegment | Record<string, any>>): number;
+    bulkIndex(segments: ReadonlyArray<VideoEvidenceSegment | Record<string, any>>): VideoEvidenceSegment[];
     findEvidence(filter?: {
         entities?: string[];
         queryText?: string;
@@ -512,7 +529,7 @@ export declare class EvidenceGroundingEngine {
     formatGroundedAnswer(
         answerText: string,
         evidenceList?: ReadonlyArray<VideoEvidenceSegment | Record<string, any>>
-    ): Record<string, any>;
+    ): string;
     toJSON(): Record<string, any>;
     static fromJSON(json: string | Record<string, any>): EvidenceGroundingEngine;
 }
@@ -523,10 +540,10 @@ export declare class EvidenceGroundingEngine {
 export declare const HARNESS_SUBSYSTEMS: ReadonlyArray<Record<string, any>>;
 export declare const HARDLINE_POLICY_RULES: ReadonlyArray<Record<string, any>>;
 
-export declare function deobfuscateShellCommand(command: string): Record<string, any>;
+export declare function deobfuscateShellCommand(command: string): string;
 export declare function validatePolicyRuleExamples(
-    rules?: ReadonlyArray<Record<string, any>>
-): Record<string, any>;
+    rules: ReadonlyArray<Record<string, any>>
+): { valid: true; rulesChecked: number; examplesVerified: number };
 export declare function createFrozenPolicyFloor(options?: Record<string, any>): Record<string, any>;
 export declare function delimitUntrustedContent(
     content: string,
@@ -567,7 +584,7 @@ export declare class ActionFlowVector {
 export declare class ActionFlowSequence {
     constructor(sequenceId?: string);
     addVector(vec: ActionFlowVector | Record<string, any>): ActionFlowVector;
-    addVectors(vecs: ReadonlyArray<ActionFlowVector | Record<string, any>>): number;
+    addVectors(vecs: ReadonlyArray<ActionFlowVector | Record<string, any>>): ActionFlowVector[];
     getTotalDisplacement(): Record<string, number>;
     getVectorsAtTime(t: number): ActionFlowVector[];
     [key: string]: any;
@@ -577,7 +594,7 @@ export declare class HydraWorldModelEngine {
     constructor(options?: Record<string, any>);
     predictForward(
         initialState: Record<string, any>,
-        actionFlow: ActionFlowSequence | Record<string, any>
+        actionFlow: ActionFlowSequence | ReadonlyArray<ActionFlowVector | Record<string, any>> | Record<string, any>
     ): Record<string, any>;
     extractInverseActionFlow(demonstration: Record<string, any>): ActionFlowSequence;
     [key: string]: any;
@@ -647,16 +664,18 @@ export declare class MatterportMeshMetadata {
         faceCount?: number;
         unit?: string;
     });
-    addSweep(sweep: MatterportSweepStation | Record<string, any>): void;
+    addSweep(sweep: MatterportSweepStation | Record<string, any>): MatterportSweepStation;
     [key: string]: any;
 }
 
 export declare class MatterportImporter {
     constructor(options?: Record<string, any>);
-    parseSweepGraph(sweepData: Record<string, any>): MatterportMeshMetadata;
+    parseSweepGraph(
+        sweepData: string | Record<string, any> | ReadonlyArray<Record<string, any>>
+    ): MatterportSweepStation[];
     fuseWithSpatialGraph(
-        matterportMeta: MatterportMeshMetadata,
-        spatialGraph: SpatialKnowledgeGraph
+        matterportMeta: MatterportMeshMetadata | Record<string, any>,
+        spatialGraph?: SpatialKnowledgeGraph | null
     ): Record<string, any>;
     createPassportBundle(params: {
         modelId: string;
@@ -681,19 +700,33 @@ export declare function supersedeMemoryRecord(
     oldRecord: Record<string, any>,
     newRecordData: Record<string, any>,
     reason?: string
-): { supersededOld: Record<string, any>; activeNew: Record<string, any>; [key: string]: any };
+): {
+    updatedOld: Record<string, any>;
+    createdNew: Record<string, any>;
+    supersededOld?: Record<string, any>;
+    activeNew?: Record<string, any>;
+    [key: string]: any;
+};
 
 export declare function buildMemoryLineage(
     memories: ReadonlyArray<Record<string, any>> | undefined,
-    memoryId: string
-): Array<Record<string, any>>;
+    memoryId: string | number
+): {
+    target: Record<string, any> | null;
+    ancestors: Array<Record<string, any>>;
+    descendants: Array<Record<string, any>>;
+};
 
 export declare class MemoryInvalidationEngine {
     constructor(initialMemories?: ReadonlyArray<Record<string, any>>);
     addMemory(memory: Record<string, any>): Record<string, any>;
-    invalidateMemory(memoryId: string, reason?: string): boolean;
+    invalidateMemory(memoryId: string, reason?: string): Record<string, any>;
     getActiveMemories(filter?: Record<string, any>): Array<Record<string, any>>;
-    getLineage(memoryId: string): Array<Record<string, any>>;
+    getLineage(memoryId: string | number): {
+        target: Record<string, any> | null;
+        ancestors: Array<Record<string, any>>;
+        descendants: Array<Record<string, any>>;
+    };
     detectContradictions(newFactText: string, llmConfig?: LlmConfig): Promise<Record<string, any>>;
 }
 
@@ -876,14 +909,24 @@ export declare function prunePostRetrieval(
 ): Record<string, any>;
 
 export declare function prunePreSynthesis(
-    documents: ReadonlyArray<Record<string, any> | string>,
+    documents: string | ReadonlyArray<string | { text?: string; content?: string; [key: string]: any }>,
     options?: Record<string, any>
 ): Record<string, any>;
 
 export declare function shouldActivateMemory(
     query?: string,
     options?: Record<string, any>
-): { activate: boolean; reason: string; confidence?: number; [key: string]: any };
+): {
+    shouldActivate: boolean;
+    activate: boolean;
+    activationStrength?: 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH';
+    rationale: string;
+    reason: string;
+    domainCategory?: string | null;
+    tokensSavedEst?: number;
+    confidence?: number;
+    [key: string]: any;
+};
 
 export declare function createKnowledgeBoundaryRouter(
     config?: Record<string, any>
@@ -921,10 +964,10 @@ export declare function calculateSkillStateSavings(
     skillSpecTokens?: number
 ): SkillStateSavingsResult;
 
-export declare function createSkillStateManager(options?: {
+export declare function createSkillStateManager(options: {
     skillSpec: string;
     initialState?: Record<string, any>;
-    stateValidator?: ((state: Record<string, any>) => boolean | Record<string, any>) | null;
+    stateValidator?: ((newState: Record<string, any>, prevState: Record<string, any>, delta: Record<string, any>) => boolean | Record<string, any>) | null;
     maxSnapshots?: number;
 }): Record<string, any>;
 
@@ -953,7 +996,7 @@ export declare function stageSkillForMonorepo(
 
 export declare function createExecutableSkillContract(
     skillMarkdown: string,
-    validationHarnessCode?: string
+    validationHarnessCode?: string | ((...args: any[]) => any)
 ): Record<string, any>;
 
 export declare function routeDiverseSkills(
@@ -968,7 +1011,7 @@ export declare function routeDiverseSkills(
 export declare function applySkillPatch(
     filePath: string,
     edits: ReadonlyArray<Record<string, any>>
-): Promise<Record<string, any>>;
+): Promise<string>;
 
 export declare function proposeSkillEdits(
     trajectories: ReadonlyArray<Record<string, any>>,
@@ -976,7 +1019,12 @@ export declare function proposeSkillEdits(
     budget: number,
     config?: LlmConfig,
     options?: LlmChatOptions
-): Promise<Record<string, any>>;
+): Promise<Array<{
+    op: 'append' | 'insert_after' | 'replace' | 'delete' | (string & {});
+    target?: string;
+    content?: string;
+    [key: string]: any;
+}>>;
 
 export declare function runValidationGate(
     filePath: string,
@@ -1002,11 +1050,15 @@ export declare class VideoTokenBlock {
 
 export declare class SparsePROptimizer {
     constructor(options?: Record<string, any>);
+    static cosineSimilarity(vecA: readonly number[], vecB: readonly number[]): number;
     partitionSupport(
         blocks: ReadonlyArray<VideoTokenBlock>,
         queryVector: readonly number[]
     ): Record<string, any>;
-    reconstructResidual(sparseResidual: Record<string, any>, embeddingDim?: number): any;
+    reconstructResidual(
+        sparseResidual: ReadonlyArray<VideoTokenBlock | Record<string, any>>,
+        embeddingDim?: number
+    ): { residualBiasVector: number[]; reconstructedEnergy: number };
     executePipeline(
         tokenBlocks: ReadonlyArray<VideoTokenBlock>,
         queryEmbedding: readonly number[]
@@ -1045,14 +1097,21 @@ export declare class InfrastructureEdge {
 export declare class SpatialKnowledgeGraph {
     constructor(propertyId?: string);
     addNode(nodeData: SpatialNode | Record<string, any>): SpatialNode;
-    getNode(id: string): SpatialNode | undefined;
+    getNode(id: string): SpatialNode | null;
     addEdge(edgeData: InfrastructureEdge | Record<string, any>): InfrastructureEdge;
-    traceUpstream(targetNodeId: string, relationType?: string | null): SpatialNode[];
-    traceDownstream(startNodeId: string, relationType?: string): SpatialNode[];
+    traceUpstream(
+        targetNodeId: string,
+        relationType?: string | null
+    ): Array<{ node: SpatialNode; edge: InfrastructureEdge | null }>;
+    traceDownstream(
+        startNodeId: string,
+        relationType?: string
+    ): Array<{ node: SpatialNode; edge: InfrastructureEdge | null }>;
     findNodesByZone(zone: string): SpatialNode[];
     findNodesByMaterial(material: string): SpatialNode[];
-    toTriplets(): Array<Record<string, any>>;
+    toTriplets(): string[];
     toJSON(): Record<string, any>;
+    static fromJSON(json: Record<string, any>): SpatialKnowledgeGraph;
 }
 
 // ============================================================================
@@ -1239,6 +1298,22 @@ export declare function summarizeHackingRates(
 // ============================================================================
 // 28. tracing.js — Span Telemetry Primitives
 // ============================================================================
+export interface OtlpTraceRecord {
+    trace_id: string;
+    span_id: string;
+    parent_span_id: string;
+    trace_state: string;
+    name: string;
+    kind: string;
+    start_time: string;
+    end_time: string;
+    status: { code: string; message: string };
+    resource: { attributes: Record<string, any> };
+    scope: { name: string; version: string };
+    attributes: Record<string, any>;
+    [key: string]: any;
+}
+
 export declare function startSpan(
     spanType: string,
     name: string,
@@ -1249,7 +1324,7 @@ export declare function endSpan(
     span: Record<string, any>,
     attributes?: Record<string, any>,
     error?: Error | unknown | null
-): Record<string, any>;
+): OtlpTraceRecord;
 
 // ============================================================================
 // 29. trajectory-guard.js — Trajectory Guard, Mind-Virus Shield & PIG Engine
@@ -1257,9 +1332,16 @@ export declare function endSpan(
 export declare function createTrajectoryGuard(options?: Record<string, any>): Record<string, any>;
 
 export declare function sanitizeAgentMessage(
-    message: string,
+    message: string | Record<string, any> | ReadonlyArray<any>,
     options?: Record<string, any>
-): { cleanMessage: string; threatsDetected: string[]; blocked: boolean; [key: string]: any };
+): {
+    isSafe: boolean;
+    isInfected: boolean;
+    sanitizedMessage: string;
+    detectedPatterns: string[];
+    riskLevel: 'NONE' | 'HIGH' | 'CRITICAL' | (string & {});
+    [key: string]: any;
+};
 
 export declare function checkGoalDrift(
     originalGoal?: string,
@@ -1281,7 +1363,7 @@ export declare function calculateIntelligenceEntropy(params?: {
     t?: number;
     s0?: number;
     alpha?: number;
-}): Record<string, any>;
+}): number;
 
 export declare function createPigEngine(options?: Record<string, any>): Record<string, any>;
 
@@ -1295,14 +1377,34 @@ export declare function evaluateMultiAgentResilience(
 // ============================================================================
 export declare function callGeminiMedia(
     prompt: string,
-    base64Data: string,
+    base64Data: string | null | undefined,
+    mimeType: string | undefined,
+    config: LlmConfig & { returnFullResponse: true }
+): Promise<{
+    text: string;
+    finishReason: string | null;
+    continuationToken: string | null;
+    hops: number;
+    model: string;
+    usage: {
+        initialPromptTokens: number;
+        inputTokens: number;
+        cachedTokens: number;
+        outputTokens: number;
+        thoughtTokens: number;
+        totalTokens: number;
+    };
+}>;
+export declare function callGeminiMedia(
+    prompt: string,
+    base64Data?: string | null,
     mimeType?: string,
     config?: LlmConfig
 ): Promise<string>;
 
 export declare function callGeminiMediaJson<TResult = any>(
     prompt: string,
-    base64Data: string,
+    base64Data?: string | null,
     mimeType?: string,
     config?: LlmConfig
 ): Promise<TResult>;
@@ -1316,7 +1418,7 @@ export declare const THEORETICAL_BITS_PER_PARAM: number;
 export declare const DEFAULT_ID_OP_CEILING: number;
 
 export declare function compileVldSchedule(
-    baseLayers: number,
+    baseLayers: number | ReadonlyArray<any>,
     options?: Record<string, any>
 ): Record<string, any>;
 
@@ -1335,8 +1437,17 @@ export declare function estimateReasoningDepth(
     options?: Record<string, any>
 ): Record<string, any>;
 
+export interface VldDepthCheckpoint {
+    vldFactor?: number;
+    effectiveDepth?: number;
+    score?: number;
+    stateSignature?: unknown;
+    residualDelta?: number;
+    [key: string]: any;
+}
+
 export declare function detectVldFixedPoint(
-    depthHistory?: readonly number[],
+    depthHistory?: ReadonlyArray<VldDepthCheckpoint>,
     options?: Record<string, any>
 ): Record<string, any>;
 

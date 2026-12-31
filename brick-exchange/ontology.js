@@ -822,6 +822,9 @@ export function compileBrickOntologyGraph(options = {}) {
         const createdDate = normalizeIsoDateString(createdAtStr);
 
         const nodeId = `brick:${brickId}@${sourceHash}`;
+        if (nodeMap.has(nodeId)) {
+            continue;
+        }
         const brickNode = {
             id: nodeId,
             surrogateId: surrogateOntologyVertexId(safeNamespace, nodeId),
@@ -916,9 +919,29 @@ export function compileBrickOntologyGraph(options = {}) {
             supersedesOutMap.get(newerBrick.id).add(targetBrick.id);
 
             targetBrick.isCurrent = false;
-            targetBrick.supersededBy = newerBrick.id;
-            if (!targetBrick.retiredAt) {
-                targetBrick.retiredAt = newerBrick.validFrom || newerBrick.createdDate || null;
+            const candidateRetiredAt = newerBrick.validFrom || newerBrick.createdDate || null;
+            const candidateMs = candidateRetiredAt ? Date.parse(candidateRetiredAt) : Number.NaN;
+            const existingMs = targetBrick.retiredAt ? Date.parse(targetBrick.retiredAt) : Number.NaN;
+            const isEarlier =
+                candidateRetiredAt &&
+                (!targetBrick.retiredAt ||
+                    (Number.isFinite(candidateMs) && Number.isFinite(existingMs)
+                        ? candidateMs < existingMs
+                        : candidateRetiredAt < targetBrick.retiredAt));
+            if (isEarlier) {
+                targetBrick.retiredAt = candidateRetiredAt;
+                targetBrick.supersededBy = newerBrick.id;
+            } else if (!targetBrick.supersededBy) {
+                targetBrick.supersededBy = newerBrick.id;
+            } else if (
+                candidateRetiredAt &&
+                targetBrick.retiredAt &&
+                (Number.isFinite(candidateMs) && Number.isFinite(existingMs)
+                    ? candidateMs === existingMs
+                    : candidateRetiredAt === targetBrick.retiredAt) &&
+                newerBrick.id < targetBrick.supersededBy
+            ) {
+                targetBrick.supersededBy = newerBrick.id;
             }
             addEdge(newerBrick.id, targetBrick.id, 'SUPERSEDES');
         }
@@ -988,7 +1011,7 @@ export function compileBrickOntologyGraph(options = {}) {
         brickCount: brickNodes.length,
         activeBrickCount,
         retiredBrickCount,
-        orgCount: orgProfiles.length,
+        orgCount: nodes.filter((n) => n.kind === 'org').length,
         stackCount: nodes.filter((n) => n.kind === 'stack').length,
         portCount: nodes.filter((n) => n.kind === 'port').length,
         channelCount: nodes.filter((n) => n.kind === 'channel').length,
@@ -1303,7 +1326,13 @@ export function traverseBrickOntology(graphInput, options = {}) {
     const retiredSupersededBricks = [];
 
     for (const b of allBricks) {
-        const vFrom = typeof b.validFrom === 'string' && b.validFrom ? b.validFrom.slice(0, 10) : null;
+        const rawValidFrom =
+            typeof b.validFrom === 'string' && b.validFrom
+                ? b.validFrom
+                : typeof b.createdDate === 'string' && b.createdDate
+                  ? b.createdDate
+                  : '';
+        const vFrom = rawValidFrom ? rawValidFrom.slice(0, 10) : null;
         const rAt = typeof b.retiredAt === 'string' && b.retiredAt ? b.retiredAt.slice(0, 10) : null;
 
         let active;
@@ -1911,7 +1940,7 @@ function renderJsOrTsAdapterSource({
         typeof exportName === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exportName.trim())
             ? exportName.trim()
             : 'default';
-    const entryModuleSpec = isTs && brickLanguage === 'ts' ? './index.ts' : './index.js';
+    const entryModuleSpec = brickLanguage === 'ts' ? './index.ts' : './index.js';
 
     const fieldMapJson = JSON.stringify(fieldMap, null, 2);
     const localToCanonicalJson = JSON.stringify(localToCanonicalFieldMap || {}, null, 2);
@@ -2114,7 +2143,7 @@ export function invokeAdaptedBrick(brickFnOrInput, maybeInput = undefined, extra
   if (typeof brickFnOrInput === 'function') {
     return brickFnOrInput(adaptInput(maybeInput), mergeBinding(extraBinding));
   }
-  return import('./index.js').then((mod) => {
+  return import(${entryModuleJson}).then((mod) => {
     const fn = EXPORT_NAME !== 'default' && typeof mod[EXPORT_NAME] === 'function' ? mod[EXPORT_NAME] : mod.default;
     if (typeof fn !== 'function') {
       throw new TypeError(\`Sealed brick export "\${EXPORT_NAME}" is not callable\`);

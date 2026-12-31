@@ -28,7 +28,7 @@ export const DEFAULT_TOOLKIT_LAYER_RULES = Object.freeze([
         from: ['edge.js', /^edge\//],
         to: [
             /^node:/,
-            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)$/,
+            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)(\/|$)/,
             'pg.js',
             'sqlite.js',
             'http.js',
@@ -42,7 +42,7 @@ export const DEFAULT_TOOLKIT_LAYER_RULES = Object.freeze([
         from: ['react.js', /^react\//],
         to: [
             /^node:/,
-            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)$/,
+            /^(fs|path|http|https|crypto|child_process|net|tls|dns|os|worker_threads)(\/|$)/,
             'pg.js',
             'sqlite.js',
             'http.js',
@@ -64,12 +64,30 @@ export function verifyToolkitImportRatchet({
     baseline = { runtimeCycleGroups: [], layerViolations: {} },
     strictStale = true
 } = {}) {
-    const scanned = scanDirectoryImportGraph({
-        rootDir,
-        ignoreDirs: ['node_modules', '.git', 'dist', 'build', 'coverage', 'templates', 'types', 'scripts', 'bin', 'examples'],
-        extensions: ['.js', '.mjs'],
-        includeTests: false
-    });
+    if (!rootDir || !fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+        return errorEnvelope(
+            'INVALID_ROOT_DIR',
+            `Import ratchet root directory does not exist or is not a directory: ${rootDir}`,
+            { rootDir, failures: [], stale: [] },
+            'verify_import_ratchet'
+        );
+    }
+    let scanned;
+    try {
+        scanned = scanDirectoryImportGraph({
+            rootDir,
+            ignoreDirs: ['node_modules', '.git', 'dist', 'build', 'coverage', 'templates', 'types', 'scripts', 'bin', 'examples'],
+            extensions: ['.js', '.mjs'],
+            includeTests: false
+        });
+    } catch (err) {
+        return errorEnvelope(
+            'IMPORT_RATCHET_SCAN_ERROR',
+            err instanceof Error ? err.message : String(err),
+            { rootDir, failures: [], stale: [] },
+            'verify_import_ratchet'
+        );
+    }
     const report = evaluateImportRatchet({
         graph: scanned.graph,
         relativeEdges: scanned.relativeEdges,
@@ -88,9 +106,10 @@ export function verifyToolkitImportRatchet({
     };
     if (!report.ok) {
         return errorEnvelope(
-            'verify_import_ratchet',
+            'IMPORT_RATCHET_FAILED',
             `Import ratchet failed (${report.failures.length} regression(s), ${report.stale.length} stale baseline entry(s))`,
-            data
+            data,
+            'verify_import_ratchet'
         );
     }
     return okEnvelope(
@@ -132,8 +151,9 @@ if (isDirectExecution) {
         console.log(`PASS: ${result.summary}`);
     } else {
         console.error(`FAIL: ${result.summary}`);
-        for (const f of result.data.failures) console.error(`  - ${f}`);
-        for (const s of result.data.stale) console.error(`  - [stale] ${s}`);
+        const details = result.error?.details ?? {};
+        for (const f of details.failures ?? []) console.error(`  - ${f}`);
+        for (const s of details.stale ?? []) console.error(`  - [stale] ${s}`);
     }
     if (!result.ok) {
         process.exit(1);

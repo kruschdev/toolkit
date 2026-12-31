@@ -1109,17 +1109,20 @@ export function createBrickExchangeServer({
     }
 
     function guardHttpRepoEndpoint(ctx, body) {
-        if (
+        const hasInlineScript =
             body?.invariantScript !== undefined &&
             body?.invariantScript !== null &&
-            String(body.invariantScript).trim().length > 0 &&
-            allowHttpInvariantScripts !== true
-        ) {
+            String(body.invariantScript).trim().length > 0;
+        const hasEntryFile =
+            body?.invariantEntryFile !== undefined &&
+            body?.invariantEntryFile !== null &&
+            String(body.invariantEntryFile).trim().length > 0;
+        if ((hasInlineScript || hasEntryFile) && allowHttpInvariantScripts !== true) {
             ctx.sendJson(
                 403,
                 errorEnvelope(
                     'HTTP_INVARIANT_SCRIPT_FORBIDDEN',
-                    'Inline invariantScript execution over HTTP is disabled by default; use invariantEntryFile or enable allowHttpInvariantScripts in trusted local harnesses',
+                    'Executing invariantScript or invariantEntryFile over HTTP is disabled by default; enable allowHttpInvariantScripts in trusted local harnesses',
                     null,
                     HUB_TOOL
                 )

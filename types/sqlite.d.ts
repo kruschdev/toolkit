@@ -61,6 +61,7 @@ export interface OpenSqliteDbOptions {
 export interface SqliteRunOutcome {
     changes: number;
     lastInsertRowid: number;
+    lastInsertRowidBigInt: bigint;
 }
 
 export interface SqliteHealthOkData {

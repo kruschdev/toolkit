@@ -166,13 +166,19 @@ export function scanTextForLeaks(text, relativeFilePath = '', { strictRelease = 
             }
         }
 
-        if (strictRelease && isRootManifest && /"file:\.\./.test(line)) {
-            findings.push({
-                file: normalizedPath,
-                line: lineNo,
-                rule: 'PARENT_FILE_DEPENDENCY',
-                detail: 'Root manifest contains relative parent "file:.." dependency'
-            });
+        if (strictRelease && isRootManifest) {
+            for (const m of line.matchAll(/"file:([^"]+)"/g)) {
+                const rawTarget = m[1].trim();
+                const normTarget = path.posix.normalize(rawTarget.replace(/\\/g, '/'));
+                if (normTarget === '..' || normTarget.startsWith('../')) {
+                    findings.push({
+                        file: normalizedPath,
+                        line: lineNo,
+                        rule: 'PARENT_FILE_DEPENDENCY',
+                        detail: `Root manifest contains relative parent "file:${rawTarget}" dependency`
+                    });
+                }
+            }
         }
     }
 
