@@ -321,6 +321,18 @@ test('R05 parseAIJson ignores prose double-quotes inside <think> and preserves e
     );
 });
 
+test('R06 parseAIJson preserves reopened inline-fence JSON strings and skips exact quoted "</think>" literals when another closing tag follows', () => {
+    // Astra P0: Reopened inline fence must check accumulated `out` so ":" (not "n" from "json") determines string start
+    const splitInlineFence = '```json\n{"code":\n```\n```json "```js hi```"}\n```';
+    assert.deepEqual(parseAIJson(splitInlineFence, { allowPartial: false }), { code: '```js hi```' });
+    assert.deepEqual(parseAIJson(splitInlineFence, { allowPartial: true }), { code: '```js hi```' });
+
+    // Astra P1: Exact quoted literal "</think>" inside <think> must not terminate early when another </think> occurs later
+    const quotedCloseThink = '<think>Use the literal "</think>" for closing. {"draft":1}</think>\n[1,2]';
+    assert.deepEqual(parseAIJson(quotedCloseThink, { allowPartial: false }), [1, 2]);
+    assert.deepEqual(parseAIJson(quotedCloseThink, { allowPartial: true }), [1, 2]);
+});
+
 // ============================================================================
 // react.js
 // ============================================================================

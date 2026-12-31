@@ -51,6 +51,10 @@ function findClosingThinkTag(source, fromIdx) {
                 continue;
             }
         }
+        if (ch === '"' && startsWithCaseInsensitive(source, i + 1, '</think>"') && source.slice(i + 10).toLowerCase().includes('</think>')) {
+            i += 9;
+            continue;
+        }
         if (ch === '<' && source[i + 1] === '/' && startsWithCaseInsensitive(source, i, '</think>')) {
             return i;
         }
@@ -93,7 +97,7 @@ function stripExternalCodeFences(source) {
                 continue;
             }
         }
-        if (ch === '"' && isJsonStringStart(source, i)) {
+        if (ch === '"' && isJsonStringStart(out, out.length)) {
             const strEnd = findJsonStringEnd(source, i);
             if (strEnd !== -1) {
                 out += source.slice(i, strEnd);
