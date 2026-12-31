@@ -475,39 +475,68 @@ def _coerce_nested_exact_ints(
     val: Any,
     parent_schema: Mapping[str, Any],
     all_of_branches: Sequence[Mapping[str, Any]],
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
+    _seen_val_ids: set[int] | None = None,
 ) -> tuple[Any, bool]:
     """Coerce nested exact-integer strings when parent or sibling allOf schemas request integer."""
-    if isinstance(val, Mapping):
-        parent_props = parent_schema.get("properties")
-        new_obj: dict[str, Any] | None = None
-        for k, v in val.items():
-            sub_schemas: list[Mapping[str, Any]] = []
-            if isinstance(parent_props, Mapping) and isinstance(parent_props.get(k), Mapping):
-                sub_schemas.append(parent_props[k])
-            for br in all_of_branches:
-                if isinstance(br, Mapping):
-                    bp = br.get("properties")
-                    if isinstance(bp, Mapping) and isinstance(bp.get(k), Mapping):
-                        sub_schemas.append(bp[k])
-            if not sub_schemas:
-                continue
-            if isinstance(v, str) and any(_schema_requests_integer(s) for s in sub_schemas):
-                parsed = _parse_exact_int_str(v)
-                if parsed is not None:
-                    if new_obj is None:
-                        new_obj = dict(val)
-                    new_obj[k] = parsed
-            elif isinstance(v, (Mapping, list)):
-                updated, changed = _coerce_nested_exact_ints(v, sub_schemas[0], sub_schemas[1:])
-                if changed:
-                    if new_obj is None:
-                        new_obj = dict(val)
-                    new_obj[k] = updated
-        if new_obj is not None:
-            return new_obj, True
+    if _depth > _max_depth or not isinstance(val, (Mapping, list)):
         return val, False
+    if _seen_val_ids is None:
+        _seen_val_ids = set()
+    val_id = id(val)
+    if val_id in _seen_val_ids:
+        return val, False
+    _seen_val_ids.add(val_id)
+    try:
+        if isinstance(val, Mapping):
+            parent_props = parent_schema.get("properties")
+            parent_add = parent_schema.get("additionalProperties")
+            new_obj: dict[str, Any] | None = None
+            for k, v in val.items():
+                sub_schemas: list[Mapping[str, Any]] = []
+                in_any_props = False
+                if isinstance(parent_props, Mapping) and isinstance(parent_props.get(k), Mapping):
+                    sub_schemas.append(parent_props[k])
+                    in_any_props = True
+                for br in all_of_branches:
+                    if isinstance(br, Mapping):
+                        bp = br.get("properties")
+                        if isinstance(bp, Mapping) and isinstance(bp.get(k), Mapping):
+                            sub_schemas.append(bp[k])
+                            in_any_props = True
+                if not in_any_props:
+                    if isinstance(parent_add, Mapping):
+                        sub_schemas.append(parent_add)
+                    for br in all_of_branches:
+                        if isinstance(br, Mapping) and isinstance(br.get("additionalProperties"), Mapping):
+                            sub_schemas.append(br["additionalProperties"])
+                if not sub_schemas:
+                    continue
+                if isinstance(v, str) and any(_schema_requests_integer(s) for s in sub_schemas):
+                    parsed = _parse_exact_int_str(v)
+                    if parsed is not None:
+                        if new_obj is None:
+                            new_obj = dict(val)
+                        new_obj[k] = parsed
+                elif isinstance(v, (Mapping, list)):
+                    updated, changed = _coerce_nested_exact_ints(
+                        v,
+                        sub_schemas[0],
+                        sub_schemas[1:],
+                        _depth=_depth + 1,
+                        _max_depth=_max_depth,
+                        _seen_val_ids=_seen_val_ids,
+                    )
+                    if changed:
+                        if new_obj is None:
+                            new_obj = dict(val)
+                        new_obj[k] = updated
+            if new_obj is not None:
+                return new_obj, True
+            return val, False
 
-    if isinstance(val, list):
         item_schemas: list[Mapping[str, Any]] = []
         parent_items = parent_schema.get("items")
         if isinstance(parent_items, Mapping):
@@ -527,7 +556,14 @@ def _coerce_nested_exact_ints(
                         new_list = list(val)
                     new_list[idx] = parsed
             elif isinstance(item, (Mapping, list)):
-                updated, changed = _coerce_nested_exact_ints(item, item_schemas[0], item_schemas[1:])
+                updated, changed = _coerce_nested_exact_ints(
+                    item,
+                    item_schemas[0],
+                    item_schemas[1:],
+                    _depth=_depth + 1,
+                    _max_depth=_max_depth,
+                    _seen_val_ids=_seen_val_ids,
+                )
                 if changed:
                     if new_list is None:
                         new_list = list(val)
@@ -535,8 +571,8 @@ def _coerce_nested_exact_ints(
         if new_list is not None:
             return new_list, True
         return val, False
-
-    return val, False
+    finally:
+        _seen_val_ids.discard(val_id)
 
 
 def _merge_scalar_candidate(
@@ -1101,7 +1137,7 @@ def _validate_node(
                                 active_payload_ids=active_payload_ids,
                                 active_schema_ids=active_schema_ids,
                                 issues=retry_issues,
-                                _preserve_outer_keys=_preserve_outer_keys,
+                                _preserve_outer_keys=True,
                                 _branch_budget=_branch_budget,
                                 _out_declared_keys=r_declared,
                                 _out_additional_keys=r_additional,

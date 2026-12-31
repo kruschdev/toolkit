@@ -1646,3 +1646,29 @@ def test_r07_schema_parent_coercion_budget_tuple_bounds_and_nested_exact_int() -
     assert res_p1_04_arr["ok"] is True, res_p1_04_arr
     assert res_p1_04_arr["data"] == [9007199254740993]
     assert type(res_p1_04_arr["data"][0]) is int
+
+    # Sibling outer key preserved during nested exact-integer retry + additionalProperties hint
+    res_p1_04_sibling = validate_json_schema(
+        {
+            "properties": {"x": {"type": "integer"}, "keep": {"type": "string"}},
+            "anyOf": [{"properties": {"x": {"type": "number", "minimum": 9007199254740993}}}],
+        },
+        {"x": "9007199254740993", "keep": "ok"},
+        coerce=True,
+        strip_unknown=True,
+    )
+    assert res_p1_04_sibling["ok"] is True, res_p1_04_sibling
+    assert res_p1_04_sibling["data"] == {"x": 9007199254740993, "keep": "ok"}
+    assert type(res_p1_04_sibling["data"]["x"]) is int
+
+    res_p1_04_add = validate_json_schema(
+        {
+            "additionalProperties": {"type": "integer"},
+            "anyOf": [{"additionalProperties": {"type": "number", "minimum": 9007199254740993}}],
+        },
+        {"dyn": "9007199254740993"},
+        coerce=True,
+    )
+    assert res_p1_04_add["ok"] is True, res_p1_04_add
+    assert res_p1_04_add["data"] == {"dyn": 9007199254740993}
+    assert type(res_p1_04_add["data"]["dyn"]) is int
