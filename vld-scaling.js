@@ -589,8 +589,9 @@ export function createVldScalingEngine(config = {}) {
             let haltedEarly = false;
             let haltDiagnostics = null;
 
+            const hasCustomSignatureFn = typeof options.signatureFn === 'function';
             const signatureFn =
-                typeof options.signatureFn === 'function'
+                hasCustomSignatureFn
                     ? options.signatureFn
                     : s => (typeof s === 'string' ? s : JSON.stringify(s));
 
@@ -650,7 +651,12 @@ export function createVldScalingEngine(config = {}) {
                     return;
                 }
                 if (Array.isArray(node)) {
+                    const cachedMap = propCache?.get(node);
                     for (let i = 0; i < node.length; i += 1) {
+                        if (cachedMap && cachedMap.has(i)) {
+                            preRegisterUrls(cachedMap.get(i), seen, visited, propCache);
+                            continue;
+                        }
                         const desc = Object.getOwnPropertyDescriptor(node, i);
                         if (!desc) continue;
                         if ('value' in desc) {
@@ -765,7 +771,12 @@ export function createVldScalingEngine(config = {}) {
                 if (Array.isArray(value)) {
                     const arrCopy = new Array(value.length);
                     seen.set(value, arrCopy);
+                    const cachedMap = propCache?.get(value);
                     for (let i = 0; i < value.length; i += 1) {
+                        if (cachedMap && cachedMap.has(i)) {
+                            arrCopy[i] = cloneCheckpointState(cachedMap.get(i), seen, propCache);
+                            continue;
+                        }
                         const desc = Object.getOwnPropertyDescriptor(value, i);
                         if (!desc) continue;
                         if ('value' in desc) {
@@ -806,14 +817,15 @@ export function createVldScalingEngine(config = {}) {
                 }
 
                 const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, 1) : undefined;
-                const stateSignature = signatureFn(currentState);
+                const stateSnapshot = cloneCheckpointState(currentState);
+                const stateSignature = signatureFn(hasCustomSignatureFn ? currentState : stateSnapshot);
                 passHistory.push({
                     passNumber: 1,
                     vldFactor: compiled.vldFactor,
                     effectiveDepth: stepsExecuted,
                     score,
                     stateSignature,
-                    stateSnapshot: cloneCheckpointState(currentState)
+                    stateSnapshot
                 });
             } else {
                 // Group steps by passNumber so we can check fixed-point convergence at pass boundaries
@@ -828,7 +840,8 @@ export function createVldScalingEngine(config = {}) {
                     }
 
                     const score = typeof options.scoreFn === 'function' ? await options.scoreFn(currentState, pass) : undefined;
-                    const stateSignature = signatureFn(currentState);
+                    const stateSnapshot = cloneCheckpointState(currentState);
+                    const stateSignature = signatureFn(hasCustomSignatureFn ? currentState : stateSnapshot);
 
                     passHistory.push({
                         passNumber: pass,
@@ -836,7 +849,7 @@ export function createVldScalingEngine(config = {}) {
                         effectiveDepth: stepsExecuted,
                         score,
                         stateSignature,
-                        stateSnapshot: cloneCheckpointState(currentState)
+                        stateSnapshot
                     });
 
                     if (passHistory.length >= 2) {

@@ -1984,3 +1984,233 @@ test('R05 P1-03 modular-rsi: sanitizeSpliceSeedMessages retains assistant conten
         ['user:Question', 'assistant:answer', 'user:Follow-up']
     );
 });
+
+// ---------------------------------------------------------------------------
+// R06 Regression Tests — Lens 3 Batch 3A (Astra)
+// ---------------------------------------------------------------------------
+
+test('R06 P0-03 grounded-harness: inherited invalid executionId getter is rejected without consuming pending verification', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const edit = loop.interceptToolCall('write_file', { path: 'proto.js', content: 'v2' }, { isMutating: true });
+    loop.recordToolOutcome(edit.data.callSignature, { executionId: edit.data.executionId, ok: true, isMutating: true, pendingDiffsDelta: 1 });
+
+    const verify = loop.interceptToolCall('bash', { command: 'npm test' }, { isMutating: false });
+    const proto = {
+        get executionId() {
+            return Symbol('x');
+        }
+    };
+    const outcome = Object.create(proto);
+    outcome.ok = true;
+    outcome.isMutating = false;
+    outcome.verificationPassed = true;
+
+    const bad = loop.recordToolOutcome(verify.data.callSignature, outcome);
+    assert.equal(bad.data.status, 'STALE_EXECUTION_IGNORED');
+    assert.equal(bad.data.rejected, true);
+    assert.equal(Object.hasOwn(bad.data, 'executionId'), false);
+    assert.equal(bad.data.latestVerificationPassed, false);
+
+    // Stop must remain blocked until legitimate verification finishes
+    const stopBlocked = loop.verifyStop({ stopRequested: true, assistantText: 'Done.' });
+    assert.equal(stopBlocked.data.allowStop, false);
+
+    // Original pending verification must still be intact and usable
+    const legit = loop.recordToolOutcome(verify.data.callSignature, {
+        executionId: verify.data.executionId,
+        ok: false,
+        isMutating: false,
+        verificationPassed: false
+    });
+    assert.equal(legit.data.status, 'FAILED');
+    assert.equal(legit.data.rejected, undefined);
+});
+
+test('R06 P1-01 grounded-harness: stale reconciliation read with ALREADY_APPLIED cannot promote write or invalidate newer verification', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const w = loop.interceptToolCall('write_file', { path: 'rec.js', content: 'v1' }, { isMutating: true });
+    loop.recordToolOutcome(w.data.callSignature, {
+        executionId: w.data.executionId,
+        ok: false,
+        isMutating: true,
+        unknownCommit: true
+    });
+
+    const d1 = loop.interceptToolCall('read_file', { path: 'rec.js' }, { isMutating: false, currentDigest: 'D1' });
+    const d2 = loop.interceptToolCall('read_file', { path: 'rec.js' }, { isMutating: false, currentDigest: 'D2' });
+
+    // Newer read D2 completes first with passing verification
+    const out2 = loop.recordToolOutcome(d2.data.callSignature, {
+        executionId: d2.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D2',
+        verificationPassed: true,
+        preview: 'fresh-d2'
+    });
+    assert.equal(out2.data.latestVerificationPassed, true);
+    assert.equal(loop.verifyStop({ stopRequested: true, assistantText: 'Done.' }).data.action, 'ALLOW_STOP');
+
+    // Older stale read D1 completes second claiming ALREADY_APPLIED
+    const out1 = loop.recordToolOutcome(d1.data.callSignature, {
+        executionId: d1.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        reconciledOutcome: 'ALREADY_APPLIED',
+        reconciledCallSignature: w.data.callSignature,
+        preview: 'stale-d1'
+    });
+    assert.equal(out1.data.latestVerificationPassed, true);
+    assert.equal(loop.verifyStop({ stopRequested: true, assistantText: 'Done.' }).data.action, 'ALLOW_STOP');
+    // Unknown-commit write must remain held (not promoted by stale read)
+    assert.equal(
+        loop.interceptToolCall('write_file', { path: 'rec.js', content: 'v1' }, { isMutating: true }).data.decision,
+        'HOLD_UNKNOWN_COMMIT'
+    );
+});
+
+test('R06 P0-02 grounded-harness: newly dispatched identical digest does not expand an existing ambiguous completion group', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const a = loop.interceptToolCall('read_file', { path: 'grp.js' }, { isMutating: false, currentDigest: 'D1' });
+    const b = loop.interceptToolCall('read_file', { path: 'grp.js' }, { isMutating: false, currentDigest: 'D1' });
+    const c = loop.interceptToolCall('read_file', { path: 'grp.js' }, { isMutating: false, currentDigest: 'D2' });
+    const sig = a.data.callSignature;
+
+    // Complete A ambiguously using digest-only D1 (snapshots group {A, B})
+    const ambA = loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D1', preview: 'amb-a' });
+    assert.equal(ambA.data.status, 'COMMITTED');
+
+    // Dispatch fresh D(D1) after the ambiguous completion group was opened
+    const d = loop.interceptToolCall('read_file', { path: 'grp.js' }, { isMutating: false, currentDigest: 'D1' });
+    assert.equal(d.data.allowed, true);
+
+    // Complete B explicitly -> exhausts snapshotted group {A, B}, retiring ONLY A (not D or C)
+    const expB = loop.recordToolOutcome(sig, {
+        executionId: b.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        preview: 'exp-b'
+    });
+    assert.equal(expB.data.status, 'COMMITTED');
+
+    // Replaying A explicitly must now be rejected as stale
+    const replayA = loop.recordToolOutcome(sig, {
+        executionId: a.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        preview: 'replay-a'
+    });
+    assert.equal(replayA.data.status, 'STALE_EXECUTION_IGNORED');
+    assert.equal(replayA.data.rejected, true);
+
+    // Legitimate newly dispatched D must remain pending and commit normally
+    const expD = loop.recordToolOutcome(sig, {
+        executionId: d.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        preview: 'fresh-d'
+    });
+    assert.equal(expD.data.status, 'COMMITTED');
+    assert.equal(expD.data.rejected, undefined);
+
+    // Unrelated C must also remain pending and commit normally
+    const expC = loop.recordToolOutcome(sig, {
+        executionId: c.data.executionId,
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D2',
+        preview: 'fresh-c'
+    });
+    assert.equal(expC.data.status, 'COMMITTED');
+    assert.equal(expC.data.rejected, undefined);
+});
+
+test('R06 P0-01 grounded-harness: retired digest replay cannot consume unrelated singleton pending execution', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const edit = loop.interceptToolCall('write_file', { path: 'solo.js', content: 'v2' }, { isMutating: true });
+    loop.recordToolOutcome(edit.data.callSignature, {
+        executionId: edit.data.executionId,
+        ok: true,
+        isMutating: true,
+        pendingDiffsDelta: 1
+    });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'solo.js' }, { isMutating: false, currentDigest: 'D1' });
+    const r2 = loop.interceptToolCall('read_file', { path: 'solo.js' }, { isMutating: false, currentDigest: 'D1' });
+    const r3 = loop.interceptToolCall('read_file', { path: 'solo.js' }, { isMutating: false, currentDigest: 'D2' });
+    const sig = r1.data.callSignature;
+
+    // Complete both D1 reads using digest-only legacy outcomes
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D1', preview: 'd1-a' });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D1', preview: 'd1-b' });
+
+    // Replaying another digest-only D1 outcome with verificationPassed: true must NOT consume D2 or unlock stop
+    const replay = loop.recordToolOutcome(sig, {
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        verificationPassed: true,
+        preview: 'replay-d1'
+    });
+    assert.equal(replay.data.status, 'STALE_EXECUTION_IGNORED');
+    assert.equal(replay.data.rejected, true);
+    assert.equal(replay.data.latestVerificationPassed, false);
+    assert.equal(loop.verifyStop({ stopRequested: true, assistantText: 'Done.' }).data.action, 'FORCE_VERIFY');
+
+    // Legitimate failing D2 execution must still be pending and force verification stop block
+    const d2Out = loop.recordToolOutcome(sig, {
+        executionId: r3.data.executionId,
+        ok: false,
+        isMutating: false,
+        currentDigest: 'D2',
+        verificationPassed: false
+    });
+    assert.equal(d2Out.data.status, 'FAILED');
+    assert.equal(d2Out.data.rejected, undefined);
+    assert.equal(d2Out.data.latestVerificationPassed, false);
+    assert.equal(loop.verifyStop({ stopRequested: true, assistantText: 'Done.' }).data.action, 'FORCE_VERIFY');
+
+    // Original r2 remains retired
+    assert.equal(
+        loop.recordToolOutcome(sig, { executionId: r2.data.executionId, ok: true, isMutating: false, currentDigest: 'D1' }).data.status,
+        'STALE_EXECUTION_IGNORED'
+    );
+});
+
+test('R06 P0-01b grounded-harness: mismatched digest-only outcome cannot consume unrelated no-digest singleton after retirement', () => {
+    const loop = createGroundedHarnessLoop({ model: 'gemini-4-argon' });
+
+    const r1 = loop.interceptToolCall('read_file', { path: 'mix.js' }, { isMutating: false, currentDigest: 'D1' });
+    const r2 = loop.interceptToolCall('read_file', { path: 'mix.js' }, { isMutating: false, currentDigest: 'D1' });
+    const r3 = loop.interceptToolCall('read_file', { path: 'mix.js' }, { isMutating: false });
+    const sig = r1.data.callSignature;
+
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D1' });
+    loop.recordToolOutcome(sig, { ok: true, isMutating: false, currentDigest: 'D1' });
+
+    const replay = loop.recordToolOutcome(sig, {
+        ok: true,
+        isMutating: false,
+        currentDigest: 'D1',
+        verificationPassed: true
+    });
+    assert.equal(replay.data.status, 'STALE_EXECUTION_IGNORED');
+    assert.equal(replay.data.rejected, true);
+
+    const out3 = loop.recordToolOutcome(sig, {
+        executionId: r3.data.executionId,
+        ok: false,
+        isMutating: false,
+        verificationPassed: false
+    });
+    assert.equal(out3.data.status, 'FAILED');
+    assert.equal(out3.data.latestVerificationPassed, false);
+});

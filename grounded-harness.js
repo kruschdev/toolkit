@@ -3690,6 +3690,7 @@ export function createGroundedHarnessLoop(options = {}) {
     const pendingCalls = new Map();
     const pendingExecutions = new Map();
     const ambiguousCompletedByGroup = new Map();
+    const retiredDigestsWhilePending = new Map();
     const memoVersions = new Map();
     const observedFileDigests = new Map();
     let executionSeq = 0;
@@ -4250,6 +4251,15 @@ export function createGroundedHarnessLoop(options = {}) {
             currentDigest: typeof providedDigest === 'string' && providedDigest.trim() ? providedDigest.trim() : null
         };
         pendingExecutions.set(executionId, pendingMeta);
+        if (pendingMeta.currentDigest) {
+            const retiredForSig = retiredDigestsWhilePending.get(callSignature);
+            if (retiredForSig) {
+                retiredForSig.delete(pendingMeta.currentDigest);
+                if (retiredForSig.size === 0) {
+                    retiredDigestsWhilePending.delete(callSignature);
+                }
+            }
+        }
         const pendingQueue = pendingCalls.get(callSignature) || [];
         pendingQueue.push(pendingMeta);
         pendingCalls.set(callSignature, pendingQueue);
@@ -4308,9 +4318,11 @@ export function createGroundedHarnessLoop(options = {}) {
         } = (rawOutcomeOptions && typeof rawOutcomeOptions === 'object' ? rawOutcomeOptions : {});
         const sig = String(callSignature ?? '').trim();
         const hasExplicitExecId = Boolean(
-            rawOutcomeOptions &&
-            typeof rawOutcomeOptions === 'object' &&
-            Object.hasOwn(rawOutcomeOptions, 'executionId')
+            executionId !== undefined || (
+                rawOutcomeOptions &&
+                typeof rawOutcomeOptions === 'object' &&
+                Object.hasOwn(rawOutcomeOptions, 'executionId')
+            )
         );
         const explicitExecId = typeof executionId === 'string' && executionId.trim() ? executionId.trim() : '';
         if (hasExplicitExecId && !explicitExecId) {
@@ -4343,6 +4355,24 @@ export function createGroundedHarnessLoop(options = {}) {
             : null;
         const clearAmbiguousGroupsForSig = (queueKey) => {
             ambiguousCompletedByGroup.delete(queueKey);
+            retiredDigestsWhilePending.delete(queueKey);
+        };
+        const markDigestRetired = (queueKey, digestKey) => {
+            if (!queueKey || !digestKey) return;
+            let retired = retiredDigestsWhilePending.get(queueKey);
+            if (!retired) {
+                retired = new Set();
+                retiredDigestsWhilePending.set(queueKey, retired);
+            }
+            retired.add(digestKey);
+        };
+        const removeEntryFromAmbiguousGroups = (queueKey, execId) => {
+            if (!queueKey || !execId) return;
+            const groups = ambiguousCompletedByGroup.get(queueKey);
+            if (!groups) return;
+            for (const group of groups.values()) {
+                group.candidateIds.delete(execId);
+            }
         };
         const retireAmbiguousQueueIfExhausted = (queueKey, q) => {
             if (!Array.isArray(q) || q.length === 0) {
@@ -4352,27 +4382,78 @@ export function createGroundedHarnessLoop(options = {}) {
             }
             const groups = ambiguousCompletedByGroup.get(queueKey);
             if (!groups || groups.size === 0) return false;
-            const retiredEntries = new Set();
-            for (const [digestKey, completed] of Array.from(groups.entries())) {
-                if (!digestKey) continue;
-                const members = q.filter((entry) => entry?.currentDigest === digestKey);
-                if (members.length === 0) {
-                    groups.delete(digestKey);
-                    continue;
+            const retiredIds = new Set();
+            const retiredDigestKeys = new Set();
+            const removeIdsFromGroups = (ids) => {
+                if (!ids || ids.size === 0) return;
+                for (const grp of groups.values()) {
+                    for (const id of ids) grp.candidateIds.delete(id);
                 }
-                if (completed >= members.length) {
-                    for (const entry of members) {
-                        retiredEntries.add(entry);
+            };
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const [digestKey, group] of Array.from(groups.entries())) {
+                    if (!group || group.candidateIds.size === 0) {
+                        groups.delete(digestKey);
+                        changed = true;
+                        continue;
                     }
-                    groups.delete(digestKey);
+                    if (group.completedCount >= group.candidateIds.size) {
+                        const newlyRetired = new Set();
+                        for (const id of group.candidateIds) {
+                            if (!retiredIds.has(id)) {
+                                retiredIds.add(id);
+                                newlyRetired.add(id);
+                            }
+                        }
+                        if (digestKey) retiredDigestKeys.add(digestKey);
+                        groups.delete(digestKey);
+                        removeIdsFromGroups(newlyRetired);
+                        changed = true;
+                    }
+                }
+                const wholeGroup = groups.get('');
+                if (wholeGroup && wholeGroup.candidateIds.size > 0) {
+                    let coveredCompleted = wholeGroup.completedCount;
+                    const coveredGroups = [''];
+                    for (const [digestKey, group] of groups.entries()) {
+                        if (!digestKey || !group || group.candidateIds.size === 0) continue;
+                        let isSubset = true;
+                        for (const id of group.candidateIds) {
+                            if (!wholeGroup.candidateIds.has(id)) {
+                                isSubset = false;
+                                break;
+                            }
+                        }
+                        if (isSubset) {
+                            coveredCompleted += group.completedCount;
+                            coveredGroups.push(digestKey);
+                        }
+                    }
+                    if (coveredCompleted >= wholeGroup.candidateIds.size) {
+                        const newlyRetired = new Set();
+                        for (const id of wholeGroup.candidateIds) {
+                            if (!retiredIds.has(id)) {
+                                retiredIds.add(id);
+                                newlyRetired.add(id);
+                            }
+                        }
+                        for (const key of coveredGroups) {
+                            if (key) retiredDigestKeys.add(key);
+                            groups.delete(key);
+                        }
+                        removeIdsFromGroups(newlyRetired);
+                        changed = true;
+                    }
                 }
             }
-            if (retiredEntries.size > 0) {
-                for (const entry of retiredEntries) {
-                    if (entry?.executionId) pendingExecutions.delete(entry.executionId);
+            if (retiredIds.size > 0) {
+                for (const id of retiredIds) {
+                    pendingExecutions.delete(id);
                 }
                 for (let i = q.length - 1; i >= 0; i -= 1) {
-                    if (retiredEntries.has(q[i])) q.splice(i, 1);
+                    if (q[i]?.executionId && retiredIds.has(q[i].executionId)) q.splice(i, 1);
                 }
             }
             if (q.length === 0) {
@@ -4380,21 +4461,38 @@ export function createGroundedHarnessLoop(options = {}) {
                 clearAmbiguousGroupsForSig(queueKey);
                 return true;
             }
-            const wholeQueueCompleted = groups.get('') || 0;
-            let remainingTotalCompleted = 0;
-            for (const count of groups.values()) remainingTotalCompleted += count;
-            if (wholeQueueCompleted >= q.length || remainingTotalCompleted >= q.length) {
-                for (const entry of q) {
-                    if (entry?.executionId) pendingExecutions.delete(entry.executionId);
+            for (const digestKey of retiredDigestKeys) {
+                if (!q.some((entry) => entry?.currentDigest === digestKey)) {
+                    markDigestRetired(queueKey, digestKey);
                 }
-                pendingCalls.delete(queueKey);
-                clearAmbiguousGroupsForSig(queueKey);
-                return true;
             }
             if (groups.size === 0) {
-                clearAmbiguousGroupsForSig(queueKey);
+                ambiguousCompletedByGroup.delete(queueKey);
             }
             return false;
+        };
+        const rejectStaleDigestOutcome = () => {
+            const rejectReason = `Rejected outcome for "${sig}": digest "${cleanExplicitOutcomeDigest}" is retired or does not match the remaining pending execution.`;
+            return okEnvelope(
+                'grounded.outcome',
+                rejectReason,
+                {
+                    callSignature: sig,
+                    ok: false,
+                    rejected: true,
+                    reason: rejectReason,
+                    status: 'STALE_EXECUTION_IGNORED',
+                    unknownCommit: false,
+                    isMutating: Boolean(isMutating),
+                    timedOut: false,
+                    committedReads: stats.committedReads,
+                    committedMutations: stats.committedMutations,
+                    pendingDiffsCount,
+                    latestVerificationPassed,
+                    stalledStreak: mutationStallState.stalledStreak,
+                    bestPassedCases: mutationStallState.bestPassedCases
+                }
+            );
         };
         let pendingMeta = null;
         let ambiguousConcurrent = false;
@@ -4438,11 +4536,28 @@ export function createGroundedHarnessLoop(options = {}) {
             if (Array.isArray(q)) {
                 const pos = q.indexOf(pendingMeta);
                 if (pos !== -1) q.splice(pos, 1);
-                retireAmbiguousQueueIfExhausted(queueKey, q);
+                removeEntryFromAmbiguousGroups(queueKey, explicitExecId);
+                const queueEmptied = retireAmbiguousQueueIfExhausted(queueKey, q);
+                if (
+                    !queueEmptied &&
+                    pendingMeta.currentDigest &&
+                    !q.some((entry) => entry?.currentDigest === pendingMeta.currentDigest)
+                ) {
+                    markDigestRetired(queueKey, pendingMeta.currentDigest);
+                }
             }
         } else if (sig && pendingCalls.has(sig)) {
             const q = pendingCalls.get(sig);
+            const retiredForSig = retiredDigestsWhilePending.get(sig);
             if (Array.isArray(q) && q.length === 1) {
+                if (
+                    cleanExplicitOutcomeDigest && (
+                        retiredForSig?.has(cleanExplicitOutcomeDigest) ||
+                        (q[0]?.currentDigest && q[0].currentDigest !== cleanExplicitOutcomeDigest)
+                    )
+                ) {
+                    return rejectStaleDigestOutcome();
+                }
                 pendingMeta = q.shift();
                 if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
                 pendingCalls.delete(sig);
@@ -4451,12 +4566,29 @@ export function createGroundedHarnessLoop(options = {}) {
                 const matchingByDigest = cleanExplicitOutcomeDigest
                     ? q.filter((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest)
                     : [];
+                if (
+                    cleanExplicitOutcomeDigest &&
+                    matchingByDigest.length === 0 &&
+                    retiredForSig?.has(cleanExplicitOutcomeDigest)
+                ) {
+                    return rejectStaleDigestOutcome();
+                }
                 if (matchingByDigest.length === 1) {
                     pendingMeta = matchingByDigest[0];
                     if (pendingMeta?.executionId) pendingExecutions.delete(pendingMeta.executionId);
                     const pos = q.indexOf(pendingMeta);
                     if (pos !== -1) q.splice(pos, 1);
-                    retireAmbiguousQueueIfExhausted(sig, q);
+                    if (pendingMeta?.executionId) {
+                        removeEntryFromAmbiguousGroups(sig, pendingMeta.executionId);
+                    }
+                    const queueEmptied = retireAmbiguousQueueIfExhausted(sig, q);
+                    if (
+                        !queueEmptied &&
+                        cleanExplicitOutcomeDigest &&
+                        !q.some((entry) => entry?.currentDigest === cleanExplicitOutcomeDigest)
+                    ) {
+                        markDigestRetired(sig, cleanExplicitOutcomeDigest);
+                    }
                 } else {
                     ambiguousConcurrent = true;
                     ambiguousQueueMutating = q.some((m) => m?.isMutating);
@@ -4467,7 +4599,19 @@ export function createGroundedHarnessLoop(options = {}) {
                         groups = new Map();
                         ambiguousCompletedByGroup.set(sig, groups);
                     }
-                    groups.set(groupDigestKey, (groups.get(groupDigestKey) || 0) + 1);
+                    let group = groups.get(groupDigestKey);
+                    if (!group) {
+                        const candidateEntries = groupDigestKey ? matchingByDigest : q;
+                        group = {
+                            digestKey: groupDigestKey,
+                            candidateIds: new Set(
+                                candidateEntries.map((entry) => entry?.executionId).filter(Boolean)
+                            ),
+                            completedCount: 0
+                        };
+                        groups.set(groupDigestKey, group);
+                    }
+                    group.completedCount += 1;
                     retireAmbiguousQueueIfExhausted(sig, q);
                 }
             }
@@ -4594,7 +4738,8 @@ export function createGroundedHarnessLoop(options = {}) {
                     String(pendingMeta?.toolName || '')
                 );
                 const canReconcileEntry = (ucEntry) => (
-                    !ambiguousConcurrent && (
+                    !ambiguousConcurrent &&
+                    !isStaleReadOutcome && (
                         !ucEntry ||
                         ucEntry.uncertaintySeq === undefined ||
                         (pendingMeta?.seq !== undefined && pendingMeta.seq > ucEntry.uncertaintySeq)

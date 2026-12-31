@@ -869,3 +869,116 @@ test('R05 P1-04 vld-scaling: evaluates indexed array getters once per checkpoint
     assert.equal(restored.paramMap.get(restored.params), 'meta-first');
     assert.equal(restored.paramMap.get(restored.urls[0].searchParams), 'meta-first');
 });
+
+// ---------------------------------------------------------------------------
+// R06 Regression Tests — Lens 3 Batch 3B (Astra)
+// ---------------------------------------------------------------------------
+
+test('R06 P1-02 vld-scaling: default signatureFn evaluates indexed array getters once per checkpoint', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+    const u1 = new URL('https://example.com/first?token=abc');
+    const u2 = new URL('https://example.com/second?token=xyz');
+    const params = u1.searchParams;
+    const paramMap = new Map([[params, 'meta-first']]);
+
+    let getterCalls = 0;
+    const urls = [];
+    Object.defineProperty(urls, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+            getterCalls += 1;
+            return getterCalls % 2 === 1 ? u1 : u2;
+        }
+    });
+
+    const initialState = { urls, params, paramMap };
+    let passCount = 0;
+    const callsAtPassStart = [];
+    const res = await engine.executeVldPipeline(
+        initialState,
+        [(s) => {
+            callsAtPassStart.push(getterCalls);
+            passCount += 1;
+            if (passCount === 2) {
+                s.params.set('mutated', 'yes');
+            }
+            return s;
+        }],
+        {
+            pattern: VLD_PATTERNS.CYCLE,
+            vldFactor: 2,
+            // Intentionally omit signatureFn to exercise default signature path
+            scoreFn: (_s, pass) => (pass === 1 ? 1.0 : (pass === 2 ? 0.5 : 0.1)),
+            regressionTolerance: 0.05
+        }
+    );
+
+    const restored = res.finalState;
+    assert.equal(res.diagnostics.shouldHalt, true);
+    assert.deepEqual(callsAtPassStart, [0, 1, 2], 'default signatureFn must not trigger an extra getter call');
+    assert.equal(getterCalls, 3);
+    assert.equal(restored.urls[0].href, 'https://example.com/first?token=abc');
+    assert.equal(restored.params, restored.urls[0].searchParams);
+    assert.equal(restored.paramMap.get(restored.params), 'meta-first');
+    assert.equal(restored.paramMap.get(restored.urls[0].searchParams), 'meta-first');
+});
+
+test('R06 P1-03 vld-scaling: self-deleting and self-replacing indexed array getters retain cached value during clone', async () => {
+    const engine = createVldScalingEngine({ baseLayers: 1, defaultPattern: VLD_PATTERNS.CYCLE });
+
+    for (const mode of ['delete', 'replace']) {
+        const u1 = new URL('https://example.com/one?k=1');
+        const u2 = new URL('https://example.com/two?k=2');
+        const params = u1.searchParams;
+        const paramMap = new Map([[params, 'meta-one']]);
+
+        let getterCalls = 0;
+        const urls = [];
+        Object.defineProperty(urls, 0, {
+            enumerable: true,
+            configurable: true,
+            get() {
+                getterCalls += 1;
+                if (mode === 'delete') {
+                    delete urls[0];
+                } else {
+                    Object.defineProperty(urls, 0, {
+                        value: u2,
+                        writable: true,
+                        enumerable: true,
+                        configurable: true
+                    });
+                }
+                return u1;
+            }
+        });
+
+        let passCount = 0;
+        const res = await engine.executeVldPipeline(
+            { urls, params, paramMap },
+            [(s) => {
+                passCount += 1;
+                if (passCount === 2) {
+                    s.params.set('changed', 'true');
+                }
+                return s;
+            }],
+            {
+                pattern: VLD_PATTERNS.CYCLE,
+                vldFactor: 2,
+                signatureFn: () => `custom-${passCount}`,
+                scoreFn: (_s, pass) => (pass === 1 ? 1.0 : (pass === 2 ? 0.5 : 0.1)),
+                regressionTolerance: 0.05
+            }
+        );
+
+        const restored = res.finalState;
+        assert.equal(res.diagnostics.shouldHalt, true, `mode=${mode}`);
+        assert.equal(getterCalls, 1, `mode=${mode}`);
+        assert.equal(restored.urls[0].href, 'https://example.com/one?k=1', `mode=${mode}`);
+        assert.equal(restored.params, restored.urls[0].searchParams, `mode=${mode}`);
+        assert.equal(restored.paramMap.get(restored.params), 'meta-one', `mode=${mode}`);
+        assert.equal(restored.paramMap.get(restored.urls[0].searchParams), 'meta-one', `mode=${mode}`);
+    }
+});
