@@ -433,7 +433,9 @@ export {
     hashAttributionActor,
     buildModelAttributionHeaders,
     withModelRequestContext,
-    getModelRequestContext
+    getModelRequestContext,
+    assertSafeOutboundText,
+    sanitizeOutboundProse
 } from './security.js';
 
 // Lego Cross-Repo Rule-of-3 Scout Engine (@krusch/toolkit/lego-scout)
@@ -592,7 +594,8 @@ export {
     canonicalizeAuditPayload,
     computeAuditEntryHash,
     verifyAuditChain,
-    createAuditLog
+    createAuditLog,
+    resolveAuditHmacSecret
 } from './audit-log.js';
 
 // Wave 7 Deny-by-Default RBAC Policy Evaluator & Multi-Tenant IDOR Guard (@krusch/toolkit/rbac)
@@ -622,7 +625,8 @@ export {
     isTreeSitterReady,
     resolveTreeSitterLanguage,
     analyzeFileWithTreeSitter,
-    extractTreeSitterSymbolsAndImports
+    extractTreeSitterSymbolsAndImports,
+    auditPolicyBindingsWithTreeSitter
 } from './treesitter.js';
 
 // Disjoint Parallel Subagent File-Lease Wave Solver & Node 22 --permission Sandbox (@krusch/toolkit/parallel-planner)
@@ -637,8 +641,14 @@ export {
 export {
     normalizeGitHubRepoInput,
     auditPolyglotSource,
-    auditPolyglotRepository
+    auditPolyglotRepository,
+    extractPolyglotDependencyEdges
 } from './polyglot-audit.js';
+
+// Fail-Closed Cross-Family Reviewer Verdict Parser (@krusch/toolkit/evaluator)
+export {
+    parseReviewerVerdictPayload
+} from './evaluator.js';
 
 // Multi-Programmer Validated Brick Exchange, Ed25519 Lineage Seal & Scoped Grants (@krusch/toolkit/brick-exchange)
 export {

@@ -398,3 +398,30 @@ export declare function withModelRequestContext<T>(
 ): T;
 
 export declare function getModelRequestContext(): ModelRequestContext;
+
+export interface AssertSafeOutboundTextOptions {
+    knownTokens?: readonly string[];
+    forbiddenPatterns?: ReadonlyArray<RegExp | string>;
+    forbidEmDash?: boolean;
+    tool?: string;
+}
+
+export interface SafeOutboundTextData {
+    length: number;
+}
+
+export interface SanitizeOutboundProseOptions {
+    maxChars?: number;
+    forbiddenPatterns?: ReadonlyArray<RegExp | string>;
+    replaceEmDash?: boolean;
+}
+
+export declare function assertSafeOutboundText(
+    text: string,
+    options?: readonly string[] | AssertSafeOutboundTextOptions
+): LegoEnvelope<SafeOutboundTextData, null>;
+
+export declare function sanitizeOutboundProse(
+    rawProse: string,
+    options?: number | SanitizeOutboundProseOptions
+): string;

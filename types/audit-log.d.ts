@@ -158,3 +158,8 @@ export declare function verifyAuditChain(
 export declare function createAuditLog(
     options?: CreateAuditLogOptions
 ): AuditLogHandle;
+
+export declare function resolveAuditHmacSecret(
+    auditDbPath?: string,
+    explicitHmacSecret?: string
+): string;

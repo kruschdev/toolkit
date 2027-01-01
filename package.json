@@ -342,7 +342,9 @@
         "undici": "^8.0.2"
     },
     "optionalDependencies": {
-        "krusch-cascade-router": "https://github.com/kruschdev/krusch-cascade-router/archive/2925ea3ee5ebc6d2059a264a7fd981c3bb970629.tar.gz"
+        "krusch-cascade-router": "https://github.com/kruschdev/krusch-cascade-router/archive/2925ea3ee5ebc6d2059a264a7fd981c3bb970629.tar.gz",
+        "tree-sitter-wasms": "^0.1.13",
+        "web-tree-sitter": "^0.22.6"
     },
     "devDependencies": {
         "@types/node": "^22.13.0",

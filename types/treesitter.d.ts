@@ -47,6 +47,7 @@ export interface TreeSitterImport {
     specifier: string;
     kind: string;
     importedNames: string[];
+    enclosingModPath?: string;
 }
 
 export interface TreeSitterAnalysisData {
@@ -112,3 +113,51 @@ export declare function extractTreeSitterSymbolsAndImports(
     sourceText?: string,
     filePath?: string
 ): ExtractedTreeSitterChunkResult | null;
+
+export type PolicyBindingRuleMode = 'must_be_truthy' | 'must_be_zero' | 'forbid_mutation';
+
+export interface PolicyBindingRule {
+    id?: string;
+    keys: readonly string[];
+    mode: PolicyBindingRuleMode;
+    description?: string;
+}
+
+export interface AuditPolicyBindingsOptions {
+    rules?: readonly PolicyBindingRule[];
+    detectTestSkips?: boolean;
+    tool?: string;
+}
+
+export interface PolicyBindingViolation {
+    ruleId: string;
+    line: number;
+    reason: string;
+    key?: string;
+    mode?: PolicyBindingRuleMode;
+    kind?: 'skip' | 'only';
+    callee?: string;
+}
+
+export interface PolicyTestSkipFinding {
+    ruleId: 'POLICY-TEST-SKIP-OR-ONLY';
+    kind: 'skip' | 'only';
+    callee: string;
+    line: number;
+    reason: string;
+}
+
+export interface AuditPolicyBindingsData {
+    supported: boolean;
+    astEngine: 'web-tree-sitter-wasm';
+    language: TreeSitterGrammarName | null;
+    passed: boolean;
+    violations: PolicyBindingViolation[];
+    testSkips: PolicyTestSkipFinding[];
+}
+
+export declare function auditPolicyBindingsWithTreeSitter(
+    sourceText?: string,
+    filePath?: string,
+    options?: AuditPolicyBindingsOptions
+): LegoEnvelope<AuditPolicyBindingsData, { language: string; filePath: string } | null>;

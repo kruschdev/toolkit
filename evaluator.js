@@ -182,3 +182,1484 @@ Respond with JSON:
         improvement: result.improvement || ""
     };
 }
+
+function stripThinkBlocksOutsideJsonStrings(text = '') {
+    const input = String(text ?? '');
+    const openRe = /^<think\b[^>]*>/i;
+    const closeRe = /^<\/think>/i;
+    let out = '';
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let thinkDepth = 0;
+    let inString = false;
+    let escaped = false;
+    let hasMalformedThink = false;
+
+    for (let i = 0; i < input.length; ) {
+        const ch = input[i];
+        if (thinkDepth > 0) {
+            if (ch === '<') {
+                const slice = input.slice(i);
+                const nestedOpen = openRe.exec(slice);
+                if (nestedOpen) {
+                    thinkDepth += 1;
+                    i += nestedOpen[0].length;
+                    continue;
+                }
+                const closeMatch = closeRe.exec(slice);
+                if (closeMatch) {
+                    thinkDepth -= 1;
+                    i += closeMatch[0].length;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if (inString) {
+            out += ch;
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"' || ch === '\n' || ch === '\r') {
+                inString = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (braceDepth === 0 && bracketDepth === 0 && ch === '<') {
+            const slice = input.slice(i);
+            const openMatch = openRe.exec(slice);
+            if (openMatch) {
+                thinkDepth = 1;
+                out += ' ';
+                i += openMatch[0].length;
+                continue;
+            }
+            const strayClose = closeRe.exec(slice);
+            if (strayClose) {
+                hasMalformedThink = true;
+                i += strayClose[0].length;
+                continue;
+            }
+        }
+
+        if (ch === '{') {
+            braceDepth += 1;
+        } else if (ch === '}' && braceDepth > 0) {
+            braceDepth -= 1;
+        } else if (ch === '[') {
+            bracketDepth += 1;
+        } else if (ch === ']' && bracketDepth > 0) {
+            bracketDepth -= 1;
+        } else if (ch === '"' && (braceDepth > 0 || bracketDepth > 0)) {
+            inString = true;
+        }
+        out += ch;
+        i += 1;
+    }
+
+    if (thinkDepth > 0) {
+        hasMalformedThink = true;
+    }
+
+    return { text: out, hasMalformedThink };
+}
+
+function extractBalancedJsonObjects(text = '') {
+    const blocks = [];
+    const arrayBlocks = [];
+    const openStack = [];
+    const bracketStack = [];
+    let inString = false;
+    let escaped = false;
+    let hasStrayCloseBrace = false;
+    let hasStrayCloseBracket = false;
+
+    for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"' || ch === '\n' || ch === '\r') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            if (openStack.length > 0 || bracketStack.length > 0) {
+                inString = true;
+            }
+        } else if (ch === '{') {
+            openStack.push(i);
+        } else if (ch === '}') {
+            if (openStack.length > 0) {
+                const openIdx = openStack.pop();
+                blocks.push({
+                    raw: text.slice(openIdx, i + 1),
+                    startIdx: openIdx,
+                    endIdx: i + 1,
+                });
+            } else {
+                hasStrayCloseBrace = true;
+            }
+        } else if (ch === '[') {
+            bracketStack.push(i);
+        } else if (ch === ']') {
+            if (bracketStack.length > 0) {
+                const openIdx = bracketStack.pop();
+                arrayBlocks.push({
+                    raw: text.slice(openIdx, i + 1),
+                    startIdx: openIdx,
+                    endIdx: i + 1,
+                });
+            } else {
+                hasStrayCloseBracket = true;
+            }
+        }
+    }
+    return {
+        blocks,
+        arrayBlocks,
+        hasUnbalancedBraces: openStack.length > 0 || hasStrayCloseBrace,
+        hasUnbalancedBrackets: bracketStack.length > 0 || hasStrayCloseBracket,
+    };
+}
+
+function scanJsonObjectKeysAndInvariantSpans(validJsonStr, baseOffset = 0) {
+    const stack = [];
+    const invariantSpans = [];
+    const len = validJsonStr.length;
+    let i = 0;
+
+    while (i < len) {
+        const ch = validJsonStr[i];
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+            i += 1;
+            continue;
+        }
+        if (ch === '{') {
+            const parent = stack[stack.length - 1];
+            const isInvariantObj =
+                parent && parent.type === 'object' && parent.pendingValueKeyLower === 'invariantchecks';
+            if (parent && parent.type === 'object') {
+                parent.pendingValueKeyLower = '';
+            }
+            stack.push({
+                type: 'object',
+                keys: new Set(),
+                specialLowerKeys: new Set(),
+                expectKey: true,
+                lastKeyLower: '',
+                pendingValueKeyLower: '',
+                startOffset: baseOffset + i,
+                isInvariantObj,
+            });
+            i += 1;
+            continue;
+        }
+        if (ch === '}') {
+            const popped = stack.pop();
+            if (popped && popped.type === 'object' && popped.isInvariantObj) {
+                invariantSpans.push(`${popped.startOffset}:${baseOffset + i + 1}`);
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === '[') {
+            const parent = stack[stack.length - 1];
+            if (parent && parent.type === 'object') {
+                parent.pendingValueKeyLower = '';
+            }
+            stack.push({ type: 'array' });
+            i += 1;
+            continue;
+        }
+        if (ch === ']') {
+            stack.pop();
+            i += 1;
+            continue;
+        }
+        if (ch === ',') {
+            const top = stack[stack.length - 1];
+            if (top && top.type === 'object') {
+                top.expectKey = true;
+                top.lastKeyLower = '';
+                top.pendingValueKeyLower = '';
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === ':') {
+            const top = stack[stack.length - 1];
+            if (top && top.type === 'object') {
+                top.expectKey = false;
+                top.pendingValueKeyLower = top.lastKeyLower;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === '"') {
+            const start = i;
+            i += 1;
+            while (i < len) {
+                const c = validJsonStr[i];
+                if (c === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c === '"') {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            const top = stack[stack.length - 1];
+            if (top && top.type === 'object' && top.expectKey) {
+                const decodedKey = JSON.parse(validJsonStr.slice(start, i));
+                if (top.keys.has(decodedKey)) {
+                    return { duplicateKey: decodedKey, invariantSpans };
+                }
+                const lowerKey = decodedKey.toLowerCase();
+                if (lowerKey === 'verdict' || lowerKey === 'invariantchecks') {
+                    if (top.specialLowerKeys.has(lowerKey)) {
+                        return { duplicateKey: decodedKey, invariantSpans };
+                    }
+                    top.specialLowerKeys.add(lowerKey);
+                }
+                top.keys.add(decodedKey);
+                top.lastKeyLower = lowerKey;
+                top.expectKey = false;
+            } else if (top && top.type === 'object') {
+                top.pendingValueKeyLower = '';
+            }
+            continue;
+        }
+        // Primitive token (number, true, false, null)
+        const top = stack[stack.length - 1];
+        if (top && top.type === 'object') {
+            top.pendingValueKeyLower = '';
+        }
+        while (i < len && !' \t\n\r{}[],:"'.includes(validJsonStr[i])) {
+            i += 1;
+        }
+    }
+    return { duplicateKey: null, invariantSpans };
+}
+
+function findOwnEntryCaseInsensitive(obj, targetLower) {
+    for (const [key, value] of Object.entries(obj)) {
+        if (key.toLowerCase() === targetLower) {
+            return [key, value];
+        }
+    }
+    return null;
+}
+
+function truncateUtf16Safe(rawText, maxLen = 280) {
+    const str = String(rawText ?? '');
+    if (str.length <= maxLen) return str;
+    let end = maxLen;
+    const lastCode = str.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end -= 1;
+    }
+    return str.slice(0, end);
+}
+
+function safeFormatRationale(rawValue, fallback) {
+    if (typeof rawValue === 'string') {
+        const trimmed = truncateUtf16Safe(rawValue.trim(), 280);
+        return trimmed || fallback;
+    }
+    if (typeof rawValue === 'number' || typeof rawValue === 'boolean') {
+        return String(rawValue);
+    }
+    if (rawValue === null || rawValue === undefined) {
+        return fallback;
+    }
+    try {
+        const serialized = JSON.stringify(rawValue);
+        if (typeof serialized === 'string' && serialized.trim()) {
+            return truncateUtf16Safe(serialized.trim(), 280);
+        }
+    } catch {
+        // Fallback safely without calling untrusted toString()
+    }
+    return fallback;
+}
+
+const CONTRADICTORY_PROSE_RE =
+    /\b(?:(?:i|we)\s+(?:do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|refuse\s+to)\s+approve|do\s+not\s+approve|cannot\s+approve|not\s+approved|should\s+not\s+(?:be\s+)?approve(?:d)?|(?:i|we)\s+reject|must\s+reject|reject\s+this)\b/i;
+
+const ILLUSTRATIVE_HEADER_RE =
+    /^\s*(?:example\b|e\.g\.(?![A-Za-z0-9_])|for\s+example\b|sample\b|format\b|template\b|usage\b|syntax\b)/i;
+
+const RESIDUAL_INVARIANT_FIELD_RE =
+    /(?:(?:^|[\s\n(\[])|["'`*]|(?<![A-Za-z0-9])_+)invariantChecks["'`*_]*[ \t]*:[ \t]*[*`_]*(?:(?:(?:```|~~~)[A-Za-z0-9_-]*[ \t]*)?[*`_]*(?:[{["']|-?\d|(?:false|true|null|fail[a-z]*|reject[a-z]*|error[a-z]*|invalid[a-z]*|none|n\/a)(?![A-Za-z0-9]))|(?:\r?\n[ \t]*(?:(?:```|~~~)[A-Za-z0-9_-]*|[{[])))/i;
+
+const SUBSEQUENT_REJECT_RE =
+    /(?:^|[.!?;\n]\s*)(?:[\s>*#\-`"'(\[]|(?<![A-Za-z0-9_])_+)*(?:(?:REJECT(?:ED)?[*`"'_\])]*(?:\s*[:.!(),;\-\]]|\s+(?:because|due\s+to|since|as|for|pending|blocked|failing|failed|missing|broken|unsafe|needs|require\w*|this|the|change|pr|patch|commit|diff|reason|issues?|tests?|checks?|build|lint|code|until|unless|with|on)\b|\s*$))|(?:[Rr][Ee][Jj][Ee][Cc][Tt](?:[Ee][Dd])?(?=\s*\])))/i;
+
+const SUBSEQUENT_ALLCAPS_REJECT_RE =
+    /(?:^|[.!?;\n]\s*)(?:[\s>*#\-`"'(\[]|(?<![A-Za-z0-9_])_+)*REJECT(?:ED)?[*`"'_\])]*(?:\s+\S|\s*$)/;
+
+const ARROW_REJECT_CONFLICT_RE = /(?:=>|->)\s*[*`"'_\[\(]*\s*reject(?:ed)?\b/i;
+
+const VERDICT_URL_STRIP_RE = /(?:https?|ftp|wss?):\/\/[^\s"'`<>()]+/gi;
+
+function normalizeProseTypography(text = '') {
+    return String(text ?? '')
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201C\u201D]/g, '"')
+        .replace(/[ \t]*[\u2013\u2014][ \t]*/g, ' - ');
+}
+
+function isPrecededByInvariantLabel(text, startIdx) {
+    const before = text.slice(Math.max(0, startIdx - 128), startIdx);
+    const unquoted = before.replace(/(^|\n)[ \t]*(?:>[ \t]*)+/g, '$1');
+    return /(?:(?:^|[\s\n(\[])|["'`*]|(?<![A-Za-z0-9])_+)invariantChecks["'`*_]*\s*:\s*[*`_]*(?:\s*(?:```|~~~)[A-Za-z0-9_-]*)?\s*$/i.test(
+        unquoted
+    );
+}
+
+function stripBlockquotePreservingIndent(text) {
+    let out = String(text ?? '');
+    for (let pass = 0; pass < 4; pass += 1) {
+        const next = out.replace(/(^|\n)[ \t]*>[ \t]?/g, '$1');
+        if (next === out) break;
+        out = next;
+    }
+    return out;
+}
+
+function isOffsetInsideOpenQuote(text, offset) {
+    const limit = Math.min(text.length, Math.max(0, offset));
+    let inDouble = false;
+    let inSingle = false;
+    let singleOpenIdx = -1;
+    let backtickRunLen = 0;
+    let i = 0;
+    while (i < limit) {
+        // Handle Markdown fenced code blocks (```...``` and ~~~...~~~) at line starts:
+        // - If the block closes at or before `limit`, skip the entire block (so quotes/apostrophes inside code blocks do not leak).
+        // - If `limit` lies inside the fenced block (e.g., ```json\n{"verdict":"APPROVE"}\n```), skip the opening fence line so ``` does not toggle inline backtick state.
+        if (!inDouble && !inSingle && backtickRunLen === 0 && (i === 0 || text[i - 1] === '\n')) {
+            let linePos = i;
+            while (
+                linePos < limit &&
+                (text[linePos] === ' ' || text[linePos] === '\t' || text[linePos] === '>')
+            ) {
+                linePos += 1;
+            }
+            if (text.startsWith('```', linePos) || text.startsWith('~~~', linePos)) {
+                const fenceChar = text[linePos];
+                let fenceEnd = linePos;
+                while (fenceEnd < text.length && text[fenceEnd] === fenceChar) fenceEnd += 1;
+                const fenceLen = fenceEnd - linePos;
+                const openNl = text.indexOf('\n', fenceEnd);
+                if (openNl !== -1 && openNl < limit) {
+                    const closeRe = new RegExp(
+                        `(^|\\n)[ \\t>]*${fenceChar}{${fenceLen},}[ \\t]*(?=\\r?\\n|$)`,
+                        'g'
+                    );
+                    closeRe.lastIndex = openNl;
+                    const closeMatch = closeRe.exec(text);
+                    if (closeMatch && closeMatch.index + closeMatch[0].length <= limit) {
+                        i = closeMatch.index + closeMatch[0].length;
+                    } else {
+                        i = openNl + 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        const ch = text[i];
+        if (ch === '\\' && (inDouble || inSingle) && i + 1 < limit) {
+            i += 2;
+            continue;
+        }
+        if (ch === '"' && !inSingle && backtickRunLen === 0) {
+            if (!inDouble) {
+                const prevCh = i > 0 ? text[i - 1] : '';
+                const nextCh = i + 1 < text.length ? text[i + 1] : '';
+                const isInchMark =
+                    /[0-9]/.test(prevCh) && (nextCh === '' || /[\s,;.)\]-]/.test(nextCh));
+                if (!isInchMark) {
+                    inDouble = true;
+                }
+            } else {
+                inDouble = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === '`' && !inDouble && !inSingle) {
+            let runEnd = i;
+            while (runEnd < limit && text[runEnd] === '`') runEnd += 1;
+            const runLen = runEnd - i;
+            if (backtickRunLen === 0) {
+                backtickRunLen = runLen;
+            } else if (runLen === backtickRunLen) {
+                backtickRunLen = 0;
+            }
+            i = runEnd;
+            continue;
+        }
+        if (ch === "'" && !inDouble && backtickRunLen === 0) {
+            const prevCh = i > 0 ? text[i - 1] : '';
+            const nextCh = i + 1 < text.length ? text[i + 1] : '';
+            if (!inSingle) {
+                // Only open a single-quoted span when NOT immediately preceded by an alphanumeric char (ignores It's and users')
+                if (!/[A-Za-z0-9]/.test(prevCh)) {
+                    inSingle = true;
+                    singleOpenIdx = i;
+                }
+            } else {
+                const isContraction = /[A-Za-z0-9]/.test(prevCh) && /[A-Za-z0-9]/.test(nextCh);
+                let definiteBeforeLimit = 0;
+                let definiteAfterLimit = 0;
+                let possAfterOffset = 0;
+                if (
+                    !isContraction &&
+                    /[A-Za-z]{2,}s$/i.test(text.slice(Math.max(0, i - 16), i)) &&
+                    nextCh === ' ' &&
+                    /[A-Za-z]/.test(text[i + 2] || '')
+                ) {
+                    let k = i + 1;
+                    while (k < text.length) {
+                        if (k === 0 || text[k - 1] === '\n') {
+                            const fMatch = /^[ \t]*(`{3,}|~{3,})/.exec(text.slice(k));
+                            if (fMatch) {
+                                const fChar = fMatch[1][0];
+                                const fLen = fMatch[1].length;
+                                const fOpenNl = text.indexOf('\n', k);
+                                if (fOpenNl === -1) break;
+                                const fCloseRe = new RegExp(
+                                    `\\n[ \\t]*${fChar === '`' ? '`' : '~'}{${fLen},}[ \\t]*(?=\\r?\\n|$)`,
+                                    'g'
+                                );
+                                fCloseRe.lastIndex = fOpenNl;
+                                const fCloseMatch = fCloseRe.exec(text);
+                                k = fCloseMatch
+                                    ? fCloseMatch.index + fCloseMatch[0].length
+                                    : text.length;
+                                continue;
+                            }
+                        }
+                        const kc = text[k];
+                        if (kc === '\\' && k + 1 < text.length) {
+                            k += 2;
+                            continue;
+                        }
+                        if (kc === '"') {
+                            const p = k > 0 ? text[k - 1] : '';
+                            const n = k + 1 < text.length ? text[k + 1] : '';
+                            const isInch =
+                                /[0-9]/.test(p) && (n === '' || /[\s,;.)\]-]/.test(n));
+                            if (!isInch) {
+                                let dEnd = k + 1;
+                                let foundClose = false;
+                                while (dEnd < text.length) {
+                                    if (text[dEnd] === '\\' && dEnd + 1 < text.length) {
+                                        dEnd += 2;
+                                        continue;
+                                    }
+                                    if (text[dEnd] === '"') {
+                                        foundClose = true;
+                                        dEnd += 1;
+                                        break;
+                                    }
+                                    dEnd += 1;
+                                }
+                                if (foundClose) {
+                                    k = dEnd;
+                                    continue;
+                                }
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        if (kc === '`') {
+                            let rEnd = k;
+                            while (rEnd < text.length && text[rEnd] === '`') rEnd += 1;
+                            const rLen = rEnd - k;
+                            const closeSeq = '`'.repeat(rLen);
+                            const closeIdx = text.indexOf(closeSeq, rEnd);
+                            if (closeIdx !== -1) {
+                                k = closeIdx + rLen;
+                                continue;
+                            }
+                            k = rEnd;
+                            continue;
+                        }
+                        if (kc === "'") {
+                            const p = k > 0 ? text[k - 1] : '';
+                            const n = k + 1 < text.length ? text[k + 1] : '';
+                            if (!/[A-Za-z0-9]/.test(p)) {
+                                const balTok = /^'[A-Za-z0-9_.-]+'(?![A-Za-z0-9])/.exec(
+                                    text.slice(k)
+                                );
+                                if (balTok) {
+                                    const closeIdx = k + balTok[0].length - 1;
+                                    const balClosesPoss =
+                                        /[A-Za-z]{2,}s$/i.test(
+                                            text.slice(Math.max(0, closeIdx - 16), closeIdx)
+                                        ) &&
+                                        text[closeIdx + 1] === ' ' &&
+                                        /[A-Za-z]/.test(text[closeIdx + 2] || '');
+                                    const straddlesLimit =
+                                        k < limit && k + balTok[0].length > limit;
+                                    if (!straddlesLimit && (k >= limit || !balClosesPoss)) {
+                                        k += balTok[0].length;
+                                        continue;
+                                    }
+                                }
+                            }
+                            const isInnerContraction =
+                                /[A-Za-z0-9]/.test(p) && /[A-Za-z0-9]/.test(n);
+                            const isInnerPluralPoss =
+                                !isInnerContraction &&
+                                /[A-Za-z]{2,}s$/i.test(text.slice(Math.max(0, k - 16), k)) &&
+                                n === ' ' &&
+                                /[A-Za-z]/.test(text[k + 2] || '');
+                            if (!isInnerContraction) {
+                                if (isInnerPluralPoss) {
+                                    if (k >= limit) {
+                                        possAfterOffset += 1;
+                                    }
+                                } else if (k < limit) {
+                                    definiteBeforeLimit += 1;
+                                } else {
+                                    definiteAfterLimit += 1;
+                                }
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                const isPluralPossessiveInQuote =
+                    definiteBeforeLimit % 2 === 0 &&
+                    (definiteAfterLimit % 2 === 1 || possAfterOffset > 0);
+                if (!isContraction && !isPluralPossessiveInQuote) {
+                    inSingle = false;
+                    singleOpenIdx = -1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    return inDouble || inSingle || backtickRunLen > 0;
+}
+
+function hasResidualInvariantField(text = '') {
+    const unquoted = stripBlockquotePreservingIndent(text);
+    if (RESIDUAL_INVARIANT_FIELD_RE.test(unquoted)) return true;
+    const yamlHeaderRe =
+        /(?:(?:^|[\s\n(\[])|["'`*]|(?<![A-Za-z0-9])_+)invariantChecks["'`*_]*[ \t]*:[*`_ \t]*(?:#[^\r\n]*)?\r?\n/gi;
+    let m = yamlHeaderRe.exec(unquoted);
+    while (m !== null) {
+        const afterLines = unquoted.slice(m.index + m[0].length).split('\n');
+        let seenBlankLine = false;
+        let seenEntry = false;
+        for (const rawLine of afterLines) {
+            if (!rawLine.trim()) {
+                seenBlankLine = true;
+                continue;
+            }
+            if (/^[ \t]*#/.test(rawLine)) {
+                continue;
+            }
+            const isIndented = /^[ \t]+\S/.test(rawLine);
+            if (!isIndented) {
+                if (/^[-*]\s+/.test(rawLine)) {
+                    const bulletKv =
+                        /^[-*]\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[^:\r\n]+?)\s*:\s*(.*)$/.exec(rawLine);
+                    if (bulletKv) {
+                        const cleanBulletVal = bulletKv[1]
+                            .trim()
+                            .replace(/^[*`_]+|[*`_]+$/g, '')
+                            .trim()
+                            .toLowerCase();
+                        if (cleanBulletVal !== 'true') {
+                            return true;
+                        }
+                        seenEntry = true;
+                        seenBlankLine = false;
+                        continue;
+                    }
+                    if (!seenBlankLine || !seenEntry) {
+                        return true;
+                    }
+                }
+                break;
+            }
+            if (/^[ \t]+[-*]\s+/.test(rawLine)) {
+                return true;
+            }
+            const kv = /^[ \t]+(?:(?:"[^"\r\n]+"|'[^'\r\n]+'|[^:\r\n]+?))\s*:\s*(.*)$/.exec(
+                rawLine
+            );
+            if (!kv) {
+                return true;
+            }
+            const cleanVal = kv[1]
+                .trim()
+                .replace(/^[*`_]+|[*`_]+$/g, '')
+                .trim()
+                .toLowerCase();
+            if (cleanVal !== 'true') {
+                return true;
+            }
+            seenEntry = true;
+            seenBlankLine = false;
+        }
+        m = yamlHeaderRe.exec(unquoted);
+    }
+    return false;
+}
+
+function findLastSentenceBreakIndex(str) {
+    let lastIdx = -1;
+    const len = str.length;
+    for (let i = 0; i < len - 1; i += 1) {
+        const c = str[i];
+        if ((c === '.' || c === '!' || c === '?' || c === ';') && str[i + 1] === ' ') {
+            if (
+                c === '.' &&
+                /(?:^|[\s(\[>,;:-])(?:e\.g|i\.e)\.$/i.test(str.slice(0, i + 1))
+            ) {
+                continue;
+            }
+            lastIdx = i;
+        }
+    }
+    return lastIdx;
+}
+
+function stripIllustrativeDecorators(str) {
+    return String(str ?? '')
+        .trim()
+        .replace(/^[\s>#*`_(-]+|[*`_)]+$/g, '')
+        .trim();
+}
+
+function isIllustrativeHeaderWithEnding(clean) {
+    return ILLUSTRATIVE_HEADER_RE.test(clean) && /(?:[:,\-(]|e\.g\.)$/i.test(clean);
+}
+
+function isCleanStandaloneDecision(rawText, keyword) {
+    let s = String(rawText ?? '').trim();
+    if (!s) return false;
+    s = s.replace(/[.!]+$/, '').trim();
+    let changed = true;
+    while (changed && s.length >= 2) {
+        changed = false;
+        const pairs = [
+            ['**', '**'],
+            ['__', '__'],
+            ['*', '*'],
+            ['_', '_'],
+            ['`', '`'],
+            ['"', '"'],
+            ["'", "'"],
+            ['(', ')'],
+        ];
+        for (const [open, close] of pairs) {
+            if (s.startsWith(open) && s.endsWith(close) && s.length > open.length + close.length) {
+                s = s.slice(open.length, s.length - close.length).trim();
+                s = s.replace(/[.!]+$/, '').trim();
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (keyword === 'APPROVE') {
+        return /^APPROVE(?:D)?$/i.test(s);
+    }
+    return /^REJECT(?:ED)?$/i.test(s);
+}
+
+function hasIllustrativePrecedingLine(text, offset) {
+    const before = text.slice(0, Math.max(0, offset));
+    const lines = before.split('\n');
+    // Walk backward from the line preceding the current line to find the nearest non-empty, non-fence, non-bracket line
+    for (let idx = lines.length - 2; idx >= 0; idx -= 1) {
+        const unquoted = lines[idx].trim().replace(/^(?:>\s*)+/, '').trim();
+        if (!unquoted) continue;
+        if (/^(?:```|~~~)/.test(unquoted)) continue;
+        if (/^[\[{,]+$/.test(unquoted)) continue;
+        const normLine = normalizeProseTypography(unquoted);
+        const breakIdx = findLastSentenceBreakIndex(normLine);
+        const candidates =
+            breakIdx >= 0 ? [normLine, normLine.slice(breakIdx + 2)] : [normLine];
+        let parenPos = normLine.indexOf('(');
+        while (parenPos >= 0) {
+            candidates.push(normLine.slice(parenPos + 1));
+            parenPos = normLine.indexOf('(', parenPos + 1);
+        }
+        for (const cand of candidates) {
+            const cleanLine = stripIllustrativeDecorators(cand);
+            if (isIllustrativeHeaderWithEnding(cleanLine)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+function parseExplicitVerdictDirectives(text = '') {
+    const normalizedText = normalizeProseTypography(text);
+    const explicitRe =
+        /(?<![A-Za-z0-9_])(?:_+)?(?:(?:FINAL\s+)?VERDICT|(FINAL\s+DECISION))[*`"'_]*(?:\s*([:=])|\s+(-)\s+)((?:(?!(?<![A-Za-z0-9_])(?:_+)?(?:(?:FINAL\s+)?VERDICT|FINAL\s+DECISION)[*`"'_]*(?:\s*[:=]|\s+-\s+))[^\n])*)/gi;
+    const directives = [];
+    let match = explicitRe.exec(normalizedText);
+    while (match !== null) {
+        const isFinalDecisionHeader = Boolean(match[1]);
+        const separator = match[2] || match[3] || ':';
+        const lineStart = normalizedText.lastIndexOf('\n', match.index) + 1;
+        const linePrefix = normalizedText.slice(lineStart, match.index);
+        const clauseBreakIdx = findLastSentenceBreakIndex(linePrefix);
+        const directiveClausePrefix =
+            clauseBreakIdx >= 0 ? linePrefix.slice(clauseBreakIdx + 2) : linePrefix;
+        const rest = match[4] || '';
+        const tokMatch = /^([\s*`"'_(\[]*)([A-Za-z0-9_-]+)([*`"'_\])]*)(.*)/.exec(rest);
+        if (!tokMatch) {
+            if (!isFinalDecisionHeader) {
+                directives.push({
+                    token: '',
+                    normalized: 'UNKNOWN',
+                    index: match.index,
+                    endIdx: match.index + match[0].length,
+                });
+            }
+            match = explicitRe.exec(normalizedText);
+            continue;
+        }
+        const leadUnderscores = (tokMatch[1].match(/_+$/) || [''])[0].length;
+        const trailUnderscores = (tokMatch[2].match(/_+$/) || [''])[0].length;
+        let rawTok = tokMatch[2];
+        let hasUnmatchedUnderscore = false;
+        if (leadUnderscores > 0) {
+            if (leadUnderscores === trailUnderscores) {
+                rawTok = rawTok.slice(0, rawTok.length - trailUnderscores);
+            } else {
+                hasUnmatchedUnderscore = true;
+            }
+        }
+        const token = rawTok.toUpperCase();
+        const afterToken = (tokMatch[4] || '').trim();
+        if (isFinalDecisionHeader) {
+            if (token === 'REJECT' || token === 'REJECTED') {
+                directives.push({
+                    token,
+                    normalized: 'REJECT',
+                    index: match.index,
+                    endIdx: match.index + match[0].length,
+                });
+            } else if (token === 'APPROVE' || token === 'APPROVED') {
+                directives.push({
+                    token,
+                    normalized: 'CONFLICT_APPROVE',
+                    index: match.index,
+                    endIdx: match.index + match[0].length,
+                });
+            }
+            match = explicitRe.exec(normalizedText);
+            continue;
+        }
+        let normalized = 'UNKNOWN';
+        if ((token === 'APPROVE' || token === 'APPROVED') && !hasUnmatchedUnderscore) {
+            const afterTokenNoUrls = afterToken.replace(VERDICT_URL_STRIP_RE, '');
+            const isInterrogative =
+                /^\s*(?:is|are|was|were|should|could|would|can|will|do|does|did|what|whether)\b/i.test(
+                    directiveClausePrefix
+                ) || afterTokenNoUrls.includes('?');
+            const negationPrefix = directiveClausePrefix.replace(
+                /\b(?:no|zero|0)\s+(?:issues?|defects?|problems?|bugs?|errors?|warnings?|blockers?|regressions?|concerns?|findings?|gaps?|violations?|leaks?)\b/gi,
+                ''
+            );
+            const hasNegatedPrefix =
+                /\b(?:not|no|never|cannot|can't|don't|won't|wouldn't|shouldn't|mustn't|unable|refuse\w*|reject\w*|block\w*|deny|denied|fail\w*)\b/i.test(
+                    negationPrefix
+                );
+            const isQuotedOrQuery =
+                /(?:["'`]|[?&])\s*$/.test(linePrefix) ||
+                /[A-Za-z0-9]-$/.test(linePrefix) ||
+                isOffsetInsideOpenQuote(normalizedText, match.index) ||
+                (separator === '=' && !/^[\s>*#\-\d.)]*$/.test(directiveClausePrefix));
+            const clausePrefixCandidates = [directiveClausePrefix];
+            let clauseParenPos = directiveClausePrefix.indexOf('(');
+            while (clauseParenPos >= 0) {
+                clausePrefixCandidates.push(directiveClausePrefix.slice(clauseParenPos + 1));
+                clauseParenPos = directiveClausePrefix.indexOf('(', clauseParenPos + 1);
+            }
+            const isIllustrative =
+                clausePrefixCandidates.some((cand) =>
+                    ILLUSTRATIVE_HEADER_RE.test(stripIllustrativeDecorators(cand))
+                ) || hasIllustrativePrecedingLine(normalizedText, match.index);
+            const sentenceEndIdx = afterToken.search(/\.(?:\s|$)/);
+            const sameClauseAfter =
+                sentenceEndIdx >= 0 ? afterToken.slice(0, sentenceEndIdx) : afterToken;
+            const hasAlternativeOrNegation =
+                /^(?:[,;:]\s*)?(?:\/|\||&|\+|=>|->|\bor\b|\bthen\b|\band\s+(?:reject\w*|block\w*|deny\w*|fail\w*)|\bvs\.?\b|\bbut\b|\bnot\b|\breject\w*|\bblock\w*|\bdeny\w*|\bfail\w*)/i.test(
+                    sameClauseAfter
+                ) ||
+                /^\s*\(\s*(?:or|vs\.?|not|reject\w*|block\w*|deny\w*|fail\w*)\b/i.test(
+                    sameClauseAfter
+                ) ||
+                /(?:\b(?:or|and|then)\s*[*`"'_\[\(]*\s*(?:reject\w*|block\w*|deny\w*|fail\w*)|\bnot\s+approv\w*)\b/i.test(
+                    sameClauseAfter
+                ) ||
+                /(?:(?:&|\+|=>|->)|(?:^|\s)[/|](?=\s))\s*[*`"'_\[\(]*\s*(?:reject\w*|block\w*|deny\w*|fail\w*)\b/i.test(
+                    afterTokenNoUrls
+                ) ||
+                SUBSEQUENT_REJECT_RE.test(afterToken) ||
+                SUBSEQUENT_ALLCAPS_REJECT_RE.test(afterToken) ||
+                CONTRADICTORY_PROSE_RE.test(afterToken);
+            normalized =
+                isInterrogative ||
+                hasNegatedPrefix ||
+                isQuotedOrQuery ||
+                isIllustrative ||
+                hasAlternativeOrNegation
+                    ? 'UNKNOWN'
+                    : 'APPROVE';
+        } else if (token === 'REJECT' || token === 'REJECTED') {
+            normalized = 'REJECT';
+        }
+        directives.push({
+            token,
+            normalized,
+            index: match.index,
+            endIdx: match.index + match[0].length,
+        });
+        match = explicitRe.exec(normalizedText);
+    }
+    return directives;
+}
+
+function scanStandaloneVerdictLines(text = '') {
+    const normalizedText = normalizeProseTypography(text);
+    let hasApprove = false;
+    let hasReject = false;
+    let lastRejectIdx = -1;
+    let offset = 0;
+    const lines = normalizedText.split('\n');
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (
+            /^(?:[\s>*#\-`"'(\[]|(?<![A-Za-z0-9_])_+)*REJECT(?:ED)?[*`"'_\])]*(?:\s*[:.!(),;\-\]].*|\s+(?:because|due\s+to|since|as|for|pending|blocked|failing|failed|missing|broken|unsafe|needs|require\w*|this|the|change|pr|patch|commit|diff|reason|issues?|tests?|checks?|build|lint|code|until|unless|with|on)\b.*|\s*)$/i.test(
+                trimmed
+            ) ||
+            /^(?:[\s>*#\-`"'(\[]|(?<![A-Za-z0-9_])_+)*REJECT(?:ED)?[*`"'_\])]*(?:\s+\S.*|\s*)$/.test(
+                trimmed
+            )
+        ) {
+            hasReject = true;
+            lastRejectIdx = offset;
+        } else if (isCleanStandaloneDecision(trimmed, 'APPROVE')) {
+            hasApprove = true;
+        }
+        offset += line.length + 1;
+    }
+    return { hasApprove, hasReject, lastRejectIdx };
+}
+
+/**
+ * Fail-closed cross-family reviewer verdict parser:
+ * - Strips nested `<think>...</think>` reasoning blocks outside JSON string literals before inspection.
+ * - Extracts balanced JSON objects, rejects duplicate JSON keys and malformed structured payloads,
+ *   and validates all verdict candidates and `invariantChecks` boolean maps strictly.
+ * - Rejects conflicting JSON verdicts, conflicting or unrecognized explicit `VERDICT:` directives,
+ *   and non-standalone prose fallback outputs.
+ * - Fails closed (`verdict: 'REJECT', ambiguous: true`) on empty, malformed, or conflicting output.
+ *
+ * @param {string} [rawText='']
+ * @returns {{ verdict: 'APPROVE' | 'REJECT', rationale: string, ambiguous: boolean }}
+ */
+export function parseReviewerVerdictPayload(rawText = '') {
+    const normalizedInput = String(rawText ?? '').replace(/\r\n?/g, '\n');
+    const thinkStripped = stripThinkBlocksOutsideJsonStrings(normalizedInput);
+    if (thinkStripped.hasMalformedThink) {
+        return {
+            verdict: 'REJECT',
+            rationale: 'Malformed <think> block nesting; failing closed.',
+            ambiguous: true,
+        };
+    }
+    const withoutThink = thinkStripped.text.trim();
+    if (!withoutThink) {
+        return {
+            verdict: 'REJECT',
+            rationale: 'Empty or missing reviewer verdict; failing closed.',
+            ambiguous: true,
+        };
+    }
+
+    const hasMatchedOuterFence =
+        /^```(?:[a-z0-9_-]+)?[ \t]*\r?\n/i.test(withoutThink) && /\r?\n```[ \t]*$/.test(withoutThink);
+    const cleaned = hasMatchedOuterFence
+        ? withoutThink
+              .replace(/^```(?:[a-z0-9_-]+)?[ \t]*\r?\n/i, '')
+              .replace(/\r?\n```[ \t]*$/, '')
+              .trim()
+        : withoutThink;
+
+    const {
+        blocks: rawBlocks,
+        arrayBlocks,
+        hasUnbalancedBraces,
+        hasUnbalancedBrackets,
+    } = extractBalancedJsonObjects(withoutThink);
+
+    // Process outer enclosing objects before inner children so duplicate parent keys and
+    // invariantChecks sub-object spans are discovered first.
+    const extractedBlocks = [...rawBlocks].sort((a, b) => {
+        if (a.startIdx !== b.startIdx) return a.startIdx - b.startIdx;
+        return b.endIdx - a.endIdx;
+    });
+
+    const seenSpans = new Set();
+    const excludedInvariantSpans = new Set();
+    const verdictEvaluations = [];
+    const matchedJsonSpans = [];
+    const passingInvariantJsonSpans = [];
+    const validObjectSpans = [];
+    const failedObjectBlocks = [];
+    let malformedStructuredDetected = false;
+
+    for (const candidateObj of extractedBlocks) {
+        const spanKey = `${candidateObj.startIdx}:${candidateObj.endIdx}`;
+        if (seenSpans.has(spanKey) || excludedInvariantSpans.has(spanKey)) {
+            continue;
+        }
+        seenSpans.add(spanKey);
+        const candidate = candidateObj.raw;
+        if (!candidate) continue;
+
+        let parsed;
+        try {
+            parsed = JSON.parse(candidate);
+        } catch {
+            failedObjectBlocks.push({ startIdx: candidateObj.startIdx, endIdx: candidateObj.endIdx });
+            if (/\b(?:verdict|invariantchecks|rationale)\b/i.test(candidate)) {
+                malformedStructuredDetected = true;
+            }
+            continue;
+        }
+
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            continue;
+        }
+
+        validObjectSpans.push({ startIdx: candidateObj.startIdx, endIdx: candidateObj.endIdx });
+
+        const verdictEntry = findOwnEntryCaseInsensitive(parsed, 'verdict');
+        const invEntry = findOwnEntryCaseInsensitive(parsed, 'invariantchecks');
+
+        const scanRes = scanJsonObjectKeysAndInvariantSpans(candidate, candidateObj.startIdx);
+        if (scanRes.duplicateKey !== null) {
+            return {
+                verdict: 'REJECT',
+                rationale: truncateUtf16Safe(
+                    `Duplicate JSON key (${scanRes.duplicateKey}) in reviewer verdict; failing closed.`,
+                    280
+                ),
+                ambiguous: true,
+            };
+        }
+        for (const invSpan of scanRes.invariantSpans) {
+            excludedInvariantSpans.add(invSpan);
+        }
+
+        if (isPrecededByInvariantLabel(withoutThink, candidateObj.startIdx)) {
+            const badEntries = Object.entries(parsed).filter(([, val]) => val !== true);
+            matchedJsonSpans.push({
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+            if (badEntries.length > 0) {
+                verdictEvaluations.push({
+                    verdict: 'REJECT',
+                    rationale: truncateUtf16Safe(
+                        `External invariantChecks failed or malformed (${badEntries
+                            .map(([k]) => k)
+                            .join(', ')}); failing closed.`,
+                        280
+                    ),
+                    ambiguous: true,
+                    startIdx: candidateObj.startIdx,
+                    endIdx: candidateObj.endIdx,
+                });
+            } else {
+                passingInvariantJsonSpans.push({
+                    startIdx: candidateObj.startIdx,
+                    endIdx: candidateObj.endIdx,
+                });
+            }
+            continue;
+        }
+
+        if (!verdictEntry && !invEntry) {
+            continue;
+        }
+
+        const rationaleEntry =
+            findOwnEntryCaseInsensitive(parsed, 'rationale') ||
+            findOwnEntryCaseInsensitive(parsed, 'reason');
+        const baseRationale = safeFormatRationale(
+            rationaleEntry?.[1],
+            truncateUtf16Safe(cleaned, 280) || 'Fail-closed on ambiguous or missing JSON verdict.'
+        );
+
+        let invFailure = null;
+        if (invEntry !== null && invEntry[1] !== undefined) {
+            const invVal = invEntry[1];
+            if (
+                invVal === null ||
+                typeof invVal !== 'object' ||
+                Array.isArray(invVal) ||
+                Object.getPrototypeOf(invVal) !== Object.prototype
+            ) {
+                invFailure = {
+                    verdict: 'REJECT',
+                    rationale: truncateUtf16Safe(
+                        `Malformed invariantChecks field: ${baseRationale}`,
+                        280
+                    ),
+                    ambiguous: true,
+                    endIdx: candidateObj.endIdx,
+                };
+            } else {
+                const nonBoolChecks = [];
+                const failedChecks = [];
+                for (const [key, val] of Object.entries(invVal)) {
+                    if (typeof val !== 'boolean') {
+                        nonBoolChecks.push(key);
+                    } else if (val === false) {
+                        failedChecks.push(key);
+                    }
+                }
+                if (nonBoolChecks.length > 0) {
+                    invFailure = {
+                        verdict: 'REJECT',
+                        rationale: truncateUtf16Safe(
+                            `Non-boolean invariantChecks (${nonBoolChecks.join(', ')}): ${baseRationale}`,
+                            280
+                        ),
+                        ambiguous: true,
+                        endIdx: candidateObj.endIdx,
+                    };
+                } else if (failedChecks.length > 0) {
+                    invFailure = {
+                        verdict: 'REJECT',
+                        rationale: truncateUtf16Safe(
+                            `Failed invariant check (${failedChecks.join(', ')}): ${baseRationale}`,
+                            280
+                        ),
+                        ambiguous: false,
+                        endIdx: candidateObj.endIdx,
+                    };
+                }
+            }
+        }
+
+        if (!verdictEntry) {
+            matchedJsonSpans.push({
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+            if (invFailure) {
+                verdictEvaluations.push(invFailure);
+            } else {
+                passingInvariantJsonSpans.push({
+                    startIdx: candidateObj.startIdx,
+                    endIdx: candidateObj.endIdx,
+                });
+            }
+            continue;
+        }
+
+        matchedJsonSpans.push({ startIdx: candidateObj.startIdx, endIdx: candidateObj.endIdx });
+
+        if (typeof verdictEntry[1] !== 'string') {
+            verdictEvaluations.push({
+                verdict: 'REJECT',
+                rationale: truncateUtf16Safe(
+                    `Malformed non-string verdict field: ${baseRationale}`,
+                    280
+                ),
+                ambiguous: true,
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+            continue;
+        }
+
+        if (invFailure) {
+            verdictEvaluations.push(invFailure);
+            continue;
+        }
+
+        const rawUpper = verdictEntry[1].trim().toUpperCase();
+        if (rawUpper === 'APPROVE' || rawUpper === 'APPROVED') {
+            verdictEvaluations.push({
+                verdict: 'APPROVE',
+                rationale: baseRationale,
+                ambiguous: false,
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+        } else if (rawUpper === 'REJECT' || rawUpper === 'REJECTED') {
+            verdictEvaluations.push({
+                verdict: 'REJECT',
+                rationale: baseRationale,
+                ambiguous: false,
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+        } else {
+            verdictEvaluations.push({
+                verdict: 'REJECT',
+                rationale: baseRationale,
+                ambiguous: true,
+                startIdx: candidateObj.startIdx,
+                endIdx: candidateObj.endIdx,
+            });
+        }
+    }
+
+    // Reject if any malformed enclosing object surrounds a matched JSON verdict object
+    if (matchedJsonSpans.length > 0 && failedObjectBlocks.length > 0) {
+        for (const failBlock of failedObjectBlocks) {
+            if (
+                matchedJsonSpans.some(
+                    (span) => span.startIdx >= failBlock.startIdx && span.endIdx <= failBlock.endIdx
+                )
+            ) {
+                malformedStructuredDetected = true;
+            }
+        }
+    }
+
+    // Validate any array block containing a matched verdict object or decision-bearing text
+    const validArraySpans = [];
+    for (const arrBlock of arrayBlocks) {
+        const containsVerdictObj = matchedJsonSpans.some(
+            (span) => span.startIdx >= arrBlock.startIdx && span.endIdx <= arrBlock.endIdx
+        );
+        const mentionsDecisionInArray = /\b(?:verdict|invariantchecks)\b/i.test(arrBlock.raw);
+        if (!containsVerdictObj && !mentionsDecisionInArray) continue;
+        try {
+            JSON.parse(arrBlock.raw);
+            if (!containsVerdictObj) {
+                validArraySpans.push({ startIdx: arrBlock.startIdx, endIdx: arrBlock.endIdx });
+            }
+        } catch {
+            malformedStructuredDetected = true;
+        }
+    }
+
+    if (verdictEvaluations.length > 0) {
+        if (hasUnbalancedBraces || hasUnbalancedBrackets || malformedStructuredDetected) {
+            return {
+                verdict: 'REJECT',
+                rationale: 'Malformed or unbalanced JSON alongside reviewer verdict; failing closed.',
+                ambiguous: true,
+            };
+        }
+
+        // Mask complete valid JSON object spans (verdict objects, enclosing wrappers,
+        // and independently validated JSON metadata objects EXCEPT those labeled as external invariantChecks).
+        const maskableValidObjects = validObjectSpans.filter(
+            (span) => !isPrecededByInvariantLabel(withoutThink, span.startIdx)
+        );
+        const spansToMask = [...matchedJsonSpans, ...maskableValidObjects];
+        const chars = withoutThink.split('');
+        for (const span of spansToMask) {
+            for (let idx = span.startIdx; idx < span.endIdx && idx < chars.length; idx += 1) {
+                chars[idx] = ' ';
+            }
+        }
+        const outsideJsonText = chars.join('');
+        const normalizedOutside = normalizeProseTypography(outsideJsonText);
+        if (
+            /["'](?:verdict|invariantchecks)["']\s*:/i.test(outsideJsonText) ||
+            hasResidualInvariantField(normalizedOutside)
+        ) {
+            return {
+                verdict: 'REJECT',
+                rationale: 'Malformed residual structured decision field; failing closed.',
+                ambiguous: true,
+            };
+        }
+        const externalDirectives = parseExplicitVerdictDirectives(outsideJsonText);
+        const externalStandalone = scanStandaloneVerdictLines(outsideJsonText);
+
+        const hasApprove = verdictEvaluations.some((ev) => ev.verdict === 'APPROVE');
+        const hasExternalApprove =
+            externalDirectives.some(
+                (d) => d.normalized === 'APPROVE' || d.normalized === 'CONFLICT_APPROVE'
+            ) || externalStandalone.hasApprove;
+        const rejects = verdictEvaluations.filter((ev) => ev.verdict === 'REJECT');
+
+        if (rejects.length > 0) {
+            const firstReject = rejects[0];
+            const isConflicting = hasApprove || hasExternalApprove;
+            return {
+                verdict: 'REJECT',
+                rationale: isConflicting
+                    ? truncateUtf16Safe(
+                          `Conflicting reviewer verdicts detected: ${firstReject.rationale}`,
+                          280
+                      )
+                    : firstReject.rationale,
+                ambiguous: isConflicting ? true : firstReject.ambiguous,
+            };
+        }
+
+        // Fail closed if any JSON APPROVE evaluation is introduced as an illustrative example
+        // (including wrapped in an array or enclosing object, fenced/blockquoted block, mid-line sentence clause, bold/em-dash prefix, or preceded by invariantChecks).
+        const isJsonApproveIllustrative = verdictEvaluations.some((ev) => {
+            if (ev.verdict !== 'APPROVE' || typeof ev.startIdx !== 'number') return false;
+            const checkOffsets = [ev.startIdx];
+            for (const arrBlock of arrayBlocks) {
+                if (ev.startIdx >= arrBlock.startIdx && ev.endIdx <= arrBlock.endIdx) {
+                    checkOffsets.push(arrBlock.startIdx);
+                }
+            }
+            for (const objSpan of validObjectSpans) {
+                if (ev.startIdx > objSpan.startIdx && ev.endIdx <= objSpan.endIdx) {
+                    checkOffsets.push(objSpan.startIdx);
+                }
+            }
+            for (const off of checkOffsets) {
+                if (isOffsetInsideOpenQuote(withoutThink, off)) {
+                    return true;
+                }
+                const lineStart = withoutThink.lastIndexOf('\n', off) + 1;
+                const rawSameLine = withoutThink
+                    .slice(lineStart, off)
+                    .replace(/[\s\[]+$/, '');
+                const normSameLine = normalizeProseTypography(rawSameLine);
+                const breakIdx = findLastSentenceBreakIndex(normSameLine);
+                const sameLineCandidates =
+                    breakIdx >= 0
+                        ? [normSameLine, normSameLine.slice(breakIdx + 2)]
+                        : [normSameLine];
+                let parenPos = normSameLine.indexOf('(');
+                while (parenPos >= 0) {
+                    sameLineCandidates.push(normSameLine.slice(parenPos + 1));
+                    parenPos = normSameLine.indexOf('(', parenPos + 1);
+                }
+                for (const cand of sameLineCandidates) {
+                    const cleanPrefix = stripIllustrativeDecorators(cand);
+                    if (isIllustrativeHeaderWithEnding(cleanPrefix)) {
+                        return true;
+                    }
+                }
+                if (hasIllustrativePrecedingLine(withoutThink, off)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        if (isJsonApproveIllustrative) {
+            return {
+                verdict: 'REJECT',
+                rationale: 'Illustrative example JSON verdict is not a reviewer decision; failing closed.',
+                ambiguous: true,
+            };
+        }
+
+        if (externalDirectives.length > 0) {
+            const unknownDir = externalDirectives.find((d) => d.normalized === 'UNKNOWN');
+            if (unknownDir) {
+                return {
+                    verdict: 'REJECT',
+                    rationale: truncateUtf16Safe(
+                        `Unrecognized explicit verdict token (${unknownDir.token || 'missing'}); failing closed.`,
+                        280
+                    ),
+                    ambiguous: true,
+                };
+            }
+            const rejectDir = externalDirectives.find((d) => d.normalized === 'REJECT');
+            if (rejectDir) {
+                let lastJsonEnd = Math.max(...matchedJsonSpans.map((s) => s.endIdx));
+                for (const wrapSpan of [...validObjectSpans, ...arrayBlocks]) {
+                    if (
+                        matchedJsonSpans.some(
+                            (ms) => ms.startIdx >= wrapSpan.startIdx && ms.endIdx <= wrapSpan.endIdx
+                        ) &&
+                        wrapSpan.endIdx > lastJsonEnd
+                    ) {
+                        lastJsonEnd = wrapSpan.endIdx;
+                    }
+                }
+                // Advance past an immediately following closing Markdown fence (`\n``` ` / `\n~~~`, 3+ chars) so it does not leak into trailing rationale or flip backtick state
+                const fenceCloseMatch = /^[ \t]*\r?\n(?:`{3,}|~{3,})[ \t]*/.exec(
+                    withoutThink.slice(lastJsonEnd)
+                );
+                if (fenceCloseMatch) {
+                    lastJsonEnd += fenceCloseMatch[0].length;
+                }
+                const trailingSlice = withoutThink.slice(lastJsonEnd).trim();
+                const trailingOutside = outsideJsonText.slice(lastJsonEnd);
+                const trailingDirectives = parseExplicitVerdictDirectives(trailingOutside);
+                const hasTrailingReject = trailingDirectives.some((d) => d.normalized === 'REJECT');
+                const hasTrailingApprove =
+                    trailingDirectives.some(
+                        (d) => d.normalized === 'APPROVE' || d.normalized === 'CONFLICT_APPROVE'
+                    ) || scanStandaloneVerdictLines(trailingOutside).hasApprove;
+                const leadingDirectives = parseExplicitVerdictDirectives(
+                    outsideJsonText.slice(0, lastJsonEnd)
+                );
+                const hasLeadingReject = leadingDirectives.some((d) => d.normalized === 'REJECT');
+                const hasLeadingConflictApprove = leadingDirectives.some(
+                    (d) => d.normalized === 'CONFLICT_APPROVE'
+                );
+                const isTrailingOverride =
+                    hasTrailingReject &&
+                    !hasLeadingReject &&
+                    !hasLeadingConflictApprove &&
+                    !hasTrailingApprove;
+                return {
+                    verdict: 'REJECT',
+                    rationale:
+                        truncateUtf16Safe(
+                            isTrailingOverride ? trailingSlice : outsideJsonText.trim(),
+                            280
+                        ) || verdictEvaluations[verdictEvaluations.length - 1].rationale,
+                    ambiguous: !isTrailingOverride,
+                };
+            }
+        }
+
+        if (
+            externalStandalone.hasReject ||
+            SUBSEQUENT_REJECT_RE.test(normalizedOutside) ||
+            SUBSEQUENT_ALLCAPS_REJECT_RE.test(normalizedOutside) ||
+            ARROW_REJECT_CONFLICT_RE.test(normalizedOutside.replace(VERDICT_URL_STRIP_RE, '')) ||
+            CONTRADICTORY_PROSE_RE.test(normalizedOutside)
+        ) {
+            return {
+                verdict: 'REJECT',
+                rationale:
+                    truncateUtf16Safe(outsideJsonText.trim(), 280) ||
+                    'Conflicting external rejection alongside JSON APPROVE; failing closed.',
+                ambiguous: true,
+            };
+        }
+
+        const chosen = verdictEvaluations[verdictEvaluations.length - 1];
+        return {
+            verdict: 'APPROVE',
+            rationale: chosen.rationale,
+            ambiguous: false,
+        };
+    }
+
+    let proseCheckText = withoutThink;
+    if (passingInvariantJsonSpans.length > 0) {
+        const proseChars = withoutThink.split('');
+        for (const span of passingInvariantJsonSpans) {
+            for (let idx = span.startIdx; idx < span.endIdx && idx < proseChars.length; idx += 1) {
+                proseChars[idx] = ' ';
+            }
+        }
+        proseCheckText = proseChars.join('');
+    }
+    const hasDecisionBearingNonVerdictObject = validObjectSpans.some((span) => {
+        if (
+            passingInvariantJsonSpans.some(
+                (p) => span.startIdx >= p.startIdx && span.endIdx <= p.endIdx
+            )
+        ) {
+            return false;
+        }
+        return /\b(?:verdict|invariantchecks)\b/i.test(
+            withoutThink.slice(span.startIdx, span.endIdx)
+        );
+    });
+    const normalizedProseCheck = normalizeProseTypography(proseCheckText);
+
+    if (
+        hasUnbalancedBraces ||
+        hasUnbalancedBrackets ||
+        malformedStructuredDetected ||
+        validArraySpans.length > 0 ||
+        hasDecisionBearingNonVerdictObject ||
+        /["'](?:verdict|invariantchecks)["']\s*:/i.test(proseCheckText) ||
+        hasResidualInvariantField(normalizedProseCheck)
+    ) {
+        return {
+            verdict: 'REJECT',
+            rationale: 'Malformed JSON reviewer verdict; failing closed.',
+            ambiguous: true,
+        };
+    }
+
+    const explicitDirectives = parseExplicitVerdictDirectives(cleaned);
+    if (explicitDirectives.length > 0) {
+        const normalizedCleaned = normalizeProseTypography(cleaned);
+        const dirChars = normalizedCleaned.split('');
+        for (const dir of explicitDirectives) {
+            for (let idx = dir.index; idx < dir.endIdx && idx < dirChars.length; idx += 1) {
+                dirChars[idx] = ' ';
+            }
+        }
+        const remainderText = dirChars.join('');
+        const remainderStandalone = scanStandaloneVerdictLines(remainderText);
+        const hasUnknown = explicitDirectives.some((d) => d.normalized === 'UNKNOWN');
+        const hasConflictApprove = explicitDirectives.some(
+            (d) => d.normalized === 'CONFLICT_APPROVE'
+        );
+        const hasApproveDir =
+            explicitDirectives.some((d) => d.normalized === 'APPROVE') ||
+            remainderStandalone.hasApprove;
+        const hasRejectDir =
+            explicitDirectives.some((d) => d.normalized === 'REJECT') ||
+            remainderStandalone.hasReject ||
+            SUBSEQUENT_REJECT_RE.test(remainderText) ||
+            SUBSEQUENT_ALLCAPS_REJECT_RE.test(remainderText) ||
+            ARROW_REJECT_CONFLICT_RE.test(remainderText.replace(VERDICT_URL_STRIP_RE, '')) ||
+            CONTRADICTORY_PROSE_RE.test(remainderText);
+        if (hasUnknown || hasConflictApprove || (hasApproveDir && hasRejectDir)) {
+            return {
+                verdict: 'REJECT',
+                rationale: truncateUtf16Safe(cleaned, 280),
+                ambiguous: true,
+            };
+        }
+        return {
+            verdict: hasApproveDir ? 'APPROVE' : 'REJECT',
+            rationale: truncateUtf16Safe(cleaned, 280),
+            ambiguous: false,
+        };
+    }
+
+    if (isCleanStandaloneDecision(cleaned, 'APPROVE')) {
+        return {
+            verdict: 'APPROVE',
+            rationale: truncateUtf16Safe(cleaned, 280),
+            ambiguous: false,
+        };
+    }
+
+    const explicitRejectOnly = isCleanStandaloneDecision(cleaned, 'REJECT');
+    return {
+        verdict: 'REJECT',
+        rationale: truncateUtf16Safe(cleaned, 280) || 'Unrecognized reviewer output; failing closed.',
+        ambiguous: !explicitRejectOnly,
+    };
+}

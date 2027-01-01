@@ -2874,3 +2874,455 @@ export function withModelRequestContext(context, fn) {
 export function getModelRequestContext() {
     return modelRequestContextStorage.getStore() ?? {};
 }
+
+const OUTBOUND_IPV4_CANDIDATE_RE = /(?<![A-Za-z0-9]|\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)/g;
+const OUTBOUND_IPV6_CANDIDATE_RE =
+    /(?<![0-9a-z_:])(?:(?:(?:[0-9a-f]{0,4}:){2,7}(?:\d{1,3}\.){3}\d{1,3}(?:%[A-Za-z0-9._-]+)?(?![0-9a-z_]|\.\d))|(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?(?![0-9a-z_]|\.\d))|(?:(?:(?:[0-9a-f]{1,4}:){1,7}:|::)(?=:\d{1,5}(?!\d)))|(?:(?:::1(?!\.\d))|(?:(?:[0-9a-f]{0,4}:){2,8}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:|::))(?:%[A-Za-z0-9._-]+)?(?::\d{1,5}(?![0-9a-z_]|\.\d))?(?![0-9a-z_]|:(?:[0-9a-f]{1,4}(?![0-9a-z_])|:)|\.\d))/gi;
+const OUTBOUND_INTERNAL_HOST_RE =
+    /(?<![a-z0-9.-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:local|internal)(?![a-z0-9-]|\.[a-z0-9])/i;
+const OUTBOUND_PUBLIC_URL_START_RE = /(?:https?|ftp|wss?|ssh|sftp|mailto):\/\//gi;
+const OUTBOUND_LOCAL_PATH_ONLY_RE =
+    /(?:file:\/\/[^\s"'`<>/?#]{0,128}|(?<=(?:https?|ftp|wss?|ssh|sftp|scp|rsync|mailto):\/\/[^\s"'`<>/?#]{1,128})|(?<![A-Za-z0-9._/-]))\/(?:(?:home|Users|mnt)\/[A-Za-z0-9._%-]+(?:\/(?:[^\s"'`<>:;,)\].]+|\.(?=[^\s"'`<>:;,)\]]))*)*|etc\/(?:shadow|gshadow|sudoers)(?:-(?![A-Za-z0-9_-])|[._-][A-Za-z0-9._-]+)?(?:\/(?:[^\s"'`<>:;,)\].]+|\.(?=[^\s"'`<>:;,)\]]))*)*(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-]))/gi;
+const OUTBOUND_SECRET_TOKEN_RE =
+    /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIzaSy[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,})\b|-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/;
+const OUTBOUND_PEM_PRIVATE_KEY_SCRUB_RE =
+    /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----(?:(?!-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----)[\s\S])*?-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----|-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----(?:[ \t]*[\r\n]+(?:(?:Proc-Type|DEK-Info|Encryption-Info|Key-Info):[ \t]*[A-Za-z0-9,._-]+[ \t]*|[A-Za-z0-9+/=]{8,}[ \t]*|[ \t]*(?=\r?\n)))*/g;
+const OUTBOUND_AUTH_CREDENTIAL_RE =
+    /(?:\b[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][ \t]*:[ \t]*(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])[ \t]+[A-Za-z0-9._~+/=-]{6,}|\b[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+(?=[A-Za-z0-9._~+/=-]{12,})(?=[A-Za-z0-9._~+/=-]*(?:[0-9_~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]+(?<![.,;:!?)])|\b[Bb][Aa][Ss][Ii][Cc][ \t]+(?!(?:[A-Za-z][a-z]+)(?:\/[A-Za-z][a-z]+)+(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]{8,})(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9+/=]+)/g;
+const OUTBOUND_FORBIDDEN_DASH_RE = /[\u2013\u2014]/;
+
+function isOutboundPrivateIpv4(candidate) {
+    const octets = parseCanonicalIpv4(candidate);
+    if (!octets) return false;
+    const [a, b] = octets;
+    return (
+        a === 10 ||
+        a === 127 ||
+        a === 0 ||
+        (a === 192 && b === 168) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254)
+    );
+}
+
+function isOutboundPrivateIpv6(candidate) {
+    const zoneIdx = candidate.indexOf('%');
+    const addr = zoneIdx >= 0 ? candidate.slice(0, zoneIdx) : candidate;
+    if (net.isIP(addr) !== 6) return false;
+    const h = parseIpv6Hextets(addr);
+    if (!h) return false;
+    const zero0To4 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    if (zero0To4 && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) {
+        return true;
+    }
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    // RFC 8215 local-use NAT64 64:ff9b:1::/48
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+    const isEmbeddedV4Prefix =
+        // IPv4-mapped ::ffff:0:0/96
+        (zero0To4 && h[5] === 0xffff) ||
+        // IPv4-compatible ::/96
+        (zero0To4 && h[5] === 0) ||
+        // SIIT IPv4-translated ::ffff:0:0:0/96
+        (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) ||
+        // NAT64 well-known 64:ff9b::/96
+        (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0);
+    if (isEmbeddedV4Prefix) {
+        const mappedV4 = `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+        return isOutboundPrivateIpv4(mappedV4);
+    }
+    return false;
+}
+
+function isValidOutboundIpv6Token(candidate) {
+    const zoneIdx = candidate.indexOf('%');
+    const addr = zoneIdx >= 0 ? candidate.slice(0, zoneIdx) : candidate;
+    return net.isIP(addr) === 6;
+}
+
+function resolveOutboundIpv6Match(rawToken) {
+    if (isValidOutboundIpv6Token(rawToken)) {
+        return { ipv6: rawToken, trailingPort: '' };
+    }
+    const portMatch = /^(.+)(:(\d{1,5}))$/.exec(rawToken);
+    if (portMatch && Number(portMatch[3]) <= 65535 && isValidOutboundIpv6Token(portMatch[1])) {
+        return { ipv6: portMatch[1], trailingPort: portMatch[2] };
+    }
+    return null;
+}
+
+function containsOutboundPrivateIp(text) {
+    const v6Re = new RegExp(OUTBOUND_IPV6_CANDIDATE_RE.source, 'gi');
+    const validV6Spans = [];
+    let m = v6Re.exec(text);
+    while (m !== null) {
+        const resolved = resolveOutboundIpv6Match(m[0]);
+        if (resolved) {
+            if (isOutboundPrivateIpv6(resolved.ipv6)) return true;
+            validV6Spans.push({
+                start: m.index,
+                end: m.index + resolved.ipv6.length,
+            });
+        }
+        m = v6Re.exec(text);
+    }
+
+    let v4ScanText = text;
+    if (validV6Spans.length > 0) {
+        const chars = text.split('');
+        for (const span of validV6Spans) {
+            for (let idx = span.start; idx < span.end && idx < chars.length; idx += 1) {
+                chars[idx] = ' ';
+            }
+        }
+        v4ScanText = chars.join('');
+    }
+
+    const v4Re = new RegExp(OUTBOUND_IPV4_CANDIDATE_RE.source, 'g');
+    m = v4Re.exec(v4ScanText);
+    while (m !== null) {
+        if (isOutboundPrivateIpv4(m[0])) return true;
+        m = v4Re.exec(v4ScanText);
+    }
+    return false;
+}
+
+function findPublicUrlSpans(text) {
+    const spans = [];
+    const startRe = new RegExp(OUTBOUND_PUBLIC_URL_START_RE.source, 'gi');
+    const len = text.length;
+    let m = startRe.exec(text);
+    while (m !== null) {
+        const start = m.index;
+        let i = start + m[0].length;
+        // Validate URL authority (userinfo@host[:port]) strictly via WHATWG URL + RFC 6761 localhost/internal/private checks.
+        // Stop authority scan on closing delimiters () , ; so `(https://docs.example.org)/home/...` cannot absorb `)/home/...`.
+        let authEnd = i;
+        while (authEnd < len && !/[\s"'`<>/?#(),;]/.test(text[authEnd])) {
+            authEnd += 1;
+        }
+        const rawAuthority = text.slice(i, authEnd);
+        const atCount = (rawAuthority.match(/@/g) || []).length;
+        const atIdx = rawAuthority.lastIndexOf('@');
+        const hostPort = atIdx >= 0 ? rawAuthority.slice(atIdx + 1) : rawAuthority;
+        let validPublicAuthority = false;
+        if (rawAuthority && atCount <= 1 && hostPort) {
+            const bracketV6Match = /^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$/i.exec(hostPort);
+            if (bracketV6Match) {
+                const portStr = bracketV6Match[2];
+                const portValid = portStr === undefined || Number(portStr) <= 65535;
+                if (portValid) {
+                    try {
+                        const parsedOrigin = new URL(`${m[0]}${rawAuthority}`);
+                        const rawHost = parsedOrigin.hostname.toLowerCase();
+                        if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
+                            const innerV6 = rawHost.slice(1, -1);
+                            if (
+                                isValidOutboundIpv6Token(innerV6) &&
+                                !isOutboundPrivateIpv6(innerV6)
+                            ) {
+                                validPublicAuthority = true;
+                            }
+                        }
+                    } catch {
+                        validPublicAuthority = false;
+                    }
+                }
+            } else {
+                const hostPortMatch = /^([^:[\]]+)(?::(\d{1,5}))?$/.exec(hostPort);
+                if (hostPortMatch) {
+                    const hostOnly = hostPortMatch[1];
+                    const portStr = hostPortMatch[2];
+                    const portValid = portStr === undefined || Number(portStr) <= 65535;
+                    if (portValid && hostOnly) {
+                        try {
+                            // Validate full authority syntax first, then canonicalize host through http://
+                            // so UTS-46 IDN punycode (e.g. bücher.de -> xn--bcher-kva.de) and shorthand/hex/octal
+                            // IPv4 (127.1, 0x7f000001) normalize consistently across both special and ssh:// schemes.
+                            new URL(`${m[0]}${rawAuthority}`);
+                            const canonHost = new URL(`http://${hostOnly}`).hostname
+                                .toLowerCase()
+                                .replace(/\.$/, '');
+                            if (
+                                canonHost &&
+                                /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(
+                                    canonHost
+                                ) &&
+                                canonHost !== 'localhost' &&
+                                !canonHost.endsWith('.localhost') &&
+                                !isOutboundPrivateIpv4(canonHost) &&
+                                !OUTBOUND_INTERNAL_HOST_RE.test(canonHost)
+                            ) {
+                                validPublicAuthority = true;
+                            }
+                        } catch {
+                            validPublicAuthority = false;
+                        }
+                    }
+                }
+            }
+        }
+        if (!validPublicAuthority) {
+            startRe.lastIndex = Math.max(authEnd, start + 1);
+            m = startRe.exec(text);
+            continue;
+        }
+        i = authEnd;
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        if (i < len && (text[i] === '/' || text[i] === '?' || text[i] === '#')) {
+            while (i < len) {
+                const ch = text[i];
+                if (/[\s"'`<>]/.test(ch)) break;
+                if (ch === '[') {
+                    bracketDepth += 1;
+                    i += 1;
+                    continue;
+                }
+                if (ch === ']') {
+                    if (bracketDepth === 0) break;
+                    bracketDepth -= 1;
+                    i += 1;
+                    continue;
+                }
+                if (ch === '(') {
+                    parenDepth += 1;
+                    i += 1;
+                    continue;
+                }
+                if (ch === ')') {
+                    if (parenDepth === 0) break;
+                    parenDepth -= 1;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        spans.push({ start, end: i });
+        startRe.lastIndex = Math.max(i, start + 1);
+        m = startRe.exec(text);
+    }
+    return spans;
+}
+
+function isInsideSpan(index, spans) {
+    for (const span of spans) {
+        if (index >= span.start && index < span.end) return true;
+        if (span.start > index) break;
+    }
+    return false;
+}
+
+function containsOutboundLocalPath(text) {
+    const urlSpans = findPublicUrlSpans(text);
+    const re = new RegExp(OUTBOUND_LOCAL_PATH_ONLY_RE.source, 'gi');
+    let m = re.exec(text);
+    while (m !== null) {
+        if (!isInsideSpan(m.index, urlSpans)) return true;
+        m = re.exec(text);
+    }
+    return false;
+}
+
+function scrubOutboundLocalPaths(text) {
+    const urlSpans = findPublicUrlSpans(text);
+    const re = new RegExp(OUTBOUND_LOCAL_PATH_ONLY_RE.source, 'gi');
+    return text.replace(re, (match, offset) =>
+        isInsideSpan(offset, urlSpans) ? match : '[redacted-path]'
+    );
+}
+
+function normalizeForbiddenPatterns(patterns) {
+    if (!Array.isArray(patterns)) return [];
+    const out = [];
+    for (const entry of patterns) {
+        if (entry instanceof RegExp) {
+            out.push(new RegExp(entry.source, entry.flags.replace(/[gy]/g, '')));
+        } else if (typeof entry === 'string' && entry.trim().length > 0) {
+            const escaped = entry.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            out.push(new RegExp(escaped, 'i'));
+        }
+    }
+    return out;
+}
+
+/**
+ * Validate outbound text before publishing externally (PR comments, social posts, webhooks).
+ * Fail-closed guard blocking private/Tailscale/loopback IPs, `.local`/`.internal` hostnames,
+ * local filesystem paths, secret token patterns, caller-supplied forbidden terms, echoed bearer
+ * tokens, and optional en/em-dashes.
+ *
+ * @param {string} text
+ * @param {string[] | { knownTokens?: string[], forbiddenPatterns?: Array<RegExp | string>, forbidEmDash?: boolean, tool?: string }} [options={}]
+ */
+export function assertSafeOutboundText(text, options = {}) {
+    const opts = Array.isArray(options)
+        ? { knownTokens: options }
+        : options && typeof options === 'object'
+          ? options
+          : {};
+    const tool =
+        typeof opts.tool === 'string' && opts.tool.trim()
+            ? opts.tool.trim()
+            : 'security.outbound_guard';
+    const raw = String(text ?? '');
+    const forbiddenPatterns = normalizeForbiddenPatterns(opts.forbiddenPatterns);
+    for (const pattern of forbiddenPatterns) {
+        if (pattern.test(raw)) {
+            return errorEnvelope(
+                'OUTBOUND_FORBIDDEN_TERM',
+                'Blocked forbidden or confidential term in outbound text',
+                null,
+                tool
+            );
+        }
+    }
+    if (containsOutboundPrivateIp(raw)) {
+        return errorEnvelope(
+            'OUTBOUND_PRIVATE_IP',
+            'Blocked private/loopback IPv4 or IPv6 address in outbound text',
+            null,
+            tool
+        );
+    }
+    if (OUTBOUND_INTERNAL_HOST_RE.test(raw)) {
+        return errorEnvelope(
+            'OUTBOUND_INTERNAL_HOST',
+            'Blocked internal hostname in outbound text',
+            null,
+            tool
+        );
+    }
+    if (containsOutboundLocalPath(raw)) {
+        return errorEnvelope(
+            'OUTBOUND_LOCAL_PATH',
+            'Blocked local host filesystem path in outbound text',
+            null,
+            tool
+        );
+    }
+    if (OUTBOUND_SECRET_TOKEN_RE.test(raw)) {
+        return errorEnvelope(
+            'OUTBOUND_SECRET_PATTERN',
+            'Blocked credential/API key pattern in outbound text',
+            null,
+            tool
+        );
+    }
+    if (opts.forbidEmDash !== false && OUTBOUND_FORBIDDEN_DASH_RE.test(raw)) {
+        return errorEnvelope(
+            'OUTBOUND_EM_DASH',
+            'Blocked en-dash or em-dash character in outbound text',
+            null,
+            tool
+        );
+    }
+    const knownTokens = Array.isArray(opts.knownTokens) ? opts.knownTokens : [];
+    for (const bearerToken of knownTokens) {
+        if (typeof bearerToken === 'string' && bearerToken.length >= 8 && raw.includes(bearerToken)) {
+            return errorEnvelope(
+                'OUTBOUND_TOKEN_ECHO',
+                'Blocked known secret token echo in outbound text',
+                null,
+                tool
+            );
+        }
+    }
+    return okEnvelope(tool, 'Outbound text passed leak and style checks', { length: raw.length });
+}
+
+function scrubOutboundIps(text) {
+    const combinedRe = new RegExp(
+        `(${OUTBOUND_IPV6_CANDIDATE_RE.source})|(${OUTBOUND_IPV4_CANDIDATE_RE.source})`,
+        'gi'
+    );
+    const v4Re = new RegExp(OUTBOUND_IPV4_CANDIDATE_RE.source, 'g');
+    return text.replace(combinedRe, (match, v6Match) => {
+        if (v6Match) {
+            const resolved = resolveOutboundIpv6Match(v6Match);
+            if (resolved) {
+                return `${isOutboundPrivateIpv6(resolved.ipv6) ? '[redacted-ipv6]' : resolved.ipv6}${resolved.trailingPort}`;
+            }
+            return v6Match.replace(v4Re, (v4) =>
+                isOutboundPrivateIpv4(v4) ? '[redacted-ip]' : v4
+            );
+        }
+        return isOutboundPrivateIpv4(match) ? '[redacted-ip]' : match;
+    });
+}
+
+function applyOutboundScrubPass(text, forbiddenPatterns, replaceEmDash) {
+    let out = text
+        .replace(OUTBOUND_PEM_PRIVATE_KEY_SCRUB_RE, '[redacted-secret]')
+        .replace(new RegExp(OUTBOUND_SECRET_TOKEN_RE.source, 'g'), '[redacted-secret]')
+        .replace(SCRUB_PREFIXED_SECRET_RE, '[redacted-secret]')
+        .replace(SCRUB_URL_CREDENTIALS_RE, '$1[redacted-credentials]@')
+        .replace(OUTBOUND_AUTH_CREDENTIAL_RE, '[redacted-secret]');
+    out = scrubOutboundIps(out).replace(
+        new RegExp(OUTBOUND_INTERNAL_HOST_RE.source, 'gi'),
+        '[redacted-host]'
+    );
+    out = scrubOutboundLocalPaths(out);
+    if (replaceEmDash) {
+        out = out.replace(/[\u2013\u2014]/g, '-');
+    }
+    for (const pattern of forbiddenPatterns) {
+        const globalFlags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+        out = out.replace(new RegExp(pattern.source, globalFlags), '[redacted]');
+    }
+    return out.trim();
+}
+
+function clampUtf16Safe(text, maxChars) {
+    if (text.length <= maxChars) return text;
+    let end = maxChars;
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end -= 1;
+    }
+    return text.slice(0, end);
+}
+
+/**
+ * Scrub secrets, private IPs, internal hostnames, local paths, caller-supplied forbidden terms,
+ * and optional en/em-dashes from model-generated outbound prose and clamp its length.
+ *
+ * @param {string} rawProse
+ * @param {number | { maxChars?: number, forbiddenPatterns?: Array<RegExp | string>, replaceEmDash?: boolean }} [options={}]
+ * @returns {string}
+ */
+export function sanitizeOutboundProse(rawProse, options = {}) {
+    const opts =
+        typeof options === 'number'
+            ? { maxChars: options }
+            : options && typeof options === 'object'
+              ? options
+              : {};
+    const maxChars =
+        Number.isInteger(opts.maxChars) && opts.maxChars > 0 ? opts.maxChars : 320;
+    const replaceEmDash = opts.replaceEmDash !== false;
+    const forbiddenPatterns = normalizeForbiddenPatterns(opts.forbiddenPatterns);
+
+    let cleaned = applyOutboundScrubPass(String(rawProse ?? ''), forbiddenPatterns, replaceEmDash);
+    cleaned = clampUtf16Safe(cleaned, maxChars).trim();
+
+    // Always re-validate after scrubbing and truncation so newly-exposed patterns
+    // (from dash replacement, custom term redaction, or truncation) converge safely.
+    for (let pass = 0; pass < 3; pass += 1) {
+        const check = assertSafeOutboundText(cleaned, {
+            forbiddenPatterns,
+            forbidEmDash: replaceEmDash,
+        });
+        if (check.ok) return cleaned;
+        cleaned = applyOutboundScrubPass(cleaned, forbiddenPatterns, replaceEmDash);
+        cleaned = clampUtf16Safe(cleaned, maxChars).trim();
+    }
+    const finalCheck = assertSafeOutboundText(cleaned, {
+        forbiddenPatterns,
+        forbidEmDash: replaceEmDash,
+    });
+    return finalCheck.ok ? cleaned : '';
+}

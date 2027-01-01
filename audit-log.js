@@ -15,7 +15,7 @@
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { okEnvelope, errorEnvelope } from './http.js';
 
 /**
@@ -1490,4 +1490,250 @@ export function createAuditLog(options = {}) {
         tail,
         close,
     });
+}
+
+const MANAGED_HMAC_HEX64_RE = /^[0-9a-f]{64}$/i;
+
+function resolveAuditKeyFilePath(auditDbPath) {
+    const rawDb = String(auditDbPath ?? '');
+    if (rawDb.trim() === '' || rawDb === ':memory:') {
+        return null;
+    }
+    if (rawDb.startsWith('file:')) {
+        const uriInput = rawDb;
+        const hashIdx = uriInput.indexOf('#');
+        const withoutFragment = hashIdx >= 0 ? uriInput.slice(0, hashIdx) : uriInput;
+        const queryIdx = withoutFragment.indexOf('?');
+        const uriBase = queryIdx >= 0 ? withoutFragment.slice(0, queryIdx) : withoutFragment;
+        const rawQuery = queryIdx >= 0 ? withoutFragment.slice(queryIdx + 1) : '';
+        if (rawQuery) {
+            const params = new URLSearchParams(rawQuery);
+            const modeValues = params.getAll('mode');
+            if (modeValues.length > 0) {
+                const effectiveMode = modeValues[modeValues.length - 1].trim().toLowerCase();
+                if (effectiveMode === 'memory') {
+                    return null;
+                }
+            }
+        }
+        const afterScheme = uriBase.slice('file:'.length);
+        if (!afterScheme || afterScheme === ':memory:' || afterScheme === '//:memory:') {
+            return null;
+        }
+        let fsPath;
+        if (afterScheme.startsWith('//')) {
+            const withoutSlashes = afterScheme.slice(2);
+            const pathStart = withoutSlashes.indexOf('/');
+            if (pathStart === -1) {
+                throw new Error(`Invalid SQLite file URI for audit HMAC keyfile: ${uriInput}`);
+            }
+            const authority = withoutSlashes.slice(0, pathStart);
+            if (authority !== '' && authority.toLowerCase() !== 'localhost') {
+                throw new Error(
+                    `Unsupported non-local authority "${authority}" in SQLite file URI: ${uriInput}`
+                );
+            }
+            const encodedPath = withoutSlashes.slice(pathStart);
+            try {
+                fsPath = decodeURIComponent(encodedPath);
+            } catch (err) {
+                throw new Error(`Invalid percent-encoding in SQLite file URI: ${uriInput}`, {
+                    cause: err,
+                });
+            }
+        } else {
+            try {
+                fsPath = decodeURIComponent(afterScheme);
+            } catch (err) {
+                throw new Error(`Invalid percent-encoding in SQLite file URI: ${uriInput}`, {
+                    cause: err,
+                });
+            }
+        }
+        if (!fsPath || fsPath === ':memory:') {
+            return null;
+        }
+        if (fsPath.includes('\0')) {
+            throw new Error(`Invalid NUL byte in audit DB path: ${uriInput}`);
+        }
+        return `${resolve(fsPath)}.hmac`;
+    }
+    if (rawDb.includes('\0')) {
+        throw new Error(`Invalid NUL byte in audit DB path: ${rawDb}`);
+    }
+    return `${resolve(rawDb)}.hmac`;
+}
+
+function assertSecureRegularKeyFile(keyFilePath) {
+    const stat = fs.lstatSync(keyFilePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(
+            `Audit HMAC keyfile must be a regular file (not a symlink or directory): ${keyFilePath}`
+        );
+    }
+    if (process.platform !== 'win32') {
+        const mode = stat.mode & 0o7777;
+        if (mode !== 0o600) {
+            fs.chmodSync(keyFilePath, 0o600);
+            const verified = fs.lstatSync(keyFilePath);
+            if (
+                verified.isSymbolicLink() ||
+                !verified.isFile() ||
+                (verified.mode & 0o7777) !== 0o600
+            ) {
+                throw new Error(
+                    `Failed to enforce 0o600 permissions on audit HMAC keyfile: ${keyFilePath}`
+                );
+            }
+        }
+    }
+}
+
+function readExistingHmacKeyFileWithRetry(keyFilePath) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+            assertSecureRegularKeyFile(keyFilePath);
+            const existing = fs.readFileSync(keyFilePath, 'utf8').trim();
+            if (MANAGED_HMAC_HEX64_RE.test(existing)) {
+                return existing;
+            }
+            lastError = new Error(
+                `Audit HMAC keyfile at ${keyFilePath} does not contain a complete 64-hex key`
+            );
+        } catch (err) {
+            if (
+                err?.code === 'EACCES' ||
+                err?.code === 'EPERM' ||
+                err?.code === 'EISDIR' ||
+                err?.code === 'ELOOP' ||
+                /regular file|permissions/i.test(String(err?.message || ''))
+            ) {
+                throw err;
+            }
+            lastError = err;
+        }
+        if (attempt < 3) {
+            const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+            Atomics.wait(waitBuf, 0, 0, 5);
+        }
+    }
+    throw new Error(`Failed to read valid audit HMAC keyfile at ${keyFilePath}`, {
+        cause: lastError ?? undefined,
+    });
+}
+
+/**
+ * Resolve a restart-safe HMAC secret for an append-only SQLite audit log:
+ * - Returns trimmed `explicitHmacSecret` when non-empty.
+ * - Returns a fresh ephemeral 32-byte hex secret when `auditDbPath` is empty, `':memory:'`,
+ *   or an in-memory SQLite URI (`file::memory:`, `mode=memory`).
+ * - Otherwise loads or atomically publishes (`0o600` temp file + hardlink / `wx` fallback)
+ *   a sibling `<dbPath>.hmac` keyfile with strict 64-hex validation and fail-closed errors so
+ *   hash chains remain verifiable across restarts.
+ *
+ * @param {string} [auditDbPath='']
+ * @param {string} [explicitHmacSecret='']
+ * @returns {string}
+ */
+export function resolveAuditHmacSecret(auditDbPath = '', explicitHmacSecret = '') {
+    const cleanExplicit = String(explicitHmacSecret || '').trim();
+    if (cleanExplicit.length > 0) return cleanExplicit;
+    const keyFilePath = resolveAuditKeyFilePath(auditDbPath);
+    if (!keyFilePath) {
+        return crypto.randomBytes(32).toString('hex');
+    }
+
+    let keyFileExists = false;
+    try {
+        fs.lstatSync(keyFilePath);
+        keyFileExists = true;
+    } catch (statErr) {
+        if (statErr?.code !== 'ENOENT') {
+            throw new Error(`Failed to inspect audit HMAC keyfile at ${keyFilePath}`, {
+                cause: statErr,
+            });
+        }
+    }
+    if (keyFileExists) {
+        return readExistingHmacKeyFileWithRetry(keyFilePath);
+    }
+
+    const keyDir = dirname(keyFilePath);
+    try {
+        fs.mkdirSync(keyDir, { recursive: true });
+    } catch (mkdirErr) {
+        throw new Error(`Failed to create directory for audit HMAC keyfile at ${keyDir}`, {
+            cause: mkdirErr,
+        });
+    }
+
+    const generated = crypto.randomBytes(32).toString('hex');
+    const tmpPath = join(
+        keyDir,
+        `.tmp-${basename(keyFilePath)}-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+    );
+
+    try {
+        fs.writeFileSync(tmpPath, `${generated}\n`, {
+            encoding: 'utf8',
+            mode: 0o600,
+            flag: 'wx',
+        });
+        if (process.platform !== 'win32') {
+            fs.chmodSync(tmpPath, 0o600);
+        }
+        try {
+            fs.linkSync(tmpPath, keyFilePath);
+            assertSecureRegularKeyFile(keyFilePath);
+            return generated;
+        } catch (linkErr) {
+            if (linkErr?.code === 'EEXIST') {
+                return readExistingHmacKeyFileWithRetry(keyFilePath);
+            }
+            if (
+                linkErr?.code === 'EXDEV' ||
+                linkErr?.code === 'EPERM' ||
+                linkErr?.code === 'ENOTSUP' ||
+                linkErr?.code === 'ENOSYS'
+            ) {
+                try {
+                    fs.writeFileSync(keyFilePath, `${generated}\n`, {
+                        encoding: 'utf8',
+                        mode: 0o600,
+                        flag: 'wx',
+                    });
+                    assertSecureRegularKeyFile(keyFilePath);
+                    return generated;
+                } catch (wxErr) {
+                    if (wxErr?.code === 'EEXIST') {
+                        return readExistingHmacKeyFileWithRetry(keyFilePath);
+                    }
+                    try {
+                        const st = fs.lstatSync(keyFilePath);
+                        if (st.isFile() && !st.isSymbolicLink()) {
+                            const partial = fs.readFileSync(keyFilePath, 'utf8').trim();
+                            if (!MANAGED_HMAC_HEX64_RE.test(partial)) {
+                                fs.unlinkSync(keyFilePath);
+                            }
+                        }
+                    } catch {
+                        // Best-effort cleanup of incomplete file created by failed exclusive write
+                    }
+                    throw wxErr;
+                }
+            }
+            throw linkErr;
+        }
+    } catch (err) {
+        throw new Error(`Failed to persist audit HMAC keyfile at ${keyFilePath}`, {
+            cause: err,
+        });
+    } finally {
+        try {
+            fs.unlinkSync(tmpPath);
+        } catch {
+            // Temp file may already have been unlinked or never created
+        }
+    }
 }

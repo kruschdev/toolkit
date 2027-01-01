@@ -838,7 +838,9 @@ export {
     hashAttributionActor,
     buildModelAttributionHeaders,
     withModelRequestContext,
-    getModelRequestContext
+    getModelRequestContext,
+    assertSafeOutboundText,
+    sanitizeOutboundProse
 } from './security.js';
 export type {
     IpClassificationOptions,
@@ -881,7 +883,10 @@ export type {
     VerifyCapabilityTokenOptions,
     VerifiedCapabilityTokenResult,
     ModelRequestContext,
-    BuildModelAttributionHeadersOptions
+    BuildModelAttributionHeadersOptions,
+    AssertSafeOutboundTextOptions,
+    SafeOutboundTextData,
+    SanitizeOutboundProseOptions
 } from './security.js';
 
 // Lego Cross-Repo Rule-of-3 Scout Engine (@krusch/toolkit/lego-scout)
@@ -1416,7 +1421,8 @@ export {
     canonicalizeAuditPayload,
     computeAuditEntryHash,
     verifyAuditChain,
-    createAuditLog
+    createAuditLog,
+    resolveAuditHmacSecret
 } from './audit-log.js';
 export type {
     AuditOutcome,
@@ -1498,7 +1504,8 @@ export {
     isTreeSitterReady,
     resolveTreeSitterLanguage,
     analyzeFileWithTreeSitter,
-    extractTreeSitterSymbolsAndImports
+    extractTreeSitterSymbolsAndImports,
+    auditPolicyBindingsWithTreeSitter
 } from './treesitter.js';
 export type {
     TreeSitterGrammarName,
@@ -1511,7 +1518,13 @@ export type {
     AnalyzeTreeSitterOptions,
     ChunkedTreeSitterSymbol,
     ChunkedTreeSitterImport,
-    ExtractedTreeSitterChunkResult
+    ExtractedTreeSitterChunkResult,
+    PolicyBindingRuleMode,
+    PolicyBindingRule,
+    AuditPolicyBindingsOptions,
+    PolicyBindingViolation,
+    PolicyTestSkipFinding,
+    AuditPolicyBindingsData
 } from './treesitter.js';
 
 // Disjoint Parallel Subagent File-Lease Wave Solver & Node 22 --permission Sandbox (@krusch/toolkit/parallel-planner)
@@ -1537,14 +1550,26 @@ export type {
 export {
     normalizeGitHubRepoInput,
     auditPolyglotSource,
-    auditPolyglotRepository
+    auditPolyglotRepository,
+    extractPolyglotDependencyEdges
 } from './polyglot-audit.js';
 export type {
     NormalizedGitHubRepoInput,
+    NormalizeGitHubRepoOptions,
     PolyglotHazardFinding,
     AuditPolyglotRepositoryOptions,
-    PolyglotRepositoryAuditData
+    PolyglotRepositoryAuditData,
+    PolyglotScannedFileInput,
+    PolyglotDependencyEdge
 } from './polyglot-audit.js';
+
+// Fail-Closed Cross-Family Reviewer Verdict Parser (@krusch/toolkit/evaluator)
+export {
+    parseReviewerVerdictPayload
+} from './evaluator.js';
+export type {
+    ReviewerVerdictResult
+} from './evaluator.js';
 
 // Multi-Programmer Validated Brick Exchange, Ed25519 Lineage Seal & Scoped Grants (@krusch/toolkit/brick-exchange)
 export {

@@ -36,7 +36,29 @@ export interface PolyglotRepositoryAuditData {
     findings: PolyglotHazardFinding[];
 }
 
-export declare function normalizeGitHubRepoInput(rawInput: unknown): NormalizedGitHubRepoInput;
+export interface NormalizeGitHubRepoOptions {
+    workspaceRoot?: string;
+}
+
+export interface PolyglotScannedFileInput {
+    filePath?: string;
+    file_path?: string;
+    path?: string;
+    content?: string;
+    code?: string;
+    tsData?: Record<string, any> | null;
+}
+
+export interface PolyglotDependencyEdge {
+    from: string;
+    to: string;
+    type: 'IMPORTS';
+}
+
+export declare function normalizeGitHubRepoInput(
+    rawInput: unknown,
+    options?: NormalizeGitHubRepoOptions
+): NormalizedGitHubRepoInput;
 
 export declare function auditPolyglotSource(
     source?: string,
@@ -47,3 +69,7 @@ export declare function auditPolyglotRepository(
     targetDir: string,
     options?: AuditPolyglotRepositoryOptions
 ): LegoEnvelope<PolyglotRepositoryAuditData, null>;
+
+export declare function extractPolyglotDependencyEdges(
+    scannedFiles?: ReadonlyArray<PolyglotScannedFileInput> | Record<string, string>
+): PolyglotDependencyEdge[];

@@ -516,6 +516,14 @@ export declare function evaluateDirect(
     options?: LlmChatOptions
 ): Promise<Record<string, any>>;
 
+export interface ReviewerVerdictResult {
+    verdict: 'APPROVE' | 'REJECT';
+    rationale: string;
+    ambiguous: boolean;
+}
+
+export declare function parseReviewerVerdictPayload(rawText?: string): ReviewerVerdictResult;
+
 // ============================================================================
 // 8. evqa-grounding.js — Evidence-Backed Video Question Answering
 // ============================================================================
