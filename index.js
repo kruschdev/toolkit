@@ -26,7 +26,7 @@ export {
 export { parseAIJson, safeParseJson } from './json-parse.js';
 
 // Configuration
-export { loadJsonConfig, createConfig, loadProjectConfig, envOr, envInt, envBool, validateRequired } from './config.js';
+export { loadJsonConfig, createConfig, loadProjectConfig, envOr, envInt, envBool, validateRequired, selectPreferredNicEndpoint } from './config.js';
 
 // Database
 export { initDb, getDb, run, query, queryOne, exec, transaction, prepare, closeDb } from './db.js';
@@ -202,7 +202,38 @@ export {
 } from './modular-rsi.js';
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
-export { decide, decideBatch, systemOne, toSystemOneImageDataUrl, classifyArchitecturalSheet, classifyJobsitePhoto, classifyBlueprintCrop, calibrateChoiceLogprobs, evaluateDeterministicDecision, createSystem1Decider } from './decide.js';
+export {
+    CalibrationError,
+    DecisionGraphError,
+    EscalationBudgetError,
+    EscalationError,
+    LowConfidenceError,
+    applyCalibration,
+    averageOrderProbabilities,
+    calibrateChoiceLogprobs,
+    classifyArchitecturalSheet,
+    classifyBlueprintCrop,
+    classifyJobsitePhoto,
+    createSystem1Decider,
+    createThinkingBudgetGate,
+    decide,
+    decideBatch,
+    escalate,
+    escalationStep,
+    evaluateDeterministicDecision,
+    fitCalibrationThreshold,
+    formatLiveLastState,
+    gateThinkingBudget,
+    humanEscalationStep,
+    llmEscalationStep,
+    parseDecisionGraph,
+    resolveCalibrationProfile,
+    reverseSystemOneQuestion,
+    runDecisionGraph,
+    systemOne,
+    toSystemOneImageDataUrl,
+    validateDecisionGraph
+} from './decide.js';
 
 // Beyond Parameters: Virtual Logical Depth (VLD) Scaling Laws & Fixed-Point Engine (arXiv: 2506.18233v3)
 export {

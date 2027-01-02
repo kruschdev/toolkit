@@ -51,7 +51,8 @@ export {
     envOr,
     envInt,
     envBool,
-    validateRequired
+    validateRequired,
+    selectPreferredNicEndpoint
 } from './config.js';
 export type { CreateConfigOptions } from './config.js';
 
@@ -379,18 +380,66 @@ export type {
 
 // Sovereign System 1 Decision Primitive (Single-Token Logit / Logprob Router)
 export {
+    CalibrationError,
+    DecisionGraphError,
+    EscalationBudgetError,
+    EscalationError,
+    LowConfidenceError,
+    applyCalibration,
+    averageOrderProbabilities,
+    calibrateChoiceLogprobs,
+    classifyArchitecturalSheet,
+    classifyBlueprintCrop,
+    classifyJobsitePhoto,
+    createSystem1Decider,
+    createThinkingBudgetGate,
     decide,
     decideBatch,
+    escalate,
+    escalationStep,
+    evaluateDeterministicDecision,
+    fitCalibrationThreshold,
+    formatLiveLastState,
+    gateThinkingBudget,
+    humanEscalationStep,
+    llmEscalationStep,
+    parseDecisionGraph,
+    resolveCalibrationProfile,
+    reverseSystemOneQuestion,
+    runDecisionGraph,
     systemOne,
     toSystemOneImageDataUrl,
-    classifyArchitecturalSheet,
-    classifyJobsitePhoto,
-    classifyBlueprintCrop,
-    calibrateChoiceLogprobs,
-    evaluateDeterministicDecision,
-    createSystem1Decider
+    validateDecisionGraph
 } from './decide.js';
-export type { ArchitecturalSheetClassification, BlueprintCropClassification, DecideOptions, DecideResult, JobsitePhotoClassification, SystemOneImageInput, SystemOneOptions, SystemOneQuestion, SystemOneResult } from './decide.js';
+export type {
+    ArchitecturalSheetClassification,
+    BlueprintCropClassification,
+    CalibrationFitResult,
+    CalibrationProfile,
+    CalibrationRow,
+    CompiledDecisionGraph,
+    DecideOptions,
+    DecideResult,
+    DecisionGraphCondition,
+    DecisionGraphNodeSpec,
+    DecisionGraphRunOptions,
+    DecisionGraphRunResult,
+    DecisionGraphSpec,
+    EscalatePolicy,
+    EscalationRecord,
+    EscalationStep,
+    EscalationStepContext,
+    EscalationStepHandler,
+    JobsitePhotoClassification,
+    LowConfidencePolicy,
+    SystemOneImageInput,
+    SystemOneOptions,
+    SystemOneQuestion,
+    SystemOneResult,
+    ThinkingBudgetGate,
+    ThinkingBudgetGateOptions,
+    ThinkingBudgetGateResult
+} from './decide.js';
 
 // Beyond Parameters: Virtual Logical Depth (VLD) Scaling Laws & Fixed-Point Engine
 export {

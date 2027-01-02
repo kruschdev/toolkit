@@ -302,17 +302,215 @@ export declare function createDbosClient(connectionString: string): DbosClient;
 // ============================================================================
 // 5. decide.js — Sovereign System 1 Decision Primitive (Single-Token Logprob Router)
 // ============================================================================
-export interface DecideOptions {
-    state?: unknown;
+export declare class CalibrationError extends Error {
+    code: 'CALIBRATION_ERROR';
+    constructor(message?: string, details?: Record<string, any>);
+    [key: string]: any;
+}
+
+export declare class LowConfidenceError extends Error {
+    code: 'LOW_CONFIDENCE';
+    decision?: DecideResult;
+    threshold?: number | null;
+    constructor(message?: string, details?: Record<string, any>);
+    [key: string]: any;
+}
+
+export declare class EscalationError extends Error {
+    code: 'ESCALATION_FAILED';
+    stepName?: string;
+    escalations?: EscalationRecord[];
+    constructor(message?: string, details?: Record<string, any>);
+    [key: string]: any;
+}
+
+export declare class EscalationBudgetError extends Error {
+    code: 'ESCALATION_BUDGET_EXCEEDED';
+    budgetMs?: number;
+    elapsedMs?: number;
+    escalations?: EscalationRecord[];
+    constructor(message?: string, details?: Record<string, any>);
+    [key: string]: any;
+}
+
+export declare class DecisionGraphError extends Error {
+    code: 'DECISION_GRAPH_ERROR';
+    constructor(message?: string, details?: Record<string, any>);
+    [key: string]: any;
+}
+
+export interface CalibrationRow {
+    confidence: number;
+    correct: boolean;
+}
+
+export interface CalibrationFitResult {
+    ok: true;
+    threshold: number;
+    precision: number;
+    coverage: number;
+    rows: number;
+    targetPrecision: number;
+    formatId?: string;
+}
+
+export interface CalibrationProfile {
+    threshold?: number;
+    targetPrecision?: number;
+    formatId?: string | null;
+    byFormat?: Record<string, number | { threshold: number; targetPrecision?: number; formatId?: string | null }>;
+}
+
+export interface EscalationRecord {
+    decidedBy: string;
+    choice: string;
+    confidence: number;
+    reason: string;
+}
+
+export interface EscalationStepContext {
     question: string;
-    choices?: readonly string[];
+    state: unknown;
+    choices: string[];
+    decision: DecideResult;
+    escalations: EscalationRecord[];
+    remainingBudgetMs: number | null;
+    signal?: AbortSignal;
+}
+
+export type EscalationStepHandler = (
+    ctx: EscalationStepContext
+) => Promise<string | ({ choice: string } & Partial<DecideResult>)> | string | ({ choice: string } & Partial<DecideResult>);
+
+export interface EscalationStep {
+    readonly kind: 'escalation_step';
+    readonly name: string;
+    readonly handler: EscalationStepHandler;
+    readonly role?: string;
+}
+
+export interface EscalatePolicy {
+    readonly kind: 'escalate_policy';
+    readonly steps: readonly EscalationStep[];
+    readonly budgetMs: number | null;
+    readonly failOnExhausted: boolean;
+}
+
+export type LowConfidencePolicy = 'return' | 'error' | EscalatePolicy;
+
+export type DecisionGraphCondition =
+    | { all: readonly DecisionGraphCondition[] }
+    | { any: readonly DecisionGraphCondition[] }
+    | { not: DecisionGraphCondition }
+    | { node: string; is: unknown }
+    | { node: string; in: readonly unknown[] }
+    | { node: string; abstained: boolean }
+    | { node: string; confidenceBelow: number };
+
+export interface DecisionGraphNodeSpec {
+    question?: string;
+    type?: 'choice' | 'noul' | 'score';
+    choices?: readonly string[] | { param: string };
+    criteria?: Record<string, string | null> | readonly string[] | { param: string };
+    labels?: Record<string, string | null> | readonly string[] | { param: string };
+    context?: Record<string, unknown | { param: string }>;
+    orders?: 1 | 2;
+    calibration?: number | CalibrationProfile | null;
+    confidenceThreshold?: number | null;
+    abstainLabels?: readonly string[];
+    onLowConfidence?: 'return' | 'error';
+    on_low_confidence?: 'return' | 'error';
+    code?: string;
+    when?: DecisionGraphCondition;
+    after?: readonly string[];
+}
+
+export interface DecisionGraphSpec {
+    graph: string;
+    version?: string;
+    params?: readonly string[];
+    nodes: Record<string, DecisionGraphNodeSpec>;
+    outputs?: readonly string[];
+}
+
+export interface CompiledDecisionGraph {
+    readonly id: string;
+    readonly version: string;
+    readonly params: readonly string[];
+    readonly nodes: Readonly<Record<string, any>>;
+    readonly outputs: readonly string[];
+    readonly order: readonly string[];
+    readonly dependencies: Map<string, Set<string>>;
+}
+
+export interface DecisionGraphRunOptions {
+    state?: unknown;
+    input?: unknown;
+    context?: unknown;
+    params?: Record<string, unknown>;
+    code?: Record<string, (ctx: {
+        state: unknown;
+        input: unknown;
+        context: unknown;
+        params: Record<string, unknown>;
+        nodes: Record<string, any>;
+        signal?: AbortSignal;
+    }) => Promise<unknown> | unknown>;
+    policies?: Record<string, LowConfidencePolicy>;
     provider?: string;
     model?: string;
+    endpoint?: string;
+    timeoutMs?: number;
+    orders?: 1 | 2;
+    loraScale?: number | null;
+    loraAdapterId?: number | null;
+    images?: readonly SystemOneImageInput[];
+    videos?: readonly string[];
+    formatId?: string | null;
+    allowCalibrationFallback?: boolean;
+    signal?: AbortSignal;
+    fetchImpl?: typeof globalThis.fetch;
+}
+
+export interface DecisionGraphRunResult {
+    ok: true;
+    graph: string;
+    version: string;
+    stages: number;
+    systemOneCalls: number;
+    nodes: Record<string, any>;
+    outputs: Record<string, any>;
+    latencyMs: number;
+}
+
+export interface DecideOptions {
+    signal?: AbortSignal;
+    state?: unknown;
+    context?: unknown;
+    liveInput?: unknown;
+    inputKey?: string | null;
+    question: string;
+    choices?: readonly string[];
+    criteria?: Record<string, string | null> | null;
+    orders?: 1 | 2;
+    calibration?: number | CalibrationProfile | null;
+    formatId?: string | null;
+    allowCalibrationFallback?: boolean;
+    abstainLabels?: readonly string[];
+    onLowConfidence?: LowConfidencePolicy | null;
+    loraScale?: number | null;
+    loraAdapterId?: number | null;
+    images?: readonly SystemOneImageInput[];
+    videos?: readonly string[];
+    provider?: string | null;
+    model?: string;
+    endpoint?: string;
     host?: string;
-    confidenceThreshold?: number;
-    escalateFn?: ((ctx: Record<string, any>) => Promise<any> | any) | null;
+    confidenceThreshold?: number | null;
+    escalateFn?: EscalationStepHandler | null;
     deterministicFallback?: boolean;
     timeoutMs?: number;
+    fetchImpl?: typeof globalThis.fetch;
     [key: string]: any;
 }
 
@@ -320,17 +518,103 @@ export interface DecideResult {
     choice: string;
     confidence: number;
     probabilities: Record<string, number>;
+    latencyMs?: number;
+    mode?: string;
+    cached?: boolean;
+    question?: string;
+    abstained?: boolean;
+    threshold?: number;
+    calibrationFormatId?: string;
+    abstainReason?: string;
+    decidedBy?: string;
     escalated?: boolean;
+    escalations?: EscalationRecord[];
+    orders?: 1 | 2;
+    orderDelta?: number;
     margin?: number;
     source?: string;
     [key: string]: any;
 }
 
+export declare function formatLiveLastState(options: {
+    context?: unknown;
+    input: unknown;
+    inputKey?: string | null;
+    instructions?: string;
+}): string;
+
+export declare function reverseSystemOneQuestion(question: SystemOneQuestion): SystemOneQuestion & { wireKeyMap?: Record<string, string> };
+
+export declare function averageOrderProbabilities(
+    forwardProbs: Record<string, number>,
+    reversedProbs: Record<string, number>,
+    orderedKeys: readonly string[]
+): {
+    choice: string;
+    confidence: number;
+    normalizedConfidence: number;
+    probabilities: Record<string, number>;
+    margin: number;
+    orderDelta: number;
+};
+
+export declare function fitCalibrationThreshold(
+    rows: readonly CalibrationRow[],
+    options?: { targetPrecision?: number; minCoverage?: number; formatId?: string | null }
+): CalibrationFitResult;
+
+export declare function resolveCalibrationProfile(
+    calibration: number | CalibrationProfile | null | undefined,
+    options?: { formatId?: string | null; model?: string | null; allowFallback?: boolean }
+): { threshold: number; formatId: string | null; targetPrecision?: number; usedFallback?: boolean } | null;
+
+export declare function applyCalibration(
+    decision: DecideResult,
+    calibration: number | CalibrationProfile | null | undefined,
+    options?: { abstainLabels?: readonly string[]; formatId?: string | null; model?: string | null; allowFallback?: boolean }
+): DecideResult;
+
+export declare function escalationStep(
+    name: string,
+    handler: EscalationStepHandler,
+    options?: { kind?: string }
+): EscalationStep;
+
+export declare function llmEscalationStep(
+    handler: EscalationStepHandler,
+    options?: { name?: string }
+): EscalationStep;
+
+export declare function humanEscalationStep(
+    handler: EscalationStepHandler,
+    options?: { name?: string }
+): EscalationStep;
+
+export declare function escalate(
+    steps: EscalationStep | readonly EscalationStep[],
+    options?: { budgetMs?: number | null; failOnExhausted?: boolean }
+): EscalatePolicy;
+
+export declare function validateDecisionGraph(
+    raw: DecisionGraphSpec,
+    sourceName?: string
+): CompiledDecisionGraph;
+
+export declare function parseDecisionGraph(
+    source: string | DecisionGraphSpec,
+    sourceName?: string
+): CompiledDecisionGraph;
+
+export declare function runDecisionGraph(
+    graphOrYaml: string | DecisionGraphSpec | CompiledDecisionGraph,
+    options?: DecisionGraphRunOptions
+): Promise<DecisionGraphRunResult>;
+
 export declare function calibrateChoiceLogprobs(
     topLogprobs?: ReadonlyArray<Record<string, any>>,
     choices?: readonly string[]
 ): {
-    choice: string | null;
+    choice: string;
     confidence: number;
     probabilities: Record<string, number>;
     margin: number;
@@ -357,13 +641,20 @@ export interface SystemOneQuestion {
 }
 
 export interface SystemOneOptions {
-    state: unknown;
+    signal?: AbortSignal;
+    state?: unknown;
+    context?: unknown;
+    liveInput?: unknown;
+    inputKey?: string | null;
     questions: Record<string, SystemOneQuestion>;
     images?: readonly SystemOneImageInput[];
     videos?: readonly string[];
     model?: string;
     endpoint?: string;
     timeoutMs?: number;
+    orders?: 1 | 2;
+    loraScale?: number | null;
+    loraAdapterId?: number | null;
     fetchImpl?: typeof globalThis.fetch;
 }
 
@@ -374,6 +665,7 @@ export interface SystemOneResult {
     usage: { input_tokens: number; output_tokens: number };
     latencyMs: number;
     mode: 'systemone';
+    orders?: 2;
 }
 
 export interface ArchitecturalSheetClassification {
@@ -439,6 +731,7 @@ export declare function classifyArchitecturalSheet(options: {
     model?: string;
     endpoint?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
     fetchImpl?: typeof globalThis.fetch;
 }): Promise<ArchitecturalSheetClassification>;
 
@@ -448,6 +741,7 @@ export declare function classifyJobsitePhoto(options: {
     model?: string;
     endpoint?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
     fetchImpl?: typeof globalThis.fetch;
 }): Promise<JobsitePhotoClassification>;
 
@@ -457,12 +751,14 @@ export declare function classifyBlueprintCrop(options: {
     model?: string;
     endpoint?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
     fetchImpl?: typeof globalThis.fetch;
 }): Promise<BlueprintCropClassification>;
 
 export declare function decide(options: DecideOptions): Promise<DecideResult>;
 
 export declare function decideBatch(options?: {
+    signal?: AbortSignal;
     state?: unknown;
     questions?: ReadonlyArray<string | Record<string, any>>;
     [key: string]: any;
@@ -475,6 +771,49 @@ export declare function createSystem1Decider(defaultConfig?: Record<string, any>
     getCacheSize: () => number;
     [key: string]: any;
 };
+
+export interface ThinkingBudgetGateOptions {
+    userMessage?: string;
+    systemPrompt?: string;
+    messages?: ReadonlyArray<Record<string, any>>;
+    tools?: ReadonlyArray<Record<string, any>>;
+    state?: unknown;
+    model?: string;
+    endpoint?: string;
+    confidenceThreshold?: number;
+    thinkEffort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+    skipWhenTools?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof globalThis.fetch;
+}
+
+export interface ThinkingBudgetGateResult {
+    ok: true;
+    decision: 'direct' | 'think';
+    enableThinking: boolean;
+    reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+    confidence: number;
+    probabilities: { direct: number; think: number };
+    latencyMs: number;
+    mode: 'systemone' | 'fail_open_think' | 'explicit';
+    model: string;
+    cached?: boolean;
+}
+
+export interface ThinkingBudgetGate {
+    gate: (options?: ThinkingBudgetGateOptions) => Promise<ThinkingBudgetGateResult>;
+    clearCache: () => void;
+    getCacheSize: () => number;
+}
+
+export declare function gateThinkingBudget(
+    options?: ThinkingBudgetGateOptions
+): Promise<ThinkingBudgetGateResult>;
+
+export declare function createThinkingBudgetGate(
+    defaultConfig?: ThinkingBudgetGateOptions & { maxCacheSize?: number }
+): ThinkingBudgetGate;
 
 // ============================================================================
 // 6. dhd-deliberation.js — Diverse Hypothesis Deliberation & Trajectory Value

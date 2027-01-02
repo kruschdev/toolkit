@@ -484,12 +484,13 @@ test('decide.js: createSystem1Decider preserves defaultConfig.choices on decideB
         endpoint: 'http://127.0.0.1:18080/v1/systemone',
         fetchImpl: async (_url, init) => {
             const payload = JSON.parse(init.body);
-            const keys = Object.keys(payload.questions.decision.criteria);
+            const qKey = payload.questions.decision ? 'decision' : Object.keys(payload.questions)[0];
+            const keys = Object.keys(payload.questions[qKey].criteria);
             seenChoices.push(keys);
             return makeJsonResponse({
                 model: 'vllm-d3:q4_k_m',
                 answers: {
-                    decision: {
+                    [qKey]: {
                         choice: 'ALLOW',
                         confidence: 0.88,
                         probabilities: { ALLOW: 0.88, DENY: 0.12 },
@@ -866,7 +867,7 @@ test('R02 llm.js: chatGemini translates tool_calls/tool messages and extracts re
     ]);
 });
 
-test('R02 decide.js: createSystem1Decider resolves choices: [] to YES/NO without poisoning defaultConfig.choices cache key', async () => {
+test('R02 decide.js: createSystem1Decider rejects empty choices: [] and isolates explicit choice overrides from defaultConfig.choices cache key', async () => {
     const requestedChoices = [];
     const fetchImpl = async (_url, init) => {
         const body = JSON.parse(init.body);
@@ -890,8 +891,13 @@ test('R02 decide.js: createSystem1Decider resolves choices: [] to YES/NO without
         fetchImpl
     });
 
-    const emptyOverride = await decider.decide({ state: 's', question: 'q?', choices: [] });
-    assert.equal(emptyOverride.choice, 'YES');
+    await assert.rejects(
+        () => decider.decide({ state: 's', question: 'q?', choices: [] }),
+        RangeError
+    );
+
+    const explicitOverride = await decider.decide({ state: 's', question: 'q?', choices: ['YES', 'NO'] });
+    assert.equal(explicitOverride.choice, 'YES');
 
     const defaultCall = await decider.decide({ state: 's', question: 'q?' });
     assert.equal(defaultCall.choice, 'APPROVE');

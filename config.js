@@ -9,6 +9,7 @@
  */
 
 import { readFileSync, existsSync, readdirSync } from 'fs';
+import os from 'node:os';
 import path, { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -88,8 +89,19 @@ export function envOr(envKey, fileValue, defaultValue) {
  * @returns {number} Resolved integer value
  */
 export function envInt(envKey, fileValue, defaultValue) {
-    const val = envOr(envKey, fileValue, defaultValue);
-    return parseInt(val, 10);
+    const candidates = [process.env[envKey], fileValue, defaultValue];
+    for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null || candidate === '') continue;
+        if (typeof candidate === 'number') {
+            if (Number.isFinite(candidate)) return Math.trunc(candidate);
+            continue;
+        }
+        const trimmed = String(candidate).trim();
+        if (!/^[+-]?\d+$/.test(trimmed)) continue;
+        const parsed = Number.parseInt(trimmed, 10);
+        if (Number.isFinite(parsed)) return parsed;
+    }
+    return defaultValue ?? Number.NaN;
 }
 
 function parseBoolValue(value) {
@@ -287,4 +299,88 @@ export function getHomelabContext() {
         console.warn(`⚠️  Could not read workspace context files: ${err.message}`);
         return 'Context unavailable.';
     }
+}
+
+const VIRTUAL_IFACE_RE = /^(?:tailscale|wg|tun|tap|utun|zt|docker|br-|veth|lo)/i;
+
+function parseIpv4Int(ip) {
+    const parts = String(ip || '').trim().split('.');
+    if (parts.length !== 4) return null;
+    let value = 0;
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) return null;
+        const octet = Number(part);
+        if (octet < 0 || octet > 255) return null;
+        value = ((value << 8) | octet) >>> 0;
+    }
+    return value >>> 0;
+}
+
+/**
+ * Select the best reachable endpoint from a comma-separated list by preferring
+ * subnets bound to active physical NICs (e.g. 10GbE or wired LAN) over loopback
+ * or overlay/virtual interfaces, keeping original list order as the tiebreaker.
+ *
+ * @param {string} rawList - Comma-separated endpoint URLs.
+ * @param {object} [options]
+ * @param {() => Record<string, Array<any>>} [options.networkInterfacesFn] - Optional override for tests.
+ * @returns {string}
+ */
+export function selectPreferredNicEndpoint(rawList, { networkInterfacesFn = os.networkInterfaces } = {}) {
+    const candidates = String(rawList || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (candidates.length <= 1) return candidates[0] || '';
+
+    const physicalSubnets = [];
+    const overlaySubnets = [];
+    let ifaces;
+    try {
+        ifaces = networkInterfacesFn() || {};
+    } catch {
+        return candidates[0];
+    }
+
+    for (const [name, addrs] of Object.entries(ifaces)) {
+        if (!Array.isArray(addrs)) continue;
+        for (const iface of addrs) {
+            if (!iface || (iface.family !== 'IPv4' && iface.family !== 4) || iface.internal) continue;
+            const addrInt = parseIpv4Int(iface.address);
+            const maskInt = parseIpv4Int(iface.netmask);
+            if (addrInt === null || maskInt === null) continue;
+            const isCgnat = ((addrInt & 0xffc00000) >>> 0) === 0x64400000;
+            const target = VIRTUAL_IFACE_RE.test(name) || isCgnat ? overlaySubnets : physicalSubnets;
+            target.push({ network: (addrInt & maskInt) >>> 0, mask: maskInt });
+        }
+    }
+
+    const matchesAny = (candInt, subnets) =>
+        subnets.some(s => ((candInt & s.mask) >>> 0) === s.network);
+
+    let bestUrl = candidates[0];
+    let bestScore = Infinity;
+
+    for (const candidate of candidates) {
+        let score = 1;
+        try {
+            const parsed = new URL(candidate);
+            const candInt = parseIpv4Int(parsed.hostname);
+            if (candInt !== null) {
+                if (matchesAny(candInt, physicalSubnets)) {
+                    score = 0;
+                } else if (((candInt & 0xff000000) >>> 0) === 0x7f000000) {
+                    score = 1;
+                } else if (matchesAny(candInt, overlaySubnets)) {
+                    score = 2;
+                } else {
+                    score = 3;
+                }
+            }
+        } catch {
+            score = 1;
+        }
+        if (score < bestScore) {
+            bestScore = score;
+            bestUrl = candidate;
+        }
+    }
+    return bestUrl;
 }

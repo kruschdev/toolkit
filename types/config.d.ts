@@ -42,3 +42,8 @@ export declare function loadProjectConfig<TDefaults = Record<string, any>>(
 export declare function getHomelabTopology(): string;
 
 export declare function getHomelabContext(): string;
+
+export declare function selectPreferredNicEndpoint(
+    rawList: string | null | undefined,
+    options?: { networkInterfacesFn?: () => Record<string, unknown[] | undefined> }
+): string;

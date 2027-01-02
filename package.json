@@ -86,6 +86,10 @@
             "types": "./types/llm.d.ts",
             "default": "./llm.js"
         },
+        "./inference-scheduler": {
+            "types": "./types/inference-scheduler.d.ts",
+            "default": "./inference-scheduler.js"
+        },
         "./llm-queue": {
             "types": "./types/llm-queue.d.ts",
             "default": "./llm-queue.js"
